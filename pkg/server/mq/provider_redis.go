@@ -75,6 +75,11 @@ type redisReliableDeliveryMetrics struct {
 	ackSucceeded        atomic.Int64
 	ackFailed           atomic.Int64
 	ackNanos            atomic.Int64
+	batchCalls          atomic.Int64
+	batchMessages       atomic.Int64
+	batchAcked          atomic.Int64
+	batchFailed         atomic.Int64
+	batchPeak           atomic.Int64
 }
 
 // NewRedisStreamProvider creates a provider targeting the given Redis address.
@@ -267,11 +272,11 @@ func (r *RedisStreamProvider) SubscribeReliable(
 	cctx, cancel := context.WithCancel(ctx)
 	subscriptionKey := subject + "|" + options.Group + "|" + options.Consumer
 	metrics := &redisReliableSubscriptionMetrics{configured: int64(options.KeyConcurrency), blockingReads: options.KeyConcurrency == 1 && !options.SharedKeys, redisReliableDeliveryMetrics: &r.deliveryMetrics}
-	observedHandler := func(message *Message) error {
+	observeHandler := func(handlerCtx context.Context, id string, run func() error) error {
 		metrics.handlerCalls.Add(1)
 		started := time.Now()
-		_, span := otel.Tracer("github.com/digitalwayhk/core/mq").Start(cctx, "redis.reliable.handler")
-		span.SetAttributes(attribute.String("messaging.message.id", message.ID),
+		_, span := otel.Tracer("github.com/digitalwayhk/core/mq").Start(handlerCtx, "redis.reliable.handler")
+		span.SetAttributes(attribute.String("messaging.message.id", id),
 			attribute.String("messaging.redis.stream_hash", redisLifecycleSubjectHash(key)),
 			attribute.String("messaging.redis.group_hash", redisLifecycleGroupHash(options.Group)))
 		defer span.End()
@@ -284,8 +289,18 @@ func (r *RedisStreamProvider) SubscribeReliable(
 			}
 		}
 		defer metrics.inflight.Add(-1)
-		return handler(message)
+		return run()
 	}
+	observedHandler := func(message *Message) error {
+		return observeHandler(cctx, message.ID, func() error { return handler(message) })
+	}
+	if options.batchHandler != nil {
+		original := options.batchHandler.run
+		options.batchHandler = newSharedKeyBatchCallback(func(ctx context.Context, key string, messages []*Message) error {
+			return observeHandler(ctx, messages[0].ID, func() error { return original(ctx, key, messages) })
+		})
+	}
+
 	stop, err := r.registerRedisSubscription(subscriptionKey, cancel, metrics)
 	if err != nil {
 		return nil, err
@@ -550,6 +565,11 @@ func (r *RedisStreamProvider) RuntimeMetricSnapshot(context.Context) observabili
 	counters["reliable_pel_wait_samples_total"] = float64(r.deliveryMetrics.pelWaitSamples.Load())
 	counters["reliable_scheduled_total"] = float64(r.deliveryMetrics.scheduled.Load())
 	counters["reliable_handler_calls_total"] = float64(r.deliveryMetrics.handlerCalls.Load())
+	gauges["shared_key_batch_peak_size"] = float64(r.deliveryMetrics.batchPeak.Load())
+	counters["shared_key_batch_calls_total"] = float64(r.deliveryMetrics.batchCalls.Load())
+	counters["shared_key_batch_messages_total"] = float64(r.deliveryMetrics.batchMessages.Load())
+	counters["shared_key_batch_acked_messages_total"] = float64(r.deliveryMetrics.batchAcked.Load())
+	counters["shared_key_batch_failures_total"] = float64(r.deliveryMetrics.batchFailed.Load())
 	gauges["shared_key_leases"] = float64(r.deliveryMetrics.sharedLeases.Load())
 	counters["shared_key_acquired_total"] = float64(r.deliveryMetrics.sharedAcquired.Load())
 	counters["shared_key_contended_total"] = float64(r.deliveryMetrics.sharedContended.Load())

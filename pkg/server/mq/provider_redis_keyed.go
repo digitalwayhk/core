@@ -278,6 +278,14 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 						delete(known, id)
 					}
 				}
+
+				if options.batchLimit > 0 {
+					for id := range readTimes {
+						if streamIDCompare(id, cursor) > 0 && (next == "0-0" || streamIDCompare(id, next) <= 0) && !seen[id] {
+							delete(readTimes, id)
+						}
+					}
+				}
 				candidate := make(map[string]bool)
 				readyRows := make([]redis.XMessage, 0, len(pending))
 				var hintIDs []string

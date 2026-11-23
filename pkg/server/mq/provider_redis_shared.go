@@ -189,5 +189,8 @@ func (r *RedisStreamProvider) processSharedReliableMessage(ctx context.Context, 
 		}
 		_ = redisSharedReleaseScript.Run(releaseCtx, r.client, []string{options.ownerKey}, options.ownerToken, delay).Err()
 	}()
+	if options.batchHandler != nil {
+		return r.processSharedReliableBatch(workCtx, streamKey, subject, options, item)
+	}
 	return r.processReliableMessage(workCtx, streamKey, subject, options, item, handler)
 }
