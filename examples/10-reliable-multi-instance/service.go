@@ -14,8 +14,9 @@ import (
 )
 
 type Service struct {
-	Worker bool
-	stop   func()
+	Worker   bool
+	BatchMax int
+	stop     func()
 }
 
 func (s *Service) ServiceName() string {
@@ -44,6 +45,14 @@ func (s *Service) Initialize() error {
 		return err
 	}
 	if !s.Worker {
+		return nil
+	}
+	if s.BatchMax > 0 {
+		stop, err := sc.SubscribeSharedKeyBatchEvent(event.SharedKeyBatchSubscription{Subject: contract.Subject, EventType: contract.EventType, Prefetch: 8, KeyConcurrency: 1, MaxBatch: s.BatchMax, Handler: business.Current.HandleBatch})
+		if err != nil {
+			return err
+		}
+		s.stop = stop
 		return nil
 	}
 	stop, err := sc.SubscribeEvent(event.Subscription{Subject: contract.Subject, EventType: contract.EventType, Reliable: true, BrokerOnly: true, SharedKeys: true, Prefetch: 8, KeyConcurrency: 1, Handler: business.Current.Handle})

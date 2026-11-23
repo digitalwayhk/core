@@ -207,3 +207,26 @@ func (s *Stream) SubscriberCount(eventType string) int {
 	s.mu.RUnlock()
 	return count
 }
+
+// hasBrokerControlHandlers在同一订阅快照中判断原控制处理器是否参与本批，避免聚合越过其前序。
+func (s *Stream) hasBrokerControlHandlers(rows []*Envelope, subject, group string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	matches := func(items []*controlSubscription) bool {
+		for _, entry := range items {
+			if !entry.brokerOnly || entry.subject == subject && entry.group == group {
+				return true
+			}
+		}
+		return false
+	}
+	if matches(s.anyControls) {
+		return true
+	}
+	for _, env := range rows {
+		if matches(s.controls[env.Type]) {
+			return true
+		}
+	}
+	return false
+}

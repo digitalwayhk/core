@@ -254,3 +254,9 @@ Owned专用reader使用独立的有限PEL身份分类提示，不复用普通tas
 
 
 实例级SQL组预算使用独立固定组件ownership_work，仅在NewOwnedWorkBudget登记一次，不按Runtime/scope相加。gauges为ownership_work_workers/prefetch_limit/active/reserved/queued，counter为ownership_work_started/completed/errors/no_progress/selections/selection_errors/timeouts/capacity_wait/queue_wait_seconds/selection_seconds/handler_seconds加_total；均沿core_component_gauge/counter族固定白名单，无group/UserID/业务身份标签。reserved含选择预留/排队/实际执行，active含准入后凭据复核和回调及技术Poll等待，不等于SQL连接数；queue_wait、selector和handler是各工作累计时钟，不能相加冒充请求墙钟。completed仅真实成功且仍有效/未取消，timeouts不代表回调实际退出；缺失不补0。实例所有scope共用预算，原ownership组件仍按既有方法聚合租约。
+
+## 原SharedKeys组显式同键批量
+
+经 `sc.SubscribeSharedKeyBatchEvent(event.SharedKeyBatchSubscription{Subject:..., EventType:..., MaxBatch:4, KeyConcurrency:N, Prefetch:W, Handler:...})` 启用；隐含可靠/仅Broker/SharedKeys。已有1条立即执行，最多64且不扩大原W/N。应用一次原事务处理收到的连续前缀及原EventID幂等，成功才允许全部原ID fenced ACK；批边界可变化，不新造幂等身份。原单条零值保持，不转Owned或改组。Redis显式支持，NATS/缺能力明确拒绝；同进程同subject禁止混用单条/批量或不同预算，多类型共用实际订阅。首版拒绝 `Retry.MaxDeliveries>0` 自动DLQ，不能为接入静默改原策略；原单条有限重试保持。超W旧PEL须先沿原接口恢复，满W失败key仍形成容量背压。滚动/回退必须停稳实际回调、保留原标记/组/消息/游标；租约不能强杀旧SQL，原幂等必需。观测按批次调用及消息数分列。详见[正式接入与证据](../../codex/SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)。
+
+批量MaxBatch仅为上界：连续同类型且唯一匹配handler可合并；类型切换分段，重叠handler或原Stream控制处理器参与时沿原事件顺序逐条执行，避免跨类型或处理器副作用越序。原Provider批的全部分段真实成功才ACK；已提交分段重投仍依原EventID幂等。

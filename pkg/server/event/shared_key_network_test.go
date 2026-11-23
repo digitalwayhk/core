@@ -82,7 +82,17 @@ func (p *sharedRedisProxy) disconnect(cut bool) {
 }
 
 func TestSharedKeyReliableNetworkLossLateOwnerAndRejoin(t *testing.T) {
+	verifySharedKeyNetworkLoss(t, false)
+}
+
+// TestSharedKeyBatchNetworkLossLateOwnerAndRejoin复用真实双进程断连夹具，证明新批量入口同样拒绝旧ACK。
+func TestSharedKeyBatchNetworkLossLateOwnerAndRejoin(t *testing.T) {
+	verifySharedKeyNetworkLoss(t, true)
+}
+
+func verifySharedKeyNetworkLoss(t *testing.T, batch bool) {
 	s := newSharedProcessSuite(t)
+	s.batch = batch
 	proxy := newSharedRedisProxy(t, os.Getenv("CORE_TEST_REDIS_ADDR"))
 	a := s.startWithBroker(proxy.listener.Addr().String())
 	s.publish("user:A", "A1", true, false)

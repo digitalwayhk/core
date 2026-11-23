@@ -28,7 +28,15 @@ func main() {
 	if prefix == "" {
 		panic("必须显式设置 CORE_DEMO10_PREFIX，隔离不同演示")
 	}
-	s := &demo.Service{Worker: role == "worker"}
+	batchMax := 0
+	if raw := os.Getenv("CORE_DEMO10_MAX_BATCH"); raw != "" {
+		var err error
+		batchMax, err = strconv.Atoi(raw)
+		if err != nil || batchMax < 0 || batchMax > 64 {
+			panic("CORE_DEMO10_MAX_BATCH 必须为 0..64")
+		}
+	}
+	s := &demo.Service{Worker: role == "worker", BatchMax: batchMax}
 	cfg := config.NewServiceDefaultConfig(s.ServiceName(), 50101)
 	cfg.Host = "127.0.0.1"
 	cfg.DataCenterID = 2

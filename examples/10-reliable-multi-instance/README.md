@@ -101,3 +101,13 @@ CORE_TEST_REDIS_ADDR=127.0.0.1:16379 go test -p 1 -race ./examples/10-reliable-m
 ## 同key后继间隙排查
 
 普通SharedKeys已知候选正文在原PEL窗口内使用有界pipeline，减少串行往返，无需更改本示例接线或W/N。handler返回到后继开始仍包括owner校验/成功ACK/release、PEL/调度和网络，不能把50ms重试常量直接认定为业务间隙原因。真实三进程、受控网络对照与原生租约恢复见[专项验收](../../docs/codex/REDIS_SHARED_KEY_SUCCESSOR_GAP_2026-11-17.md)，不代表业务UAT或容量通过。
+
+## 可选：原组同键最多4条
+
+消费进程显式设置 `CORE_DEMO10_MAX_BATCH=4` 后使用正式 `SubscribeSharedKeyBatchEvent`；不设置/0仍走上文原单条入口。两个副本仍使用原subject/group/OrderingKey和W8/N1，已有一条立即执行，不等凑满；不转Owned、不建立应用worker。可对上文三个真实进程采用同样运行方式，仅给worker加该环境变量。
+
+`business.Progress.HandleBatch` 仅顺序更新内存演示进度，**不是数据库原子事务或持久Inbox**；前项成功后后项失败，重投可能重新经过前项。生产须把批内业务事实和每个原EventID幂等放进自己的原SQL事务，不根据批次边界生成新身份。真实SQL第三项回滚、旧正式模块混跑与原生租约恢复由[Core专项](../../docs/codex/SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)验证，不能由演示内存进度推导。
+
+本例原生命周期未配置自动DLQ；新批量接口明确拒绝MaxDeliveries>0，不得通过改生命周期来绕过。批量/单条不可在同一进程同subject混用，不同进程滚动可共用原组；停稳实际handler后可退回单条，保留原W和标记。
+
+批量三进程回归命令：`CORE_DEMO10_MAX_BATCH=4 CORE_TEST_REDIS_ADDR=127.0.0.1:16379 go test -p 1 -race ./examples/10-reliable-multi-instance/... ./examples/integration/10-reliable-multi-instance -count=1 -v -timeout=4m`。环境变量是本演示接线，不是Core全局配置。

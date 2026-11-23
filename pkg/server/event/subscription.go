@@ -32,6 +32,9 @@ type externalSubscriptionRef struct {
 	keyConcurrency int
 	sharedKeys     bool
 	prefetch       int64
+	batchMu        sync.Mutex
+	batchMax       int
+	batchHandlers  []*sharedKeyBatchHandler
 }
 
 func subscriptionKey(reliable, broadcast bool, subject string) string {
@@ -83,7 +86,7 @@ func (b *ServiceEventBridge) subscribeExternalRef(
 	}
 	key := subscriptionKey(reliable, broadcast, subject)
 	if ref := b.externalSubscriptions[key]; ref != nil {
-		if ref.keyConcurrency != keyConcurrency || ref.sharedKeys != sharedKeys || ref.prefetch != prefetch {
+		if ref.batchMax != 0 || ref.keyConcurrency != keyConcurrency || ref.sharedKeys != sharedKeys || ref.prefetch != prefetch {
 			b.externalSubMu.Unlock()
 			return nil, errors.New("event subscription key concurrency conflicts for subject")
 		}

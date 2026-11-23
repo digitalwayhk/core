@@ -294,3 +294,7 @@ go get github.com/digitalwayhk/core@<commit>
 ## 同租约独立SQL组验收
 
 保留旧Step整轮等待及旧排他Check真实双RED，再验显式GroupWork的B2在A1未退出前真实SQL提交、A2未进入组首查询。实例多Runtime共享worker/prefetch，不得每scope乘预算；默认30s单元超时未退出仍占槽，健康组持续超过30s不误撤销。共享Check须真MySQL多个S并存、X Activate等全部旧事务、RR旧快照不能通过当前读、旧X合同保持。未知commit/PAUSED/attempt及同组前序保留，独立PID原schema/SIGKILL/原生15s接管与旧S事务未退出不能Ready分别验证。Close、迟到完成、revision维护恢复、真实Collector指标和例11固定/动态迁移/mTLS/双Gateway WS普通race需运行。固定SQL连接/CPU/数据多轮持续对照记录实际延迟和排空，不能拿原消费方13s或Full-E4当本组件SLO，未运行项单列。
+
+## 原SharedKeys批量交付验收
+
+先固定旧正式入口真实RED，不以缺符号当失败行为。真实Redis覆盖不凑批、同键前缀/失败、其他key推进、N/W、旧token、取消未退出和ACK回复丢失；正式ServiceContext覆盖类型/Subject、多个handler共订阅、原控制handler、Close。真实MySQL第三条失败须整批回滚；正式旧模块和候选分别绑定构建sum，双独立PID在同原组验证SQL提交前/提交后ACK前SIGKILL及原生至少2分钟租约接管，保留原ID/正文/PEL/游标和业务幂等。新模式自动DLQ明确拒绝，不削弱旧单条策略。普通/race、例10默认与显式批量三进程分别运行；缺外部依赖明确SKIP/NOT_RUN。性能保留差轮、每批与每事件时钟分开，事务减少不代表P99/容量通过。见[验收](../../codex/SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)。

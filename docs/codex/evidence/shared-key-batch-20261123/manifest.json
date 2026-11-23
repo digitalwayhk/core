@@ -1,0 +1,8 @@
+{
+  "path": "docs/codex/evidence/shared-key-batch-20261123/raw-evidence.tar.gz",
+  "bytes": 90259,
+  "sha256": "48865fa050b14140436f4146eb339b17c1a1485939dc1115e76234d12e9bb404",
+  "entries": 183,
+  "readback_verified": true,
+  "go_source_files": 36
+}

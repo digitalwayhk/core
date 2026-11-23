@@ -6,6 +6,8 @@
 
 ### Added
 
+- 新增显式原SharedKeys组同键有界批量交付，复用原N/W、key租约和成功后fenced ACK，不等凑批，不改消息/组/游标或旧单条入口。自动DLQ组合明确拒绝，真实旧模块/候选MySQL硬杀与原生租约恢复、回归及性能边界见[接入验收](docs/codex/SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)。
+
 - 显式ownership.Options.GroupWork与实例共用GroupWorkBudget支持同租约独立SQL顺序组持续排空；真实单元完成释放本组，不等待无关慢组。新增显式共享CheckFenceShared，原Step与排他Check/Activate默认保持。有限身份/固定worker、真实退出、版本/业务SQL前序和未知结果边界见[指南](docs/codex/OWNERSHIP_SQL_TASKS_GUIDE.md)。无新配置、manifest/卷/消息格式，不自动改变Broker订阅或消费方业务。
 
 - 新增显式 `ownership.Observation.BlockedDue` 子集，真实业务全阻挡可保留健康归属，不隐藏Due或伪造LastConfirmed；部分可执行、错误/未知/执行/续租保护保持，旧零值与默认JSON不变。SQL持久任务继续复用公开Store+StartRuntime，见[接入](docs/codex/OWNERSHIP_SQL_TASKS_GUIDE.md)。
@@ -61,6 +63,12 @@
 - 展示编号不改变服务端认证 UID、Casdoor 在线校验、撤销、WS 或秘密 Claim 加密身份；Manage/ServerManage 禁止设置。启用前先升级全部验证端，不能与旧验证端混用，详见 `docs/codex/TOKEN_DISPLAY_UID_2026-11-04.md`。
 
 - 不序列化任意error，不从错误文字反造结果，不输出payload/身份/凭据或改变SQL事实；不提前确认或扩大重试预算。
+
+## [v1.16.0] - 2026-11-23
+
+- 新增显式ServiceContext.SubscribeSharedKeyBatchEvent及可选Provider批量合同：原SharedKeys组内取同键已就绪连续前缀，最多MaxBatch、不等凑批，复用原N/W、key token、续约、PEL恢复及全部成功后的fenced ACK。
+- 保持原单条入口与Options可比较性；不同类型/重叠处理器保序，MaxBatch为上限。Redis支持，缺能力/自动DLQ组合明确拒绝，原策略不静默降级。无新配置、消息或组持久格式；停稳原回调后启用，原ID幂等及旧/新进程滚动边界见[正式指南与证据](docs/codex/SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)。
+- 真Redis/MySQL与正式旧模块独立PID接管、回归及差轮分别记录，事务减少不等于P99或消费方容量通过；未操作Bitzoom/Full-E4。
 
 ## [v1.15.0] - 2026-11-18
 

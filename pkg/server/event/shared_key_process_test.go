@@ -48,7 +48,7 @@ func TestSharedKeyConsumerProcessFixture(t *testing.T) {
 	bridge := event.NewServiceEventBridge(stream, event.ServiceEventBridgeOptions{SubscriberID: "users"})
 	bridge.SetExternalPublisher(event.NewMQBridge(stream, manager))
 	sub := event.Subscription{}
-	// JSON 让旧基线也能运行同一夹具；旧版本忽略新增要求后将得到真实行为 RED。
+	// 原单条分支保留旧声明；新批量分支只在候选夹具中显式启用，正式旧模块另用版本无关harness验证。
 	require.NoError(t, json.Unmarshal([]byte(`{"Subject":"fills","Reliable":true,"SharedKeys":true,"KeyConcurrency":1}`), &sub))
 	sub.Handler = func(_ context.Context, env *event.Envelope) error {
 		var data sharedProcessEvent
@@ -72,7 +72,23 @@ func TestSharedKeyConsumerProcessFixture(t *testing.T) {
 		record("completed")
 		return nil
 	}
-	stop, err := bridge.SubscribeEvent(sub)
+	var stop func()
+	var err error
+	if os.Getenv("CORE_SHARED_BATCH_MODE") == "1" {
+		stop, err = bridge.SubscribeSharedKeyBatchEvent(event.SharedKeyBatchSubscription{Subject: "fills", MaxBatch: 4, KeyConcurrency: 1, Prefetch: 4, Handler: func(work context.Context, rows []*event.Envelope) error {
+			for _, env := range rows {
+				if err := work.Err(); err != nil {
+					return err
+				}
+				if err := sub.Handler(work, env); err != nil {
+					return err
+				}
+			}
+			return nil
+		}})
+	} else {
+		stop, err = bridge.SubscribeEvent(sub)
+	}
 	require.NoError(t, err)
 	require.NoError(t, client.Set(ctx, prefix+":ready:"+strconv.Itoa(os.Getpid()), "1", 0).Err())
 	for client.Get(ctx, prefix+":stop:"+strconv.Itoa(os.Getpid())).Val() != "1" {
@@ -89,6 +105,7 @@ type sharedProcessSuite struct {
 	client    *redis.Client
 	prefix    string
 	publisher *event.MQBridge
+	batch     bool
 }
 
 func newSharedProcessSuite(t *testing.T) *sharedProcessSuite {
@@ -108,7 +125,7 @@ func newSharedProcessSuite(t *testing.T) *sharedProcessSuite {
 	m := mq.NewManager()
 	m.Register(p)
 	require.NoError(t, m.SetCurrent(p.Name()))
-	return &sharedProcessSuite{t, ctx, client, prefix, event.NewMQBridge(event.NewStream(), m)}
+	return &sharedProcessSuite{t: t, ctx: ctx, client: client, prefix: prefix, publisher: event.NewMQBridge(event.NewStream(), m)}
 }
 func sharedControlRedisAddress() string {
 	if addr := os.Getenv("CORE_SHARED_CONTROL_REDIS_ADDR"); addr != "" {
@@ -123,6 +140,9 @@ func (s *sharedProcessSuite) startWithBroker(addr string) *exec.Cmd {
 	s.t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestSharedKeyConsumerProcessFixture$", "-test.v")
 	cmd.Env = append(os.Environ(), "CORE_SHARED_PROCESS_PREFIX="+s.prefix, "CORE_TEST_REDIS_ADDR="+addr, "CORE_SHARED_CONTROL_REDIS_ADDR="+os.Getenv("CORE_TEST_REDIS_ADDR"))
+	if s.batch {
+		cmd.Env = append(cmd.Env, "CORE_SHARED_BATCH_MODE=1")
+	}
 	file, err := os.CreateTemp(s.t.TempDir(), "consumer-*.log")
 	require.NoError(s.t, err)
 	cmd.Stdout = file

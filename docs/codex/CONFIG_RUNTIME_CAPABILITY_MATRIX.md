@@ -310,3 +310,14 @@
 ## v1.4.6持续归属是显式Go能力合同
 
 本轮不新增ServerConfig JSON开关。通过 [ownership.Manifest/OwnedSubscription](SCOPED_EVENT_OWNERSHIP_GUIDE.md) 声明scope、原subject/group、有限键目录/预算和时限，经ServiceEventBridge→MQManager→Provider校验；正常启动不自动Provision/Bind/Recover。Redis支持，NATS/无MQ拒绝。复用命令8/阻塞16池预算，不按每scope创建client，不改变生命周期容量/回收配置。
+
+## 原SharedKeys组同键批量能力
+
+| 入口/能力 | Redis Streams | NATS JetStream | 边界 |
+| --- | --- | --- | --- |
+| SubscribeSharedKeyBatchEvent / SharedKeyBatchReliableMQProvider | 显式支持 | 明确拒绝 | 无新JSON配置；MaxBatch1..64，不等凑批，不改变有效W和每实例N |
+| 批量与旧单条滚动 | 原SharedKeys组保留 | 不支持 | 不同进程可混跑，同进程同subject形状冲突拒绝；批界可变化，原ID幂等 |
+| 批量自动DLQ MaxDeliveries>0 | 明确拒绝 | 不支持 | 不猜批内失败归责，旧单条有限重试/DLQ保持 |
+| 原生命周期/安全回收 | 沿原必需组/容量/保留/成功ACK | 不扩展 | 不清PEL、重建组、重置游标或改observe |
+
+固定观测名称及真实验证见[批量指南](SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)。

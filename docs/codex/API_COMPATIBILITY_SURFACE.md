@@ -286,3 +286,9 @@ v1.9.1空组迁移补丁不新增/删除公开API、配置或持久字段；沿�
 ## 显式SQL独立组与共享fence（加性MINOR）
 
 Stable新增ownership.GroupWorkBudgetOptions、NewGroupWorkBudget、GroupWorkBudget.Close/Done、GroupWorkRequest、GroupWorkOptions、Options.GroupWork和ServiceContext.NewOwnedWorkBudget。Step与GroupWork互斥，nil保持原Step；预算实例共享且有界，Close等待真实退出。新增SharedFenceTransaction.LockFenceShared/CheckFenceShared，原FenceTransaction/CheckFence/ActivateFence排他合同不变。无必选Provider方法、配置、manifest指纹或SQL/卷/消息格式变化；共享锁需应用显式适配和原SQL事务/业务幂等，见[接入](OWNERSHIP_SQL_TASKS_GUIDE.md)。GroupWork不写Broker模式标记，无法凭本地启动证明所有副本都启用；旧Step副本仍有旧性能合同，混跑不认证新并发能力。未停稳真实回调不做模式热切换。
+
+### 原SharedKeys组同键批量（加性）
+
+新增 `event.SharedKeyBatchSubscription`、`ServiceContext/ServiceEventBridge.SubscribeSharedKeyBatchEvent`、`MQBridge/MQManager.SubscribeSharedKeyBatchReliable` 及可选 `SharedKeyBatchExternalSubscriber` / `SharedKeyBatchReliableMQProvider`。MaxBatch显式1..64；原订阅、必选Provider接口、配置/消息/PEL/游标/原W标记不变。Broker-only入口与同进程单条形状互斥；旧/新独立进程同原SharedKeys组可混跑，批边界不作幂等身份。Redis支持，NATS/Provider切换拒绝；首版自动DLQ策略MaxDeliveries>0明确返回ErrSharedKeyBatchRetryUnsupported，禁止猜测批内归责或静默关闭原策略。完整升级/退回原单条及预算边界见[指南](SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)。
+
+批量MaxBatch仅为上界：连续同类型且唯一匹配handler可合并；类型切换分段，重叠handler或原Stream控制处理器参与时沿原事件顺序逐条执行，避免跨类型或处理器副作用越序。原Provider批的全部分段真实成功才ACK；已提交分段重投仍依原EventID幂等。

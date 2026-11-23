@@ -97,3 +97,13 @@ func (p *Progress) ForUser(user string) []Receipt {
 	}
 	return result
 }
+
+// HandleBatch演示同键前缀；这里只保存内存进度，生产须使用自己的原子持久/幂等事务。
+func (p *Progress) HandleBatch(ctx context.Context, rows []*event.Envelope) error {
+	for _, env := range rows {
+		if err := p.Handle(ctx, env); err != nil {
+			return err
+		}
+	}
+	return nil
+}
