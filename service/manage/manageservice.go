@@ -3,9 +3,7 @@ package manage
 import (
 	"github.com/digitalwayhk/core/pkg/persistence/entity"
 	pt "github.com/digitalwayhk/core/pkg/persistence/types"
-	"github.com/digitalwayhk/core/pkg/server/locale"
 	st "github.com/digitalwayhk/core/pkg/server/types"
-	"github.com/digitalwayhk/core/pkg/utils"
 	"github.com/digitalwayhk/core/service/manage/view"
 )
 
@@ -92,21 +90,12 @@ func (own *ManageService[T]) Routers() []st.IRouter {
 	}
 }
 
-// GetView 根据模型及静态配置生成独立的默认语言视图，供查询做字段转换。
-// View 请求的前置和后置 Hook 只作用于该请求自身的 View。
+// GetView 返回按模型声明生成的查询元数据。展示视图由 View 请求生成。
 func (own *ManageService[T]) GetView() *view.ViewModel {
 	if own.View == nil {
 		return nil
 	}
-	model := new(T)
-	if hook, ok := interface{}(model).(pt.IModelNewHook); ok {
-		hook.NewModel()
-	}
-	mv, _ := own.View.instance.(IManageView)
-	name := utils.GetTypeName(own.View.instance)
-	vm := &view.ViewModel{Name: name, Title: name, ShowComvtp: true, AutoSearch: true}
-	applyViewFields(vm, model, mv, locale.Default)
-	return vm
+	return searchView[T](own.View.instance)
 }
 func (own *ManageService[T]) GetList() interface{} {
 	return entity.NewModelList[T](nil)

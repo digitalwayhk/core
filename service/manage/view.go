@@ -381,7 +381,9 @@ func modelToChildModel(model interface{}, mv IManageView, current string) []*vie
 	utils.DeepForItem(model, func(field, parent reflect.StructField, kind utils.TypeKind) {
 		if kind == utils.Array {
 			child := getChildModel(field, model, mv, current)
-			mv.ViewChildModel(child)
+			if mv != nil {
+				mv.ViewChildModel(child)
+			}
 			childItems = append(childItems, child)
 		}
 	})
@@ -425,7 +427,9 @@ func getChildModel(field reflect.StructField, model interface{}, mv IManageView,
 		vm.IsCheck = false
 		vm.Sortindex = 100
 	}
-	mv.ViewChildModel(vm)
+	if mv != nil {
+		mv.ViewChildModel(vm)
+	}
 	return vm
 }
 func getviewModel(instance interface{}, mv IManageView, name, current string) *view.ViewModel {

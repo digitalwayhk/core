@@ -6,6 +6,7 @@ import (
 
 	"github.com/digitalwayhk/core/pkg/persistence/entity"
 	pt "github.com/digitalwayhk/core/pkg/persistence/types"
+	"github.com/digitalwayhk/core/pkg/server/locale"
 	"github.com/digitalwayhk/core/pkg/server/types"
 	"github.com/digitalwayhk/core/pkg/utils"
 	"github.com/digitalwayhk/core/service/manage/view"
@@ -75,14 +76,37 @@ func (own *Search[T]) Validation(req types.IRequest) error {
 	}
 	return nil
 }
+
+func searchView[T pt.IModel](owner any) *view.ViewModel {
+	model := new(T)
+	name := utils.GetTypeName(owner)
+	schema := &view.ViewModel{
+		Name: name, Title: name,
+		Fields:      modelToFiled(model, nil, locale.Default),
+		ChildModels: modelToChildModel(model, nil, locale.Default),
+	}
+	markUnpublishedFields(schema.Fields)
+	for _, child := range schema.ChildModels {
+		markUnpublishedFields(child.Fields)
+	}
+	return schema
+}
+
+// 保留内部查询的类型转换，同时让使用字段标志校验的 Search Hook 拒绝未发布字段。
+func markUnpublishedFields(fields []*view.FieldModel) {
+	for _, field := range fields {
+		if field.Field == "-" {
+			field.Visible, field.IsSearch, field.Sorter = false, false, false
+		}
+	}
+}
+
 func (own *Search[T]) Do(req types.IRequest) (interface{}, error) {
 	list := own.modelList()
 	if own.SearchItem.Field != nil && own.SearchItem.Foreign != nil {
 		return own.foreignSearch(req)
 	}
-	if schema, ok := own.instance.(IManageView); ok {
-		own.View = schema.GetView()
-	}
+	own.View = searchView[T](own.instance)
 	if own.SearchItem.Parent != nil && own.SearchItem.ChildModel != nil {
 		return own.childSearch(req)
 	}

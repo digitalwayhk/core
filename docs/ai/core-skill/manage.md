@@ -121,6 +121,7 @@ func (own *ProductManage) SearchAfter(
 - 后置阶段先进入 `OnDoAfter`；它返回非 nil data 或 error 时停止，返回 nil 才进入对应的类型 Hook。
 - 主列表 Search 单独进入 `OnSearchBefore/OnSearchAfter`，不会先进入 `OnDoBefore/OnDoAfter`。
 - 外键和子表 Search 使用 `ForeignSearchBefore/After`、`ChildSearchBefore/After` 粗粒度 Hook，不由 `HookedManageService` 转换为 `On...` 方法。
+- 主列表及子表 Search 的 `op.View` 来自当前请求的模型字段与关联声明。它保留字段别名、类型及 `ChildModels`，`json:"-"` 字段的 `Visible`、`IsSearch` 和 `Sorter` 为 false。展示 Hook 只参与 View。业务对筛选和排序的限制应在对应 Search Hook 明确声明。
 - `stop=true` 表示 Hook 已经处理完成，框架不得再执行默认动作；要同时返回最终 data 或明确 error。不要用 `stop=true` 手写普通列表查询。
 
 类型安全 Hook 的签名以 `service/manage/hooks.go` 为准。可运行参考：多层继承看 `examples/03-shop-inheritance`，服务级公共 Hook 看 `examples/06-shop-microservices/*-service/api/manage/common/service_manage.go`。
