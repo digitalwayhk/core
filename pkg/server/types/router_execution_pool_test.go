@@ -2,6 +2,7 @@ package types
 
 import (
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -43,6 +44,69 @@ func TestChannelPoolGetPutUsesSamePool(t *testing.T) {
 
 	if first != second {
 		t.Fatal("RouterInfo 归还和获取必须使用同一个有界对象池")
+	}
+}
+
+func TestRouterInfoConcurrentFirstBorrowUsesBoundedPool(t *testing.T) {
+	const borrowers, capacity = 32, 4
+	info := &RouterInfo{Path: "/api/test/cold-pool", ServiceName: "test", PoolSize: capacity}
+	factoryCalls.Store(0)
+	info.SetInstance(&factoryPoolRouter{})
+	info.Freeze("test")
+	require.Nil(t, info.channelPool.Load(), "注册路由时应保留池的按需初始化")
+
+	start := make(chan struct{})
+	requests := make(chan IRouter, borrowers)
+	var workers sync.WaitGroup
+	for range borrowers {
+		workers.Go(func() {
+			<-start
+			requests <- info.New()
+		})
+	}
+	close(start)
+	workers.Wait()
+	close(requests)
+
+	borrowed := make(map[IRouter]bool, borrowers)
+	for req := range requests {
+		require.NotNil(t, req)
+		require.False(t, borrowed[req], "活跃请求应各自持有独立实例")
+		borrowed[req] = true
+		info.putRouter(req)
+	}
+	for range capacity {
+		require.True(t, borrowed[info.New()], "容量内的请求实例应被复用")
+	}
+	require.False(t, borrowed[info.New()], "池满时应丢弃多余的归还实例")
+	require.EqualValues(t, borrowers+1, factoryCalls.Load())
+}
+
+func BenchmarkRouterInfoPoolBorrowReturn(b *testing.B) {
+	for _, parallel := range []bool{false, true} {
+		name := "Serial"
+		if parallel {
+			name = "Parallel"
+		}
+		b.Run(name, func(b *testing.B) {
+			info := &RouterInfo{Path: "/api/test/pool-bench", ServiceName: "test", PoolSize: 32}
+			info.SetInstance(&plainPoolRouter{})
+			info.Freeze("test")
+			info.putRouter(info.New())
+			b.ReportAllocs()
+			b.ResetTimer()
+			if parallel {
+				b.RunParallel(func(pb *testing.PB) {
+					for pb.Next() {
+						info.putRouter(info.New())
+					}
+				})
+				return
+			}
+			for range b.N {
+				info.putRouter(info.New())
+			}
+		})
 	}
 }
 
@@ -128,6 +192,7 @@ func TestRouterInfoSubscriptionInstanceDoesNotUseRequestPool(t *testing.T) {
 
 	subscription := info.NewSubscription()
 	info.releaseSubscription(subscription)
+	require.Nil(t, info.channelPool.Load(), "长订阅不能初始化请求池")
 	request := info.New()
 
 	if subscription == request {

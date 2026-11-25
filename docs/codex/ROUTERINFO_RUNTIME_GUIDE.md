@@ -41,7 +41,7 @@ func (g *GetProducts) RouterInfo() *types.RouterInfo {
 对象池取得实例 -> Reset -> Parse -> Validation -> Do -> Clean -> 归还对象池
 ```
 
-默认每条路由使用独立、有界的 channel pool。池为空时通过类型工厂创建，池满时丢弃归还实例，不会阻塞请求。实现了 `IRouterFactory` 时优先使用其 `New` 创建实例。
+默认每条路由在首次借用时并发安全地初始化独立、有界的 channel pool。池为空时通过类型工厂创建实例，池满时丢弃归还实例，不会阻塞请求。实现了 `IRouterFactory` 时优先使用其 `New` 创建实例。
 
 简单 Router 可使用默认反射重置。包含嵌套指针、内部缓存、锁、连接、不可清零资源或特殊零值语义时，必须实现：
 

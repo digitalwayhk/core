@@ -47,23 +47,21 @@ func (p *ChannelPool) Put(router IRouter) {
 	}
 }
 
-// 🔧 在 RouterInfo 中使用 ChannelPool
-func (own *RouterInfo) initChannelPool() {
-	if own.channelPool != nil {
-		return
-	}
+// initChannelPool 在首次借用时创建并发布当前路由的池。
+func (own *RouterInfo) initChannelPool() *ChannelPool {
 	own.Lock()
 	defer own.Unlock()
-	if own.channelPool != nil {
-		return
+	if pool := own.channelPool.Load(); pool != nil {
+		return pool
 	}
 	// 已持有 RouterInfo 写锁，直接读取注册期快照字段，避免 Getter 重入 RWMutex。
 	size := own.PoolSize
 	if size <= 0 {
 		size = defaultPoolSize()
 	}
-	own.channelPool = NewChannelPool(own.newRouterInstance, size)
-
+	pool := NewChannelPool(own.newRouterInstance, size)
+	own.channelPool.Store(pool)
+	return pool
 }
 
 // newRouterInstance 通过路由工厂或注册类型创建一个独立实例。
@@ -105,9 +103,11 @@ func (own *RouterInfo) getNew() IRouter {
 		}
 	}()
 
-	own.initChannelPool()
-
-	router := own.channelPool.Get()
+	pool := own.channelPool.Load()
+	if pool == nil {
+		pool = own.initChannelPool()
+	}
+	router := pool.Get()
 	if router == nil {
 		return utils.NewInterface(own.instance).(IRouter)
 	}
@@ -257,8 +257,8 @@ func (own *RouterInfo) putRouter(router IRouter) {
 	own.cleanRouter(router)
 
 	// 🔧 放回创建和获取所使用的同一个有界对象池
-	if own.channelPool != nil {
-		own.channelPool.Put(router)
+	if pool := own.channelPool.Load(); pool != nil {
+		pool.Put(router)
 	}
 }
 

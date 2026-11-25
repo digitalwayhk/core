@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/digitalwayhk/core/pkg/server/config"
@@ -86,7 +87,7 @@ type RouterInfo struct {
 	// 高并发路由可适当增大（如 512），低频管理路由可设为 8 减少内存占用。
 	// 必须在路由注册完成（Freeze）前设置，之后修改无效。
 	PoolSize             int // Deprecated: 注册后请使用 GetPoolSize；仅为源码兼容保留导出字段。
-	channelPool          *ChannelPool
+	channelPool          atomic.Pointer[ChannelPool]
 	webSocketHub         *RouteWebSocketHub
 	cacheRuntime         RouteCacheRuntime
 	externalRateLimit    ExternalRateLimitPolicy
