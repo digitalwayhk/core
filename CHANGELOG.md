@@ -22,6 +22,8 @@
 
 ### Changed
 
+- 标准 Manage Search 从模型声明取得本次查询的字段和子表元数据。展示选项及语言由 View 请求生成。自定义 Search Hook 如果依赖展示字段标志校验筛选或排序，应在对应 Search Hook 声明查询约束。调用 View/Search 工厂的扩展应使用 `New` 返回的请求实例。
+
 - 无需新增配置，policy指纹、StoreID、持久格式、worker/queue、预算及顺序保护保持；溢出或重启缺证明仍保留原件并由应用保守处置，不自动恢复旧paused。v1.9.1同代卷兼容，v1.7.1旧卷的既有迁移边界不变。
 
 ### Deprecated
@@ -33,6 +35,10 @@
 - 无。
 
 ### Fixed
+
+- 隔离标准 Manage View、Search 的池内请求实例与列表，修复并发时结果、分页总数、下拉选项及语言串用。
+- 修复标准 Manage Search 首次查询缺少字段转换元数据的问题。查询沿用模型字段别名、精确类型及子表定义，市场目录等展示 Hook 由 View 执行。
+- 修复首次并发借用 RouterPool 时的初始化竞态。各路由按需发布有界池，稳态借还沿用原有生命周期，WebSocket 长订阅继续独立创建和释放。
 
 - 修复Ownership Runtime既有1个目录gauge和8个错误/撤销/恢复counter被Collector白名单过滤。同时初始化固定Keys的真实目录长度；仅允许9个固定低基数名称，保留动态未知名拒绝、真实零值与不可用缺失的区分；不改变归属、SQL fence、BlockedDue或消息格式。见[验收](docs/codex/OWNERSHIP_METRICS_EXPORT_GAP_2026-11-17.md)。
 
