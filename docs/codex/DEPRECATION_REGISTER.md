@@ -29,7 +29,7 @@
 | 整包 `pkg/dec` | `pkg/server/event`：进程内用 `sc.EventStream.Subscribe`，跨节点用 `sc.NewEventPublisher(subject).Publish` | v0.0.253 | v0.1.0 | dec | 历史进程内事件总线调用方 | `pkg/server/event/*_test.go`；仓库内调用已清零 |
 | 整包 `pkg/localization` | 专用 i18n 库（如 `golang.org/x/text`）与 locale 感知格式化器 | v0.0.253 | v0.1.0 | localization | 历史 i18n 调用方 | 仓库内调用已清零 |
 
-删除条件：仓库内调用清零；futures 等已登记消费方迁移；CHANGELOG Removed 段完整；新旧版本 smoke 证据可复现。
+删除条件包括仓库内调用清零、已登记且仍受支持的消费方完成迁移、CHANGELOG Removed 段完整及新旧版本 smoke 证据可复现。消费方列中的旧 `digitalwayhk/futures` 引用仅为历史，退役状态见[消费方兼容性矩阵](CONSUMER_COMPATIBILITY_MATRIX.md#v1161-manage-查询隔离)。
 
 自定义内部 Socket 表面依据 `socket-to-grpc-v1` 的 MAJOR 变更批准直接删除。Logto、静态服务依赖和顶层遗留配置依据 `logto-legacy-service-config-removal-v1` 直接删除；两者均不进入长期 Deprecated 状态。
 

@@ -111,10 +111,6 @@ case "${1:-quick}" in
   scheduled-workflow-contract)
     "$ROOT/scripts/test-scheduled-workflow-contract.sh"
     ;;
-  consumer-contract)
-    "$ROOT/scripts/test-consumer-futures-contract.sh"
-    "$ROOT/scripts/test-consumer-workflow-contract.sh"
-    ;;
   persistence-unit)
     go test ./pkg/persistence/... -count=1 -timeout=5m
     ;;
@@ -529,7 +525,7 @@ case "${1:-quick}" in
     "$0" integration-external
     ;;
   *)
-    echo "usage: scripts/test.sh {quick|server|security|config-contract|api-compat|public-api|release-contract|release-check-contract|concurrency|concurrency-race|concurrency-stress|ci-contract|web-dist-sync|workflow-contract|scheduled-workflow-contract|consumer-contract|persistence-unit|integration-postgres|integration-postgres-e2e|integration|integration-local|integration-external|integration-external-docker|integration-persistence|integration-casdoor-auth|integration-casdoor-rbac|web-contract|all}" >&2
+    echo "usage: scripts/test.sh {quick|server|security|config-contract|api-compat|public-api|release-contract|release-check-contract|concurrency|concurrency-race|concurrency-stress|ci-contract|web-dist-sync|workflow-contract|scheduled-workflow-contract|persistence-unit|integration-postgres|integration-postgres-e2e|integration|integration-local|integration-external|integration-external-docker|integration-persistence|integration-casdoor-auth|integration-casdoor-rbac|web-contract|all}" >&2
     exit 2
     ;;
 esac

@@ -16,7 +16,11 @@
 | `observational/shop-microservices` | 观察（固定串行） | 否 | 手工、发布候选 | 20 分钟 | `./scripts/test.sh integration-shop-microservices` | Redis | examples/server | `-p 1` 串行运行示例 06 unit、同进程与三进程集成；验证 Manage owner、requestID、SupplierOrder、mTLS 身份及 Order 不暴露端口 |
 | `scheduled/stress` | 定时 | 否 | nightly、手工 | 30 分钟 | `./scripts/test.sh concurrency-stress` | 无 | server lifecycle | 20 轮压力长期稳定后评估提升 |
 | `scheduled/integration` | 定时（真实 driver 契约已通过） | 否 | nightly、手工 | 20 分钟 | `./scripts/test.sh integration-persistence` | Docker Compose | persistence | MySQL/MongoDB/ClickHouse 与清理已通过；连续 scheduled 稳定后评估提升 |
-| `consumer/futures` | 手工、发布候选 | 发布时阻断 | workflow_dispatch | 15 分钟 | `./scripts/test-consumer-futures.sh` | futures 精确 Git commit | release/consumer | token/本地对象库可用时必须通过；不可用明确 blocked，不能记 passed |
+
+## 发布候选的消费方验收
+
+- 旧 Go 后端 `digitalwayhk/futures` 已退役，原固定提交 `203ff8eda53a9691d9409d3ee32aa5868fa1d61f` 的 smoke 作为历史记录保留。Core 的 `web/admin` 内嵌产物检查继续执行。
+- 当前受支持的 Bitzoom 按发布范围在其仓库执行验收，并在[消费方兼容性矩阵](CONSUMER_COMPATIBILITY_MATRIX.md)登记精确源码、Core 候选和结果。Core 正式模式验证发布契约。Bitzoom 候选源码真库验证、正式模块接入与实际部署分别记录。
 
 ## 外部能力状态
 

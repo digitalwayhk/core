@@ -6,7 +6,7 @@ GATE="${1:-}"
 
 usage() {
   cat >&2 <<'EOF'
-usage: scripts/ci.sh {required/quick|required/contracts|required/ai-skill|required/web-dist-sync|required/server-manage|required/simple-shop|required/race|observational/persistence|observational/casdoor-rbac|observational/shop-microservices|scheduled/stress|scheduled/integration|consumer/futures}
+usage: scripts/ci.sh {required/quick|required/contracts|required/ai-skill|required/web-dist-sync|required/server-manage|required/simple-shop|required/race|observational/persistence|observational/casdoor-rbac|observational/shop-microservices|scheduled/stress|scheduled/integration}
 EOF
 }
 
@@ -46,9 +46,6 @@ case "$GATE" in
     ;;
   scheduled/integration)
     command=("$ROOT/scripts/test.sh" integration-persistence)
-    ;;
-  consumer/futures)
-    command=("$ROOT/scripts/test-consumer-futures.sh")
     ;;
   *)
     usage

@@ -5,13 +5,21 @@
 | 消费方 | 本地 commit | 工具链 | Core 锁定 | 状态 | Smoke |
 | --- | --- | --- | --- | --- | --- |
 | bitzoom | `4b2b18a8298d47ec1edd3f8dabd1d7c086a2d49c` | Go 1.26.6 | 候选 `v0.0.248-0.20260906080609-e7cf45a7e9db` | 当前重构消费方；已迁移 gRPC/full-e4 | 临时 archive 中 bootstrap + contract 行为测试、全仓 Go 编译通过；未修改消费方工作区 |
-| futures | `203ff8eda53a9691d9409d3ee32aa5868fa1d61f` | Go 1.26.1 | `v0.0.247` | 直接消费 | gateway/worker 行为测试 + services 根包仅编译，均通过临时 `go.work` 指向候选 Core |
+| 旧 Go 后端 `digitalwayhk/futures` | `203ff8eda53a9691d9409d3ee32aa5868fa1d61f` | Go 1.26.1 | `v0.0.247` | 已退役，历史记录 | 2026-07 历史 smoke 使用临时 `go.work` 指向当时的候选 Core，覆盖 gateway/worker 行为与 services 根包编译 |
 | omni-flow-ai/grok | `6865e7c497b76ffd883d56998f2db4669f9c02be` | backend Go 1.24.1 | not-applicable | backend `go.mod` 不依赖 core | 在 core 发布门禁中不运行；由该项目自身构建验证 |
 | ops-ai | `78499df57832577ac0358b7137f0ee39cf9db135` | Node/TypeScript | not-applicable | 当前仓库无 Go module/core 依赖 | 在 core 发布门禁中不运行；执行其自身 agent/build 流程 |
 | ai-ops-platform（提交态） | `a64a3bbf03a014dd0b520f1bf55ab1caa20aaecd` | Go 1.26.0 | `v0.0.247`（`git show a64a3bb:go.mod`） | 可选兼容参考，非当前 ops-ai；可从该 commit 复现 | 仅在仓库恢复为活动消费方后运行其 Go smoke |
 | ai-ops-platform（脏工作树旁注） | 同上 HEAD，但 `go.mod`/`go.sum` 等未提交 | Go 1.26.0 | 工作树曾出现未提交 `v0.0.248-0.20260611104225-b17bfabcd8af`；**不可**与上列 commit 同时当作已提交锁定 | 非生产证据；仅说明本地漂移，不得作为发布锁定 | 不作为 core 发布门禁通过条件 |
 
 生产消费方必须使用 tag 或精确 commit。移动开发分支只用于临时验证，不得写入生产锁定列。
+
+## v1.16.1 Manage 查询隔离
+
+旧 `digitalwayhk/futures` 已停止使用，其固定 smoke 自本轮退出发布门槛。历史提交在 v1.16.0 和本轮源码候选上均因先前获批退役的 `RunIp` 编译失败，保留原失败结论。Bitzoom 及同名的前端仓库是独立项目。
+
+第一批仅含 Bitzoom Trades 和 Positions。业务提交 `062513d7f5e46b0d227ec0b2612021f27d849134` 的已提交依赖为 Core v1.15.0。在临时源码副本以 Core `095008e56f93e57b469a3a0696d4a3f555d52032` 验证已注册 Manage 的真 MySQL 冷池并发、复用、跨市场主子表和同修订仓位风险，连续三轮 race 通过。
+
+正式 Core 标签可下载后，两服务须在实际业务提交中锁定正式模块，复跑真库用例，按镜像 digest 与部署清单核验 Full-E4 原单。Funds 属第二批，独立接线、锁定和复验冷账头、账腿、`Entries.CreatedAt` 排序及分页。正式依赖接入与部署复验当前均未执行。
 
 ## v1.8.1 归属WS退出竞态（2026-11-02）
 
@@ -110,7 +118,7 @@ Bitzoom 升级后应复测 Simple-E4 Manage FuturesSpec 重复市场、普通未
 Internal fallback 应暂时保留并降级为兜底。本文不把 Core 本地测试当作 Bitzoom smoke；消费方
 实际升级、真实 MySQL/HTTP 回归和部署状态均为 `NOT RUN`，完成后再登记精确 commit 与结果。
 
-## 任务 15.5 消费方验证
+## 历史记录：任务 15.5 与已退役 futures
 
 2026-07-13 使用 `/private/tmp` 临时 `go.work` 将 futures 指向当前 Core 工作树，未修改 futures 的 `go.mod/go.sum`。Go 因 futures 的 `go 1.26.1` 要求自动选择 1.26.5；以下 smoke 退出码为 0：
 
@@ -120,7 +128,7 @@ go test ./gateway/api/... ./internal/pkg/services/... -count=1 -timeout=10m
 
 omni-flow/grok 与当前 ops-ai 已按上表证据判定 not-applicable，不伪造 Core 消费测试结果。
 
-## 任务 16.5 门禁收敛
+## 历史记录：任务 16.5 与已退役 futures 门禁
 
 矩阵原命令包含 `./internal/pkg/services/...` 的全部行为测试，但同一精确 futures commit 在其锁定 Core `v0.0.247` 下已有服务注册、心跳和 Redis mock 失败，不能作为候选 Core 的有效通过基线。任务 16.5 将可复现 smoke 收敛为：
 
@@ -131,7 +139,7 @@ go test ./internal/pkg/services -run '^$' -count=1 -timeout=10m
 
 第一条运行基线稳定行为，第二条仍编译 services 根包以捕获 Go API 破坏。已知红行为测试不计为候选通过，也不伪装成已验证；其修复属于 futures owner。
 
-## gRPC MAJOR 候选约束
+## 历史记录：已退役 futures 的 gRPC MAJOR 候选
 
 2026-07-17 在 futures 精确提交 `e0bc32088b2125bb5d6e8880ef37c5b033541b5e` 上，以临时 `go.work` 指向 Core `3d6b888`，未修改 futures 的 `go.mod/go.sum`：
 
@@ -144,7 +152,7 @@ go test ./internal/pkg/services -run '^$' -count=1 -timeout=10m
 
 配置扫描发现 `docker/local/etc` 下 13 份 JSON 仍含顶层 `SocketPort`。通过 Core `ReadConfig` 加载临时 `gateway.json` 副本时，`migrateConfig` 会先移除已废弃的 Socket 字段；随后 `conf.MustLoad` 因既有 `Telemetry.Batcher=jaeger` 不属于 go-zero 当前允许值而 fail closed。该失败不是本次 Socket 删除引入，但会阻止消费方原样升级。futures 需先选择当前受支持的 telemetry exporter 并更新这些配置，再复跑迁移后的完整配置 smoke。
 
-旧 futures 工作树仍含 `SocketPort` 与 `Telemetry.Batcher=jaeger`，因此必须继续锁定 `v0.0.247`，不得升级到 Core v1。它是旧系统对照，不作为已完成 gRPC 迁移的 Bitzoom v1 候选证据。
+当时旧 futures 工作树仍含 `SocketPort` 与 `Telemetry.Batcher=jaeger`，因此当时保留 `v0.0.247` 锁定。现已退役，原结果只用于复现历史。
 
 ## Bitzoom v1 候选刷新
 
@@ -160,7 +168,7 @@ go test -exec=/usr/bin/true ./... -count=1 -timeout=15m
 
 解析出的候选版本为 `v0.0.248-0.20260906080609-e7cf45a7e9db`；bootstrap、全部 contract 行为测试和全仓 Go 编译均退出 0。archive 不含 `.git` 与三个前端/Casdoor 子模块，因此依赖这些仓库元数据的 architecture 行为测试不作为本次证据；需要真实 MySQL/Redis 的 fullsystem、orderedtradefill 与用户市场 UAT 也明确为 `NOT RUN`，不以编译替代。
 
-本次证据证明 Bitzoom 已跨过 Socket→gRPC 的源码、配置与全仓编译迁移边界，解除 Core v1 tag 的消费方配置阻断。旧 futures 仍停留在 `v0.0.247`；若未来迁移，必须独立修改配置并重跑其完整 smoke。
+本次证据证明 Bitzoom 已跨过 Socket→gRPC 的源码、配置与全仓编译迁移边界，解除 Core v1 tag 的消费方配置阻断。同期的旧 futures 锁定仍为 `v0.0.247`，现已退役。
 
 ## 可信内部调用方的消费方迁移
 

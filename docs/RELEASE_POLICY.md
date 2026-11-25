@@ -11,10 +11,10 @@
 1. 工作区干净，HEAD 为计划发布提交。
 2. `CHANGELOG.md` 的 Unreleased 包含本次变更、迁移和安全影响。
 3. `api-compat`、`public-api`、`config-contract`、`security` 全部通过。
-4. 公共 API 破坏必须有批准记录、迁移说明和消费方 smoke 证据。
+4. 公共 API 破坏必须有批准记录、迁移说明和受支持消费方 smoke 证据。消费方的支持范围和按版本验收结果以[消费方兼容性矩阵](codex/CONSUMER_COMPATIBILITY_MATRIX.md)为准，已退役项目仅保留历史记录。
 5. 废弃项满足登记窗口，不能提前删除。
 6. 发布人显式创建签名或 annotated tag；脚本不得自动 tag、push 或发布。
-7. 经批准的直接删除不得进入 PATCH/MINOR；候选版本必须提升 MAJOR，并在消费方矩阵记录精确提交 smoke。
+7. 经批准的直接删除不得进入 PATCH/MINOR；候选版本必须提升 MAJOR，并在消费方矩阵记录受支持消费方的精确提交 smoke。
 8. Core 发布使用已提交的 `pkg/server/run/dist`，通过 `go:embed` 嵌入二进制；内嵌产物须通过现有 `check-web-dist-sync` 检查。普通 Go 消费方无需获取前端子模块。子模块精确 SHA 的远端可获取性属于前端源码维护、重建及独立部署检查，不作为使用既有内嵌产物的 Core 发布阻断。
 
 ## 发布流程
