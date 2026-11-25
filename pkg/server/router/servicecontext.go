@@ -2140,8 +2140,25 @@ func (own *ServiceContext) CallTargetNode(ctx context.Context, traceid string, a
 	return response, nil
 }
 func (own *ServiceContext) CallServiceUseApi(api types.IRouter) (types.IResponse, error) {
+	return own.CallService(own.serviceAPIPayload(api))
+}
+
+// CallServiceUseApiWithPreSendReselect opts a read route into at most one
+// alternate endpoint from the same discovery snapshot after a failed transport
+// preflight. The caller's context covers both selections and the single send.
+// Once sending begins, every outcome is final for this call.
+func (own *ServiceContext) CallServiceUseApiWithPreSendReselect(ctx context.Context, api types.IRouter) (types.IResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	payload := own.serviceAPIPayload(api)
+	ctx = types.ContextWithTrustedInternalCaller(ctx, own.Service.Name)
+	return own.callServiceSync(ctx, payload, &servicePreSendAlternate{})
+}
+
+func (own *ServiceContext) serviceAPIPayload(api types.IRouter) *types.PayLoad {
 	info := api.RouterInfo()
-	pl := &types.PayLoad{
+	return &types.PayLoad{
 		TraceID:       strconv.Itoa(int(own.NewID())),
 		SourceService: own.Service.Name,
 		SourcePath:    "",
@@ -2154,7 +2171,6 @@ func (own *ServiceContext) CallServiceUseApi(api types.IRouter) (types.IResponse
 		Instance:      api,
 		HttpMethod:    info.GetMethod(),
 	}
-	return own.CallService(pl)
 }
 func (own *ServiceContext) CallService(payload *types.PayLoad, callback ...func(res types.IResponse)) (types.IResponse, error) {
 	return own.callService(payload, callback...)
@@ -2191,13 +2207,13 @@ func (own *ServiceContext) OwnsServiceKey(ctx context.Context, serviceName, hash
 }
 
 func (own *ServiceContext) callService(payload *types.PayLoad, callback ...func(res types.IResponse)) (types.IResponse, error) {
-	res := &Response{}
 	ctx := context.Background()
 	if payload != nil && own != nil && own.Service != nil {
 		payload.SourceService = own.Service.Name
 		ctx = types.ContextWithTrustedInternalCaller(ctx, own.Service.Name)
 	}
 	if callback != nil {
+		res := &Response{}
 		ch := make(chan types.IResponse)
 		go func(own *ServiceContext, errcallback ...func(res types.IResponse)) {
 			start := time.Now()
@@ -2214,36 +2230,41 @@ func (own *ServiceContext) callService(payload *types.PayLoad, callback ...func(
 			json.Unmarshal(values, res)
 			ch <- res
 		}(own, callback[1:]...)
-		res := <-ch
-		if res != nil {
-			callback[0](res)
+		result := <-ch
+		if result != nil {
+			callback[0](result)
 		}
-	} else {
-		start := time.Now()
-		values, protocol, err := own.invokePayload(ctx, payload)
-		own.recordServiceCall(payload, protocol, err, time.Since(start))
-		if err != nil {
-			logx.Errorw("service_call_failed",
-				logx.Field("service", own.Service.Name),
-				logx.Field("target_service", payload.TargetService),
-				logx.Field("target_route", payload.TargetPath),
-				logx.Field("trace_id", payload.TraceID),
-				logx.Field("error", err),
-			)
-			return nil, err
-		}
-		err = json.Unmarshal(values, res)
-		if err != nil {
-			logx.Errorw("service_response_decode_failed",
-				logx.Field("service", own.Service.Name),
-				logx.Field("target_service", payload.TargetService),
-				logx.Field("target_route", payload.TargetPath),
-				logx.Field("trace_id", payload.TraceID),
-				logx.Field("response_bytes", len(values)),
-				logx.Field("error", err),
-			)
-			return nil, err
-		}
+		return result, nil
+	}
+	return own.callServiceSync(ctx, payload, nil)
+}
+
+func (own *ServiceContext) callServiceSync(ctx context.Context, payload *types.PayLoad, alternate *servicePreSendAlternate) (types.IResponse, error) {
+	res := &Response{}
+	start := time.Now()
+	values, protocol, err := own.invokePayloadWithAlternate(ctx, payload, alternate)
+	own.recordServiceCall(payload, protocol, err, time.Since(start))
+	if err != nil {
+		logx.Errorw("service_call_failed",
+			logx.Field("service", own.Service.Name),
+			logx.Field("target_service", payload.TargetService),
+			logx.Field("target_route", payload.TargetPath),
+			logx.Field("trace_id", payload.TraceID),
+			logx.Field("error", err),
+		)
+		return nil, err
+	}
+	err = json.Unmarshal(values, res)
+	if err != nil {
+		logx.Errorw("service_response_decode_failed",
+			logx.Field("service", own.Service.Name),
+			logx.Field("target_service", payload.TargetService),
+			logx.Field("target_route", payload.TargetPath),
+			logx.Field("trace_id", payload.TraceID),
+			logx.Field("response_bytes", len(values)),
+			logx.Field("error", err),
+		)
+		return nil, err
 	}
 	return res, nil
 }
@@ -2270,6 +2291,10 @@ func (own *ServiceContext) recordServiceCall(payload *types.PayLoad, protocol st
 }
 
 func (own *ServiceContext) invokePayload(ctx context.Context, payload *types.PayLoad) ([]byte, string, error) {
+	return own.invokePayloadWithAlternate(ctx, payload, nil)
+}
+
+func (own *ServiceContext) invokePayloadWithAlternate(ctx context.Context, payload *types.PayLoad, alternate *servicePreSendAlternate) ([]byte, string, error) {
 	if payload == nil || payload.TargetService == "" || payload.TargetPath == "" {
 		return nil, "unknown", fmt.Errorf("%w: target service and path are required", ErrTargetServiceUnavailable)
 	}
@@ -2300,7 +2325,7 @@ func (own *ServiceContext) invokePayload(ctx context.Context, payload *types.Pay
 		} else if payload.ServiceHashKey != "" {
 			resolved, err = resolver.ResolveWithKey(ctx, payload.TargetService, payload.ServiceHashKey)
 		} else {
-			resolved, err = resolver.Resolve(ctx, payload.TargetService)
+			resolved, err = resolver.resolve(ctx, payload.TargetService, "", alternate)
 		}
 		if err != nil {
 			return nil, "grpc", err
@@ -2322,7 +2347,7 @@ func (own *ServiceContext) invokePayload(ctx context.Context, payload *types.Pay
 	} else {
 		return nil, "grpc", fmt.Errorf("%w: resolver is unavailable", ErrTargetServiceUnavailable)
 	}
-	return own.sendPayload(ctx, payload, endpoints)
+	return own.sendPayloadWithAlternate(ctx, payload, endpoints, alternate)
 }
 
 func (own *ServiceContext) dispatchLocal(ctx context.Context, payload *types.PayLoad, target *ServiceContext) ([]byte, error) {
@@ -2380,6 +2405,10 @@ func (own *ServiceContext) dispatchLocal(ctx context.Context, payload *types.Pay
 // sendPayload 在发送前完成协议选择和健康预检。MaxRetries 只作用于预检；
 // 一旦 Transport.Send 开始，无论结果是否确定，都不会重试或切换协议。
 func (own *ServiceContext) sendPayload(ctx context.Context, payload *types.PayLoad, endpoints transport.TransportEndpoints) ([]byte, string, error) {
+	return own.sendPayloadWithAlternate(ctx, payload, endpoints, nil)
+}
+
+func (own *ServiceContext) sendPayloadWithAlternate(ctx context.Context, payload *types.PayLoad, endpoints transport.TransportEndpoints, alternate *servicePreSendAlternate) ([]byte, string, error) {
 	if own.TransportSelector != nil {
 		maxRetries := own.Config.Transport.MaxRetries
 		if maxRetries <= 0 {
@@ -2389,6 +2418,13 @@ func (own *ServiceContext) sendPayload(ctx context.Context, payload *types.PayLo
 			ctx, own.TransportSelector, payload, endpoints,
 			maxRetries, own.Config.Transport.RetryDelay,
 		)
+		if errors.Is(err, transport.ErrNoTransport) && ctx.Err() == nil {
+			if node := alternate.pick(); node != nil {
+				payload.TargetAddress, payload.TargetPort = node.Address, node.Port
+				endpoints = serviceTransportEndpoints(node.Address, node.Port, node.GRPCPort)
+				selection, err = transport.SelectWithRetry(ctx, own.TransportSelector, payload, endpoints, 1, 0)
+			}
+		}
 		if err != nil {
 			return nil, "grpc", err
 		}
