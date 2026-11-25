@@ -24,18 +24,28 @@ func NewSearch[T pt.IModel](instance interface{}) *Search[T] {
 	}
 }
 func (own *Search[T]) New(instance interface{}) types.IRouter {
-	if own.instance == nil {
-		if prh, ok := instance.(types.IPackRouterHook); ok {
-			own.instance = prh.GetInstance()
-		} else {
-			own.instance = instance
+	if own.instance != nil {
+		instance = own.instance
+	} else if prh, ok := instance.(types.IPackRouterHook); ok {
+		instance = prh.GetInstance()
+	}
+	return NewSearch[T](instance)
+}
+
+// Clean 归还池前释放查询及结果引用，下一请求重新获取 ModelList。
+func (own *Search[T]) Clean() {
+	own.list = nil
+	own.SearchItem = nil
+	own.View = nil
+}
+
+func (own *Search[T]) modelList() *entity.ModelList[T] {
+	if own.list == nil {
+		if owner, ok := own.instance.(IGetModelList); ok {
+			own.list = owner.GetList().(*entity.ModelList[T])
 		}
 	}
-	if gml, ok := own.instance.(IGetModelList); ok {
-		list := gml.GetList()
-		own.list = list.(*entity.ModelList[T])
-	}
-	return own
+	return own.list
 }
 
 func (own *Search[T]) Parse(req types.IRequest) error {
@@ -45,7 +55,7 @@ func (own *Search[T]) Parse(req types.IRequest) error {
 		return err
 	}
 	if own.SearchItem.Parent != nil {
-		item := own.list.NewItem()
+		item := own.modelList().NewItem()
 		values, err := json.Marshal(own.SearchItem.Parent)
 		if err != nil {
 			return err
@@ -66,12 +76,12 @@ func (own *Search[T]) Validation(req types.IRequest) error {
 	return nil
 }
 func (own *Search[T]) Do(req types.IRequest) (interface{}, error) {
-	var view IManageView = own.instance.(IManageView)
-	if view != nil {
-		own.View = view.GetView()
-	}
+	list := own.modelList()
 	if own.SearchItem.Field != nil && own.SearchItem.Foreign != nil {
 		return own.foreignSearch(req)
+	}
+	if schema, ok := own.instance.(IManageView); ok {
+		own.View = schema.GetView()
 	}
 	if own.SearchItem.Parent != nil && own.SearchItem.ChildModel != nil {
 		return own.childSearch(req)
@@ -86,7 +96,6 @@ func (own *Search[T]) Do(req types.IRequest) (interface{}, error) {
 			return nil, err
 		}
 	}
-	list := own.list
 	item := own.SearchItem.ToSearchItem()
 	item.Model = list.NewItem()
 	if bm, ok := item.Model.(pt.IIsPreload); ok {

@@ -27,15 +27,17 @@ func NewView[T pt.IModel](instance interface{}) *View[T] {
 	}
 }
 func (own *View[T]) New(instance interface{}) types.IRouter {
-	if own.instance == nil {
-		if prh, ok := instance.(types.IPackRouterHook); ok {
-			own.instance = prh.GetInstance()
-		} else {
-			own.instance = instance
-		}
+	if own.instance != nil {
+		instance = own.instance
+	} else if prh, ok := instance.(types.IPackRouterHook); ok {
+		instance = prh.GetInstance()
 	}
-	return own
+	return NewView[T](instance)
 }
+
+// Clean 归还池前释放请求生成的视图。
+func (own *View[T]) Clean() { own.Model = nil }
+
 func (own *View[T]) Parse(req types.IRequest) error {
 	if ms, ok := own.instance.(IManageService); ok {
 		err := ms.ParseBefore(own, req)
@@ -84,12 +86,14 @@ func (own *View[T]) Do(req types.IRequest) (interface{}, error) {
 	}
 	model := list.NewItem()
 	current := locale.FromRequest(req)
-	mv, vm := own.getmv(req, current)
-	vm.Fields = modelToFiled(model, mv, current)
-	if mv != nil {
-		vm.ChildModels = modelToChildModel(model, mv, current)
-		mv.ViewModel(vm)
+	if service, ok := own.instance.(IManageService); ok {
+		if _, ok := own.instance.(IManageView); ok {
+			// 保留原有的第二次前置调用，仅在 View 请求执行。
+			service.DoBefore(own, req)
+		}
 	}
+	mv, vm := own.getmv(current)
+	applyViewFields(vm, model, mv, current)
 	if vm != nil {
 		if title := localeViewTitle(own.instance, current); title != "" {
 			vm.Title = title
@@ -98,18 +102,25 @@ func (own *View[T]) Do(req types.IRequest) (interface{}, error) {
 	own.Model = vm
 	if view, ok := own.instance.(IManageService); ok {
 		view.DoAfter(own, req)
-		//return data, err
 	}
 	return own.Model, nil
 }
-func (own *View[T]) getmv(req types.IRequest, current string) (IManageView, *view.ViewModel) {
+
+func applyViewFields(vm *view.ViewModel, model interface{}, mv IManageView, current string) {
+	vm.Fields = modelToFiled(model, mv, current)
+	if mv != nil {
+		vm.ChildModels = modelToChildModel(model, mv, current)
+		mv.ViewModel(vm)
+	}
+}
+
+func (own *View[T]) getmv(current string) (IManageView, *view.ViewModel) {
 	vm := &view.ViewModel{}
 	vm.ShowComvtp = true
 	vm.AutoSearch = true
 	if own.instance != nil {
 		if mv, ok := own.instance.(IManageView); ok {
 			if ms, ok := own.instance.(IManageService); ok {
-				ms.DoBefore(own, req)
 				vm.Name = utils.GetTypeName(own.instance)
 				vm.Title = vm.Name
 				vm.Commands = make([]*view.CommandModel, 0)

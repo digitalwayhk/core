@@ -3,7 +3,9 @@ package manage
 import (
 	"github.com/digitalwayhk/core/pkg/persistence/entity"
 	pt "github.com/digitalwayhk/core/pkg/persistence/types"
+	"github.com/digitalwayhk/core/pkg/server/locale"
 	st "github.com/digitalwayhk/core/pkg/server/types"
+	"github.com/digitalwayhk/core/pkg/utils"
 	"github.com/digitalwayhk/core/service/manage/view"
 )
 
@@ -89,8 +91,22 @@ func (own *ManageService[T]) Routers() []st.IRouter {
 		own.Release,
 	}
 }
+
+// GetView 根据模型及静态配置生成独立的默认语言视图，供查询做字段转换。
+// View 请求的前置和后置 Hook 只作用于该请求自身的 View。
 func (own *ManageService[T]) GetView() *view.ViewModel {
-	return own.View.Model
+	if own.View == nil {
+		return nil
+	}
+	model := new(T)
+	if hook, ok := interface{}(model).(pt.IModelNewHook); ok {
+		hook.NewModel()
+	}
+	mv, _ := own.View.instance.(IManageView)
+	name := utils.GetTypeName(own.View.instance)
+	vm := &view.ViewModel{Name: name, Title: name, ShowComvtp: true, AutoSearch: true}
+	applyViewFields(vm, model, mv, locale.Default)
+	return vm
 }
 func (own *ManageService[T]) GetList() interface{} {
 	return entity.NewModelList[T](nil)
@@ -145,7 +161,7 @@ func (own *ManageService[T]) SearchAfter(sender interface{}, result *view.TableD
 		if len(items) > 0 {
 			var list *entity.ModelList[T]
 			if search, ok := sender.(*Search[T]); ok {
-				list = search.list
+				list = search.modelList()
 			}
 			if list == nil {
 				list, _ = own.GetList().(*entity.ModelList[T])

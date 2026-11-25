@@ -222,35 +222,51 @@ func (own *SearchItem) ToSearchItem() *types.SearchItem {
 	if own.View != nil {
 		for _, w := range item.WhereList {
 			field := own.View.ViewField(w.Column)
-			if field != nil {
-				if field.Type != utils.GetTypeName(w.Value) {
-					if field.Type == "datetime" {
-						layout := ""
-						if field.DataTimeType.IsDate {
-							layout = "2006-01-02"
-						}
-						if field.DataTimeType.IsTime {
-							if layout == "" {
-								layout = " 15:04:05"
-							} else {
-								layout += " 15:04:05"
-							}
-
-						}
-						val, err := time.Parse(layout, strings.Trim(reflect.ValueOf(w.Value).String(), " "))
-						if err != nil {
-							logx.Error(err)
-						}
-						w.Value = val
-						continue
-					}
-					w.Column = field.PropField
-					w.Value, _ = utils.AnyToTypeData(w.Value, field.FieldType)
+			if field == nil {
+				continue
+			}
+			if field.PropField != "" {
+				w.Column = field.PropField
+			}
+			if w.Value == nil || reflect.TypeOf(w.Value) == field.FieldType {
+				continue
+			}
+			switch reflect.TypeOf(w.Value).Kind() {
+			case reflect.Array, reflect.Slice:
+				// IN、BETWEEN 等查询需要保留参数的集合形状。
+				continue
+			}
+			if field.Type == "datetime" {
+				if value, ok := w.Value.(string); ok {
+					w.Value = parseSearchTime(value, field.DataTimeType)
 				}
+			} else if field.FieldType != nil {
+				w.Value, _ = utils.AnyToTypeData(w.Value, field.FieldType)
 			}
 		}
 	}
 	return item
+}
+
+func parseSearchTime(value string, format DataTimeTypeModel) time.Time {
+	const date, clock = "2006-01-02", "15:04:05"
+	value = strings.TrimSpace(value)
+	layout := date
+	if format.IsTime {
+		layout = clock
+		if format.IsDate {
+			layout = date + " " + clock
+		}
+	}
+	parsed, err := time.Parse(layout, value)
+	if err != nil && layout == date {
+		// View 后置 Hook 可以为默认日期字段启用时分秒。
+		parsed, err = time.Parse(date+" "+clock, value)
+	}
+	if err != nil {
+		logx.Error(err)
+	}
+	return parsed
 }
 
 type TableData struct {

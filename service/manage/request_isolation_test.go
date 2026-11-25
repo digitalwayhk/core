@@ -103,7 +103,6 @@ func newDefaultsWithResolvedList(action *mockDataAction) *defaultsWithResolvedLi
 		list: entity.NewModelList[testItem](action),
 	}
 	owner.ManageService = manage.NewManageService[testItem](owner)
-	owner.Search.New(owner)
 	return owner
 }
 
@@ -118,14 +117,12 @@ func (d *defaultsWithResolvedList) GetDefaultItems() []*testItem {
 func TestSearchAfterUsesResolvedSearchModelList(t *testing.T) {
 	action := &mockDataAction{}
 	owner := newDefaultsWithResolvedList(action)
-	owner.Search.SearchItem = &view.SearchItem{Page: 1, Size: 10}
-	result := &view.TableData{}
-
-	actual, err := owner.SearchAfter(owner.Search, result, &crudRequest{})
+	search := owner.Search.New(owner).(*manage.Search[testItem])
+	search.SearchItem = &view.SearchItem{Page: 1, Size: 10}
+	actual, err := search.Do(&crudRequest{})
 	require.NoError(t, err)
-	require.Same(t, result, actual)
 	require.Len(t, action.inserted, 1)
-	assert.Equal(t, int64(1), result.Total)
+	assert.Equal(t, int64(1), actual.(*view.TableData).Total)
 }
 
 func TestSearchAfterDefaultItemsLegacyFallback(t *testing.T) {
