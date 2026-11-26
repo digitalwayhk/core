@@ -74,7 +74,7 @@ func (r *ServiceResolver) SetProtocols(protocols ...string) {
 }
 
 func (r *ServiceResolver) Resolve(ctx context.Context, serviceName string) (*ResolvedService, error) {
-	return r.resolve(ctx, serviceName, "")
+	return r.resolve(ctx, serviceName, "", nil)
 }
 
 // ResolveWithKey 使用稳定业务 key 选择目标实例；空 key 会失败，不能退回轮询。
@@ -83,7 +83,7 @@ func (r *ServiceResolver) ResolveWithKey(ctx context.Context, serviceName, hashK
 	if hashKey == "" {
 		return nil, fmt.Errorf("%w: service hash key is empty", ErrTargetServiceUnavailable)
 	}
-	return r.resolve(ctx, serviceName, hashKey)
+	return r.resolve(ctx, serviceName, hashKey, nil)
 }
 
 // ResolveInstance 只解析归属权威指定的实例，禁止退到其他健康哈希候选。
@@ -113,7 +113,34 @@ func (r *ServiceResolver) ResolveInstance(ctx context.Context, serviceName, inst
 	return nil, ErrTargetServiceUnavailable
 }
 
-func (r *ServiceResolver) resolve(ctx context.Context, serviceName, hashKey string) (*ResolvedService, error) {
+// servicePreSendAlternate retains the already filtered discovery snapshot. Only
+// a failed preflight walks it, without advancing the round-robin cursor again.
+type servicePreSendAlternate struct {
+	primary *cluster.NodeInfo
+	healthy []*cluster.NodeInfo
+}
+
+func (snapshot *servicePreSendAlternate) pick() *cluster.NodeInfo {
+	if snapshot == nil || snapshot.primary == nil {
+		return nil
+	}
+	primary := snapshot.primary
+	for _, node := range snapshot.healthy {
+		if node.ID == primary.ID || (node.ServiceInstanceID != "" && node.ServiceInstanceID == primary.ServiceInstanceID) {
+			continue
+		}
+		// A different registry identity can advertise the same physical endpoint.
+		if node.Address == primary.Address &&
+			((node.GRPCPort > 0 && node.GRPCPort == primary.GRPCPort) ||
+				(node.Port > 0 && node.Port == primary.Port)) {
+			continue
+		}
+		return node
+	}
+	return nil
+}
+
+func (r *ServiceResolver) resolve(ctx context.Context, serviceName, hashKey string, alternate *servicePreSendAlternate) (*ResolvedService, error) {
 	serviceName = strings.ToLower(strings.TrimSpace(serviceName))
 	if serviceName == "" {
 		return nil, fmt.Errorf("%w: service name is empty", ErrTargetServiceUnavailable)
@@ -161,6 +188,9 @@ func (r *ServiceResolver) resolve(ctx context.Context, serviceName, hashKey stri
 	node, err := balancer.Pick(ctx, healthy, hint)
 	if err != nil {
 		return nil, fmt.Errorf("%w: service=%s: %v", ErrTargetServiceUnavailable, serviceName, err)
+	}
+	if alternate != nil {
+		alternate.primary, alternate.healthy = node, healthy
 	}
 	return &ResolvedService{
 		NodeID:            node.ID,
