@@ -1,6 +1,7 @@
 package run
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -307,6 +308,12 @@ func (own *WebServer) Start() {
 		var err error
 		constructed, err = own.initServer()
 		if err != nil {
+			if err == context.Canceled && own.stopped.Load() {
+				own.endInitialization()
+				own.markRunReady()
+				own.markRunDone()
+				return
+			}
 			panic(err)
 		}
 		group := service.NewServiceGroup()
@@ -331,6 +338,11 @@ func (own *WebServer) Stop() {
 	own.shutdownOnce.Do(func() {
 		own.closeStopChannel()
 		if !started {
+			for _, ctx := range own.serviceContextSnapshot() {
+				if ctx.UsesLegacyMachineIDReadiness() {
+					ctx.SetRunState(false)
+				}
+			}
 			own.markRunReady()
 			own.markRunDone()
 			return
@@ -407,6 +419,22 @@ func (own *WebServer) initServer() ([]service.Service, error) {
 }
 
 func (own *WebServer) initializeServers(contexts []*router.ServiceContext) ([]service.Service, error) {
+	completed := false
+	legacyStartup := false
+	for _, ctx := range contexts {
+		legacyStartup = legacyStartup || ctx.UsesLegacyMachineIDReadiness()
+	}
+	if legacyStartup {
+		defer func() {
+			if !completed {
+				for _, ctx := range contexts {
+					if ctx.UsesLegacyMachineIDReadiness() {
+						ctx.SetRunState(false)
+					}
+				}
+			}
+		}()
+	}
 	for _, ctx := range contexts {
 		if ctx.Config.Port != own.Port && own.Port != router.DEFAULTPORT {
 			ctx.Config.Port = own.Port + int(ctx.Config.DataCenterID) - 1
@@ -427,7 +455,6 @@ func (own *WebServer) initializeServers(contexts []*router.ServiceContext) ([]se
 	}
 	// 必要资源在任何监听器构造前完成；不等待可能长期运行的旧 Start 回调。
 	initialized := make([]*router.ServiceContext, 0, len(ordered))
-	completed := false
 	defer func() {
 		if !completed {
 			for index := len(initialized) - 1; index >= 0; index-- {
@@ -440,12 +467,18 @@ func (own *WebServer) initializeServers(contexts []*router.ServiceContext) ([]se
 		}
 	}()
 	for _, ctx := range ordered {
+		if legacyStartup && own.stopped.Load() {
+			return nil, context.Canceled
+		}
 		if initializer, ok := ctx.Service.Instance.(types.IInitializeService); ok {
 			initialized = append(initialized, ctx)
 			if err := initializer.Initialize(); err != nil {
 				return nil, fmt.Errorf("初始化服务资源失败，服务名称：%s，错误信息：%w", ctx.Service.Name, err)
 			}
 		}
+	}
+	if legacyStartup && own.stopped.Load() {
+		return nil, context.Canceled
 	}
 	htmls := NewHTMLServer(own.ViewPort)
 	htmls.Parent = own
@@ -490,6 +523,10 @@ func (own *WebServer) initializeServers(contexts []*router.ServiceContext) ([]se
 			own.Unlock()
 			return nil, fmt.Errorf("准备 Web 路由失败：%w", err)
 		}
+	}
+	if legacyStartup && own.stopped.Load() {
+		rollback()
+		return nil, context.Canceled
 	}
 	completed = true
 	return constructed, nil

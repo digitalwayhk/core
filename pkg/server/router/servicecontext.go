@@ -105,6 +105,7 @@ type ServiceContext struct {
 	runtimeAddress      string
 	ownsClusterProvider bool
 	membership          *cluster.MembershipManager     `json:"-"`
+	legacyMachineID     *legacyMachineIDStartup        `json:"-"`
 	CrossNodeBroker     *cluster.CrossNodeNoticeBroker `json:"-"`
 	nodeID              string
 	configFingerprint   string
@@ -1078,6 +1079,7 @@ func cleanupInitializedServiceContext(sc *ServiceContext) {
 	if sc == nil {
 		return
 	}
+	sc.settleLegacyMachineID(false)
 	if sc.cacheNotificationBridge != nil {
 		_ = sc.cacheNotificationBridge.Close()
 		sc.cacheNotificationBridge = nil
@@ -1416,6 +1418,7 @@ func (own *ServiceContext) SetRunState(state bool) {
 		readyErr := own.waitForGRPCReady(readyCtx, grpcServer)
 		cancel()
 		if readyErr != nil {
+			own.settleLegacyMachineID(false)
 			own.setRuntimeError(readyErr)
 			own.isStart.Store(false)
 			if own.stableIdentity != nil {
@@ -1431,7 +1434,7 @@ func (own *ServiceContext) SetRunState(state bool) {
 			var err error
 			membership, err = own.startMembership(provider, node, interval, grpcServer)
 			if err != nil {
-				if own.Config.Cluster.Mode == "auto" && own.stableIdentity == nil && provider != own.localFallback() {
+				if own.Config.Cluster.Mode == "auto" && own.stableIdentity == nil && own.legacyMachineID == nil && provider != own.localFallback() {
 					failedProvider := provider
 					registerErr := err
 					if cleanupErr := own.cleanupFailedRegistration(failedProvider, node.ID, registerErr); cleanupErr != nil {
@@ -1508,6 +1511,7 @@ func (own *ServiceContext) SetRunState(state bool) {
 			cancel()
 			membership = nil
 		}
+		own.settleLegacyMachineID(false)
 		if grpcServer != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), own.lifecycleDuration())
 			if err := grpcServer.StopContext(ctx); err != nil {
@@ -1750,6 +1754,9 @@ func (own *ServiceContext) BeginProviderSwitch(ctx context.Context, to cluster.D
 	if terminated {
 		return closeRejectedSwitchTarget(ctx, to, errors.New("cluster: service context is terminated"))
 	}
+	if startup := own.legacyMachineID; startup != nil && !startup.published {
+		return closeRejectedSwitchTarget(ctx, to, errors.New("cluster: legacy MachineID startup is not complete"))
+	}
 	if switcher == nil {
 		return closeRejectedSwitchTarget(ctx, to, errors.New("cluster: switcher not initialised"))
 	}
@@ -1939,6 +1946,9 @@ func (own *ServiceContext) startMembership(
 			}
 			stable.observe(started, registerErr)
 		}
+	} else if startup := own.legacyMachineID; startup != nil && !startup.published {
+		registerErr = startup.lease.Publish(registerCtx, node)
+		own.settleLegacyMachineID(registerErr == nil)
 	} else {
 		registerErr = provider.Register(registerCtx, node)
 	}
@@ -2515,6 +2525,9 @@ func claimAutoMachineID(sc *ServiceContext, con *config.ServerConfig) (int64, er
 	provider := sc.ClusterProvider
 	if provider == nil {
 		provider = processLocalRegistry
+	}
+	if redisProvider, ok := provider.(*cluster.RedisProvider); ok {
+		return sc.reserveRedisMachineID(redisProvider, maxMachineID)
 	}
 	var lastErr error
 	for attempt := int64(0); attempt <= maxMachineID; attempt++ {

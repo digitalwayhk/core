@@ -6,6 +6,8 @@
 
 local/Redis/etcd 提供原子 owner 能力；Consul stable 拒绝。运行期节点丢失由 MembershipManager 按同 Boot 恢复，消费方不写重注册循环。`/api/health` 表示存活，`/api/ready` 表示本进程准入；后台任务开始业务操作前检查 `ServiceContext.CheckServiceAdmission()`。硬崩溃后须先隔离旧进程，再显式 recover，不能凭 TTL 抢占。注册保护不能代替数据库提交 fencing。
 
+Redis 的 legacy `AutoMachineID` 启动先在原编号槽位占号并续租。发现记录仍由正常成员生命周期管理。标准 WebServer 的初始化完成、自身 REST listener 绑定及 gRPC 就绪后，只有当前持槽实例能公告 RUNNING。初始化失败会按实例撤销占号，进程中断后由原 Redis TTL 回收。旧版本发现读者继续读取相同的节点格式。legacy 启动租约保护编号与发现公告，业务写入仍由各业务的提交 fencing 保护。
+
 完整配置、实际 WorkerID 别名/容量、时间预留、import/recover/retire、独占卷与回滚要求见 [稳定实例身份指南](../../codex/STABLE_INSTANCE_IDENTITY_GUIDE.md)。不得移动既有 pending、重写历史 ID、把复制卷当成新副本，或用无上下文 `InitRequest.NewID` 生成业务主键。
 
 `UseOutbox` 默认每 100ms 唤醒、单次取数 100 条；取满且有发布进展时立即继续下一批，不是每秒 1000 条限流。失败记录保留重试；发布成功标记不代表消费者已 ACK。Inbox 是否是待处理队列由应用定义，示例 06 的 Inbox 是与业务投影同事务提交的已处理事件去重记录，未成功消息由可靠 MQ 订阅重投/reclaim。纯内存事件中心可注册和订阅，但内存队列自身不跨进程崩溃保留消息。07 已接回框架自适应 write-behind worker，不再使用原 100ms/100 条业务 ticker；该调整不改变 Outbox 的全局默认调度。

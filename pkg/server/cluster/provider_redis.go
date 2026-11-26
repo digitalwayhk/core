@@ -23,6 +23,7 @@ const redisDiscoveryEventMaxLen = 10000
 var redisRegisterNodeScript = redis.NewScript(`
 if redis.call("EXISTS", KEYS[6]) == 1 then return -1 end
 local owner = redis.call('GET', KEYS[1])
+if ARGV[6] == '1' and owner ~= ARGV[1] then return -1 end
 if owner and owner ~= ARGV[1] then
   return 0
 end
@@ -87,6 +88,10 @@ func NewRedisProvider(addr string, db int, prefix string, ttl time.Duration) (*R
 func (p *RedisProvider) Name() string { return "redis" }
 
 func (p *RedisProvider) Register(ctx context.Context, node *NodeInfo) error {
+	return p.register(ctx, node, false)
+}
+
+func (p *RedisProvider) register(ctx context.Context, node *NodeInfo, mustOwnSlot bool) error {
 	if node == nil || strings.TrimSpace(node.ID) == "" || strings.TrimSpace(node.ServiceName) == "" {
 		return errors.New("redis discovery node id and service are required")
 	}
@@ -109,7 +114,7 @@ func (p *RedisProvider) Register(ctx context.Context, node *NodeInfo) error {
 	}
 	result, err := redisRegisterNodeScript.Run(ctx, p.client,
 		[]string{p.slotKey(copyNode), p.nodeKey(copyNode.ServiceName, copyNode.ID), p.indexKey(copyNode.ID), p.serviceKey(copyNode.ServiceName), p.eventsKey(), p.prefix + ":owners:" + node.ID},
-		copyNode.ID, data, p.ttl.Milliseconds(), copyNode.ServiceName, redisDiscoveryEventMaxLen,
+		copyNode.ID, data, p.ttl.Milliseconds(), copyNode.ServiceName, redisDiscoveryEventMaxLen, mustOwnSlot,
 	).Int()
 	if err != nil {
 		return fmt.Errorf("redis discovery register %s: %w", copyNode.ID, err)

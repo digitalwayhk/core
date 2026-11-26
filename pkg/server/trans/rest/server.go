@@ -120,6 +120,15 @@ func (own *Server) Start() {
 	}
 	own.lifecycleMu.Unlock()
 
+	listenerReady := own.context.UsesLegacyMachineIDReadiness()
+	if listenerReady {
+		defer func() {
+			if failure := recover(); failure != nil {
+				own.context.FailLegacyMachineIDStartup(fmt.Errorf("REST listener failed: %v", failure))
+				panic(failure)
+			}
+		}()
+	}
 	pid := utils.ScanPort("tcp", own.context.Config.Host, own.context.Config.Port)
 	if pid {
 		logx.Errorw("service_start_failed",
@@ -127,9 +136,14 @@ func (own *Server) Start() {
 			logx.Field("port", own.context.Config.Port),
 			logx.Field("error", "port already in use"),
 		)
+		if listenerReady {
+			own.context.FailLegacyMachineIDStartup(errors.New("REST listener port already in use"))
+		}
 		return
 	}
-	go own.checkRun()
+	if !listenerReady {
+		go own.checkRun()
+	}
 	logx.Infow("service_starting",
 		logx.Field("service", own.context.Config.Name),
 		logx.Field("host", own.context.Config.Host),
@@ -141,6 +155,18 @@ func (own *Server) Start() {
 		own.httpServer = server
 		stopped := own.stopped
 		own.lifecycleMu.Unlock()
+		if listenerReady {
+			baseContext := server.BaseContext
+			server.BaseContext = func(listener net.Listener) context.Context {
+				ctx := context.Background()
+				if baseContext != nil {
+					ctx = baseContext(listener)
+				}
+				// net/http 在自己的 listener 已绑定后调用，不能用同地址的其他进程代答。
+				go own.markContextRunning()
+				return ctx
+			}
+		}
 		if stopped {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -157,19 +183,24 @@ func (own *Server) checkRun() {
 			return
 		case <-ticker.C:
 			if utils.ScanPort("tcp", own.context.Config.Host, own.context.Config.Port) {
-				own.stateMu.Lock()
-				own.lifecycleMu.Lock()
-				stopped := own.stopped
-				own.lifecycleMu.Unlock()
-				if !stopped {
-					own.context.SetRunState(true)
-				}
-				own.stateMu.Unlock()
+				own.markContextRunning()
 				return
 			}
 		}
 	}
 }
+
+func (own *Server) markContextRunning() {
+	own.stateMu.Lock()
+	defer own.stateMu.Unlock()
+	own.lifecycleMu.Lock()
+	stopped := own.stopped
+	own.lifecycleMu.Unlock()
+	if !stopped {
+		own.context.SetRunState(true)
+	}
+}
+
 func (own *Server) Stop() {
 	own.stopOnce.Do(func() {
 		close(own.stopCh)
