@@ -6,6 +6,8 @@
 
 ### Added
 
+- 新增 `ServiceContext.CallServiceUseApiWithPreSendReselect`，供后台专用只读调用显式启用。首选端点在业务发送前传输预检失败时，最多从同一发现快照再预检一个不同物理端点。健康路径仍只有一次预检和一次业务发送，发送开始后不改投。普通、写入、指定实例与 keyed owner 调用沿用原入口。
+
 - 新增显式原SharedKeys组同键有界批量交付，复用原N/W、key租约和成功后fenced ACK，不等凑批，不改消息/组/游标或旧单条入口。自动DLQ组合明确拒绝，真实旧模块/候选MySQL硬杀与原生租约恢复、回归及性能边界见[接入验收](docs/codex/SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)。
 
 - 显式ownership.Options.GroupWork与实例共用GroupWorkBudget支持同租约独立SQL顺序组持续排空；真实单元完成释放本组，不等待无关慢组。新增显式共享CheckFenceShared，原Step与排他Check/Activate默认保持。有限身份/固定worker、真实退出、版本/业务SQL前序和未知结果边界见[指南](docs/codex/OWNERSHIP_SQL_TASKS_GUIDE.md)。无新配置、manifest/卷/消息格式，不自动改变Broker订阅或消费方业务。
@@ -35,6 +37,8 @@
 - 无。
 
 ### Fixed
+
+- Redis legacy `AutoMachineID` 将编号占位和 RUNNING 公告分离，完成服务初始化及 REST、gRPC 监听就绪后才加入发现。初始化期间收到 SIGTERM 时沿用 go-zero 停机回调，保留执行中的占位并阻止后续公告，退出后释放原实例占位。混版滚动和旧版回退须核对槽位释放或自然过期，详见[消费方兼容性矩阵](docs/codex/CONSUMER_COMPATIBILITY_MATRIX.md#v1170-候选redis-legacy-就绪与只读预检改选)。
 
 - 隔离标准 Manage View、Search 的池内请求实例与列表，修复并发时结果、分页总数、下拉选项及语言串用。
 - 修复标准 Manage Search 首次查询缺少字段转换元数据的问题。查询沿用模型字段别名、精确类型及子表定义，市场目录等展示 Hook 由 View 执行。
