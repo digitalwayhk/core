@@ -201,8 +201,14 @@ type managedGRPCService struct {
 	server types.GRPCServerLifecycle
 }
 
-func (s *managedGRPCService) Start() { s.server.Start() }
-func (s *managedGRPCService) Stop()  { s.owner.SetRunState(false) }
+func (s *managedGRPCService) Start() {
+	if s.owner.LegacyMachineIDStartupInterrupted() {
+		s.owner.SetRunState(false)
+		return
+	}
+	s.server.Start()
+}
+func (s *managedGRPCService) Stop() { s.owner.SetRunState(false) }
 
 // RuntimeError 返回服务运行期的稳定终态错误。
 func (own *ServiceContext) RuntimeError() error {
@@ -1287,11 +1293,22 @@ func (own *ServiceContext) SetPid(pid int) {
 }
 func (own *ServiceContext) SetRunState(state bool) {
 	own.beginLifecycleOperation()
-	defer own.endLifecycleOperation()
+	abortStartup := false
+	defer func() {
+		own.endLifecycleOperation()
+		if abortStartup {
+			own.SetRunState(false)
+		}
+	}()
 
 	own.lifecycleMu.Lock()
 	if own.terminated {
 		own.lifecycleMu.Unlock()
+		return
+	}
+	if state && !own.isStart.Load() && own.LegacyMachineIDStartupInterrupted() {
+		own.lifecycleMu.Unlock()
+		abortStartup = true
 		return
 	}
 	if own.isStart.Load() == state {
@@ -1414,10 +1431,14 @@ func (own *ServiceContext) SetRunState(state bool) {
 	}
 
 	if state {
-		readyCtx, cancel := context.WithTimeout(context.Background(), own.lifecycleDuration())
+		readyCtx, cancel := context.WithTimeout(own.registrationParentContext(), own.lifecycleDuration())
 		readyErr := own.waitForGRPCReady(readyCtx, grpcServer)
 		cancel()
 		if readyErr != nil {
+			if own.LegacyMachineIDStartupInterrupted() {
+				abortStartup = true
+				return
+			}
 			own.settleLegacyMachineID(false)
 			own.setRuntimeError(readyErr)
 			own.isStart.Store(false)
@@ -1434,6 +1455,10 @@ func (own *ServiceContext) SetRunState(state bool) {
 			var err error
 			membership, err = own.startMembership(provider, node, interval, grpcServer)
 			if err != nil {
+				if own.LegacyMachineIDStartupInterrupted() {
+					abortStartup = true
+					return
+				}
 				if own.Config.Cluster.Mode == "auto" && own.stableIdentity == nil && own.legacyMachineID == nil && provider != own.localFallback() {
 					failedProvider := provider
 					registerErr := err
@@ -1913,7 +1938,7 @@ func (own *ServiceContext) startMembership(
 	interval time.Duration,
 	grpcServer types.GRPCServerLifecycle,
 ) (*cluster.MembershipManager, error) {
-	registerCtx, cancel := context.WithTimeout(context.Background(), own.lifecycleDuration())
+	registerCtx, cancel := context.WithTimeout(own.registrationParentContext(), own.lifecycleDuration())
 	defer cancel()
 	registerDone := make(chan struct{})
 	if grpcServer != nil {
@@ -1947,7 +1972,12 @@ func (own *ServiceContext) startMembership(
 			stable.observe(started, registerErr)
 		}
 	} else if startup := own.legacyMachineID; startup != nil && !startup.published {
-		registerErr = startup.lease.Publish(registerCtx, node)
+		if registerErr = registerCtx.Err(); registerErr == nil {
+			registerErr = startup.lease.Publish(registerCtx, node)
+		}
+		if registerErr == nil {
+			registerErr = startup.stopCtx.Err()
+		}
 		own.settleLegacyMachineID(registerErr == nil)
 	} else {
 		registerErr = provider.Register(registerCtx, node)

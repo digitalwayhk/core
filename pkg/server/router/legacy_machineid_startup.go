@@ -17,6 +17,8 @@ type legacyMachineIDStartup struct {
 	cancel    context.CancelFunc
 	done      chan struct{}
 	settle    sync.Once
+	stopCtx   context.Context
+	stop      context.CancelFunc
 	published bool // 由 ServiceContext 生命周期操作串行化
 }
 
@@ -37,7 +39,8 @@ func (own *ServiceContext) reserveRedisMachineID(provider *cluster.RedisProvider
 			return -1, err
 		}
 		renewCtx, renewCancel := context.WithCancel(context.Background())
-		startup := &legacyMachineIDStartup{lease: lease, cancel: renewCancel, done: make(chan struct{})}
+		stopCtx, stop := context.WithCancel(context.Background())
+		startup := &legacyMachineIDStartup{lease: lease, cancel: renewCancel, done: make(chan struct{}), stopCtx: stopCtx, stop: stop}
 		own.legacyMachineID = startup
 		go startup.renew(renewCtx)
 		return id, nil
@@ -86,6 +89,28 @@ func (own *ServiceContext) settleLegacyMachineID(published bool) {
 // UsesLegacyMachineIDReadiness selects listener-owned startup for Redis legacy AutoMachineID.
 func (own *ServiceContext) UsesLegacyMachineIDReadiness() bool {
 	return own.legacyMachineID != nil
+}
+
+// LegacyMachineIDStartupStop records shutdown intent without releasing the lease
+// while Initialize is still running. The callback holds only the startup context.
+func (own *ServiceContext) LegacyMachineIDStartupStop() context.CancelFunc {
+	if own.legacyMachineID == nil {
+		return nil
+	}
+	return own.legacyMachineID.stop
+}
+
+// LegacyMachineIDStartupInterrupted reports the existing shutdown intent at startup barriers.
+func (own *ServiceContext) LegacyMachineIDStartupInterrupted() bool {
+	return own.legacyMachineID != nil && own.legacyMachineID.stopCtx.Err() != nil
+}
+
+// Lifecycle operations serialize the transition out of the startup context.
+func (own *ServiceContext) registrationParentContext() context.Context {
+	if startup := own.legacyMachineID; startup != nil && !startup.published {
+		return startup.stopCtx
+	}
+	return context.Background()
 }
 
 // FailLegacyMachineIDStartup releases an unstarted service when its listener fails.

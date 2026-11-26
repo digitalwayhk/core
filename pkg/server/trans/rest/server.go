@@ -121,6 +121,10 @@ func (own *Server) Start() {
 	own.lifecycleMu.Unlock()
 
 	listenerReady := own.context.UsesLegacyMachineIDReadiness()
+	if own.context.LegacyMachineIDStartupInterrupted() {
+		own.context.SetRunState(false)
+		return
+	}
 	if listenerReady {
 		defer func() {
 			if failure := recover(); failure != nil {
@@ -155,6 +159,7 @@ func (own *Server) Start() {
 		own.httpServer = server
 		stopped := own.stopped
 		own.lifecycleMu.Unlock()
+		interrupted := listenerReady && own.context.LegacyMachineIDStartupInterrupted()
 		if listenerReady {
 			baseContext := server.BaseContext
 			server.BaseContext = func(listener net.Listener) context.Context {
@@ -167,10 +172,13 @@ func (own *Server) Start() {
 				return ctx
 			}
 		}
-		if stopped {
+		if stopped || interrupted {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			_ = server.Shutdown(shutdownCtx)
+			if interrupted {
+				own.context.SetRunState(false)
+			}
 		}
 	})
 }

@@ -308,7 +308,9 @@ func (own *WebServer) Start() {
 		var err error
 		constructed, err = own.initServer()
 		if err != nil {
-			if err == context.Canceled && own.stopped.Load() {
+			if err == context.Canceled {
+				own.stopped.Store(true)
+				own.closeStopChannel()
 				own.endInitialization()
 				own.markRunReady()
 				own.markRunDone()
@@ -336,6 +338,9 @@ func (own *WebServer) Stop() {
 	started := own.runStarted.Load()
 	own.runMu.Unlock()
 	own.shutdownOnce.Do(func() {
+		if stop := legacyMachineIDStartupStop(own.serviceContextSnapshot()); stop != nil {
+			stop()
+		}
 		own.closeStopChannel()
 		if !started {
 			for _, ctx := range own.serviceContextSnapshot() {
@@ -415,7 +420,30 @@ func (own *WebServer) runServiceGroup(group *service.ServiceGroup) {
 
 func (own *WebServer) initServer() ([]service.Service, error) {
 	own.serverArgs()
-	return own.initializeServers(own.serviceContextSnapshot())
+	contexts := own.serviceContextSnapshot()
+	if stop := legacyMachineIDStartupStop(contexts); stop != nil {
+		// go-zero 在收到进程信号后、开始关闭服务组前通知 wrap-up。
+		// 回调只取消后续启动，正在执行的初始化仍持有其 Redis 槽位。
+		proc.AddWrapUpListener(stop)
+	}
+	return own.initializeServers(contexts)
+}
+
+func legacyMachineIDStartupStop(contexts []*router.ServiceContext) context.CancelFunc {
+	var stops []context.CancelFunc
+	for _, sc := range contexts {
+		if stop := sc.LegacyMachineIDStartupStop(); stop != nil {
+			stops = append(stops, stop)
+		}
+	}
+	if len(stops) == 0 {
+		return nil
+	}
+	return func() {
+		for _, stop := range stops {
+			stop()
+		}
+	}
 }
 
 func (own *WebServer) initializeServers(contexts []*router.ServiceContext) ([]service.Service, error) {
@@ -434,6 +462,23 @@ func (own *WebServer) initializeServers(contexts []*router.ServiceContext) ([]se
 				}
 			}
 		}()
+	}
+	interrupted := func() bool {
+		if !legacyStartup {
+			return false
+		}
+		if own.stopped.Load() {
+			return true
+		}
+		for _, ctx := range contexts {
+			if ctx.LegacyMachineIDStartupInterrupted() {
+				return true
+			}
+		}
+		return false
+	}
+	if interrupted() {
+		return nil, context.Canceled
 	}
 	for _, ctx := range contexts {
 		if ctx.Config.Port != own.Port && own.Port != router.DEFAULTPORT {
@@ -467,17 +512,21 @@ func (own *WebServer) initializeServers(contexts []*router.ServiceContext) ([]se
 		}
 	}()
 	for _, ctx := range ordered {
-		if legacyStartup && own.stopped.Load() {
+		if interrupted() {
 			return nil, context.Canceled
 		}
 		if initializer, ok := ctx.Service.Instance.(types.IInitializeService); ok {
 			initialized = append(initialized, ctx)
-			if err := initializer.Initialize(); err != nil {
+			err := initializer.Initialize()
+			if interrupted() {
+				return nil, context.Canceled
+			}
+			if err != nil {
 				return nil, fmt.Errorf("初始化服务资源失败，服务名称：%s，错误信息：%w", ctx.Service.Name, err)
 			}
 		}
 	}
-	if legacyStartup && own.stopped.Load() {
+	if interrupted() {
 		return nil, context.Canceled
 	}
 	htmls := NewHTMLServer(own.ViewPort)
@@ -493,11 +542,19 @@ func (own *WebServer) initializeServers(contexts []*router.ServiceContext) ([]se
 		}
 	}
 	for _, ctx := range ordered {
+		if interrupted() {
+			rollback()
+			return nil, context.Canceled
+		}
 		if err := own.newWebServer(ctx); err != nil {
 			rollback()
 			return nil, fmt.Errorf("初始化 HTTP 服务失败，服务名称：%s，错误信息：%w", ctx.Config.Name, err)
 		}
 		constructed = append(constructed, ctx.Service.HttpServer)
+		if interrupted() {
+			rollback()
+			return nil, context.Canceled
+		}
 		if err := own.newInternalServer(ctx); err != nil {
 			rollback()
 			return nil, fmt.Errorf("初始化 gRPC 服务失败，服务名称：%s，地址：%s:%d，错误信息：%w",
@@ -524,7 +581,7 @@ func (own *WebServer) initializeServers(contexts []*router.ServiceContext) ([]se
 			return nil, fmt.Errorf("准备 Web 路由失败：%w", err)
 		}
 	}
-	if legacyStartup && own.stopped.Load() {
+	if interrupted() {
 		rollback()
 		return nil, context.Canceled
 	}
