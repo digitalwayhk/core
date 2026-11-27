@@ -111,8 +111,10 @@ func findEmbeddedBaseModel(v reflect.Value, visited map[reflect.Type]bool) *enti
 		if v.IsNil() {
 			return nil
 		}
-		if bm, ok := v.Interface().(*entity.BaseModel); ok {
-			return bm
+		if v.CanInterface() {
+			if bm, ok := v.Interface().(*entity.BaseModel); ok {
+				return bm
+			}
 		}
 		v = v.Elem()
 	}

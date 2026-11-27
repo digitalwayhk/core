@@ -163,6 +163,7 @@ func TestManageWritePoolIsolatesConcurrentEditRequests(t *testing.T) {
 	}
 	require.Contains(t, byID, uint(1))
 	require.Contains(t, byID, uint(2))
+	require.Equal(t, "c1", byID[1].Code)
 	require.Equal(t, "new-1", byID[1].Name)
 	require.Equal(t, "secret-1", byID[1].SecretKey, "json:\"-\" fields must be preserved across Edit")
 	require.NotNil(t, byID[1].CreatedAt, "CreatedAt must not be wiped to nil across Edit")
@@ -170,6 +171,7 @@ func TestManageWritePoolIsolatesConcurrentEditRequests(t *testing.T) {
 	require.Equal(t, "creator-1", byID[1].CreatedUserName)
 	require.NotNil(t, byID[1].NotePtr)
 	require.Equal(t, "keep-me", *byID[1].NotePtr)
+	require.Equal(t, "c2", byID[2].Code)
 	require.Equal(t, "new-2", byID[2].Name)
 	require.Equal(t, "secret-2", byID[2].SecretKey)
 }

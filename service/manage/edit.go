@@ -137,15 +137,15 @@ func copyEditableStruct(dstVal, srcVal reflect.Value) {
 		sf := st.Field(i)
 		df := dstVal.Field(i)
 		srf := srcVal.Field(i)
-		if !df.CanSet() {
-			continue
-		}
 		if sf.Anonymous {
 			if sf.Type.Kind() == reflect.Ptr {
 				if srf.IsNil() {
 					continue
 				}
 				if df.IsNil() {
+					if !df.CanSet() {
+						continue
+					}
 					df.Set(reflect.New(df.Type().Elem()))
 				}
 				if df.Elem().Kind() == reflect.Struct && srf.Elem().Kind() == reflect.Struct {
@@ -156,6 +156,9 @@ func copyEditableStruct(dstVal, srcVal reflect.Value) {
 			if sf.Type.Kind() == reflect.Struct {
 				copyEditableStruct(df, srf)
 			}
+			continue
+		}
+		if !df.CanSet() {
 			continue
 		}
 		if isManageNonEditableField(sf) {

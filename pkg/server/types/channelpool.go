@@ -158,16 +158,17 @@ func (own *RouterInfo) genericReset(router IRouter) {
 		field := v.Field(i)
 		fieldType := t.Field(i)
 
-		// 跳过未导出的字段
-		if !field.CanSet() {
+		// 匿名嵌入：保留指针/接口引用字段（如 *ManageService、IModel），对值类型结构体递归清理其中的可导出标量/集合字段；
+		// 未导出嵌入结构体的提升字段仍可通过子字段 CanSet() 写入，故必须在 field.CanSet() 检查之前处理。
+		if fieldType.Anonymous {
+			if field.Kind() == reflect.Struct {
+				own.resetEmbeddedStructFields(field)
+			}
 			continue
 		}
 
-		// 匿名嵌入：保留指针/接口引用字段（如 *ManageService、IModel），对值类型结构体递归清理其中的可导出标量/集合字段
-		if fieldType.Anonymous {
-			if field.Kind() == reflect.Struct && field.CanAddr() {
-				own.resetEmbeddedStructFields(field)
-			}
+		// 跳过未导出的字段
+		if !field.CanSet() {
 			continue
 		}
 
@@ -251,17 +252,25 @@ func (own *RouterInfo) resetStructField(v reflect.Value) {
 
 // resetEmbeddedStructFields 清理值类型匿名嵌入结构体中的请求数据字段，同时保留其中的指针与接口依赖引用。
 func (own *RouterInfo) resetEmbeddedStructFields(v reflect.Value) {
-	if !v.CanSet() {
+	if !v.IsValid() {
 		return
 	}
 	if v.Type().String() == "time.Time" {
-		v.Set(reflect.Zero(v.Type()))
+		if v.CanSet() {
+			v.Set(reflect.Zero(v.Type()))
+		}
 		return
 	}
 	vt := v.Type()
 	for i := 0; i < v.NumField(); i++ {
 		field := v.Field(i)
 		ft := vt.Field(i)
+		if ft.Anonymous {
+			if field.Kind() == reflect.Struct {
+				own.resetEmbeddedStructFields(field)
+			}
+			continue
+		}
 		if !field.CanSet() {
 			continue
 		}
@@ -285,11 +294,7 @@ func (own *RouterInfo) resetEmbeddedStructFields(v reflect.Value) {
 				field.Set(reflect.MakeMap(field.Type()))
 			}
 		case reflect.Struct:
-			if ft.Anonymous {
-				own.resetEmbeddedStructFields(field)
-			} else {
-				own.resetStructField(field)
-			}
+			own.resetStructField(field)
 		}
 	}
 }
