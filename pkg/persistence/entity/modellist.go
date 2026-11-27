@@ -202,7 +202,9 @@ func modelUpdateValid[T types.IModel](list *ModelList[T], item interface{}) erro
 		if rc, ok := item.(types.IRowCode); ok {
 			hash := rc.GetHash()
 			if hash != "" && getHash(old) != hash {
-				values, err := list.SearchWhere("Hashcode", hash)
+				values, err := list.SearchWhere("Hashcode", hash, func(si *types.SearchItem) {
+					si.Model = item
+				})
 				if err != nil {
 					return err
 				}

@@ -16,12 +16,19 @@ func GetDbPath(path string) (string, error) {
 	path = strings.TrimPrefix(path, ".")
 	path = strings.TrimPrefix(path, "/")
 	path = strings.TrimSuffix(path, "/")
-	if !strings.HasPrefix(path, "db") {
-		if !strings.Contains(path, "/") {
-			path = filepath.Join("db", path, path)
+	cleaned := filepath.Clean(filepath.FromSlash(path))
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) || filepath.IsAbs(cleaned) {
+		return "", errors.New("invalid db path")
+	}
+	cleanSlash := filepath.ToSlash(cleaned)
+	if !strings.HasPrefix(cleanSlash, "db") {
+		if !strings.Contains(cleanSlash, "/") {
+			path = filepath.Join("db", cleanSlash, cleanSlash)
 		} else {
-			path = filepath.Join("db", path)
+			path = filepath.Join("db", cleaned)
 		}
+	} else {
+		path = cleaned
 	}
 
 	basePath := utils.Getpath()
@@ -33,16 +40,21 @@ func GetDbPath(path string) (string, error) {
 		basePath = cwd
 	}
 
-	dns := filepath.Join(basePath, filepath.FromSlash(path))
-	if err := os.MkdirAll(filepath.Dir(dns), 0o777); err != nil {
+	dns := filepath.Join(basePath, path)
+	rel, err := filepath.Rel(basePath, dns)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", errors.New("invalid db path")
+	}
+	if err := os.MkdirAll(filepath.Dir(dns), 0o750); err != nil {
 		return "", errors.New("create db dir error:" + err.Error())
 	}
 	return dns, nil
 }
 func GetDbFileInfo(file string) (time.Time, int64) {
 	fi, err := os.Stat(file)
-	if err != nil {
+	if err != nil || fi == nil {
 		logx.Error("get db file info error:", file, err)
+		return time.Time{}, 0
 	}
 	return fi.ModTime(), fi.Size()
 }

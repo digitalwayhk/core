@@ -21,3 +21,16 @@ func (s *Sqlite) GetTransactionDB() (*gorm.DB, error) {
 	}
 	return s.tx, s.tx.Error
 }
+
+// GetTransactionDB 返回当前 PostgreSQL 事务连接；未初始化时拒绝，避免绕过事务提交。
+func (p *Postgres) GetTransactionDB() (*gorm.DB, error) {
+	if p == nil {
+		return nil, types.ErrTransactionDBUnavailable
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.txRequested || p.tx == nil {
+		return nil, types.ErrTransactionDBUnavailable
+	}
+	return p.tx, p.tx.Error
+}

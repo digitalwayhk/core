@@ -69,11 +69,21 @@ func (own *Search[T]) Parse(req types.IRequest) error {
 	return nil
 }
 func (own *Search[T]) Validation(req types.IRequest) error {
+	if own.SearchItem == nil {
+		return newValidationError("查询参数不能为空")
+	}
 	if own.SearchItem.Page == 0 {
 		own.SearchItem.Page = 1
 	}
 	if own.SearchItem.Size == 0 {
 		own.SearchItem.Size = 10
+	}
+	ps := own.SearchItem.ToSearchItem()
+	if err := ps.ValidateWhere(); err != nil {
+		return newValidationError("查询条件不合法: " + err.Error())
+	}
+	if err := ps.ValidateSort(); err != nil {
+		return newValidationError("排序字段不合法: " + err.Error())
 	}
 	return nil
 }

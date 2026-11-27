@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -288,7 +289,7 @@ func (ch *ClickHouse) Flush() {
 	})
 }
 
-//  DecimalValue - 自定义 Decimal 类型包装器,用于 ClickHouse 的 Scan 和 Value 实现
+// DecimalValue - 自定义 Decimal 类型包装器,用于 ClickHouse 的 Scan 和 Value 实现
 type DecimalValue struct {
 	decimal.Decimal
 }
@@ -338,7 +339,22 @@ var (
 	mu        sync.Mutex
 )
 
+var validClickHouseIdentRegexp = regexp.MustCompile(`^[a-zA-Z0-9_]{1,64}$`)
+
+func validateClickHouseIdent(ident string) error {
+	if !validClickHouseIdentRegexp.MatchString(ident) {
+		return fmt.Errorf("非法的 ClickHouse 标识符: %q", ident)
+	}
+	return nil
+}
+
 func NewClickHouse(cfg *Config) (*ClickHouse, error) {
+	if cfg == nil {
+		return nil, fmt.Errorf("ClickHouse 配置不能为空")
+	}
+	if err := validateClickHouseIdent(cfg.Database); err != nil {
+		return nil, fmt.Errorf("非法的 ClickHouse 数据库名: %w", err)
+	}
 	// 生成配置的唯一键
 	key := cfg.Hash()
 
@@ -351,8 +367,7 @@ func NewClickHouse(cfg *Config) (*ClickHouse, error) {
 			if err := sqlDB.Ping(); err == nil {
 				//  验证数据库是否存在
 				var exists uint8
-				query := fmt.Sprintf("SELECT 1 FROM system.databases WHERE name = '%s'", cfg.Database)
-				if err := existingCH.db.Raw(query).Scan(&exists).Error; err == nil && exists == 1 {
+				if err := existingCH.db.Raw("SELECT 1 FROM system.databases WHERE name = ?", cfg.Database).Scan(&exists).Error; err == nil && exists == 1 {
 					logx.Infof(" 复用现有 ClickHouse 连接 [%s]", key)
 					return existingCH, nil
 				}
@@ -536,18 +551,18 @@ func (ch *ClickHouse) generateCreateTableSQL(model interface{}, tableName string
 			sql.WriteString(fmt.Sprintf("\nTTL created_at + INTERVAL %d DAY DELETE", days))
 
 		case "TO VOLUME": // 移动到冷存储
-			if cfg.TTLVolume != "" {
+			if cfg.TTLVolume != "" && validateClickHouseIdent(cfg.TTLVolume) == nil {
 				sql.WriteString(fmt.Sprintf("\nTTL created_at + INTERVAL %d DAY TO VOLUME '%s'", days, cfg.TTLVolume))
 			} else {
-				logx.Errorf("TTLMode 设置为 TO VOLUME，但未指定 TTLVolume，使用 DELETE 模式")
+				logx.Errorf("TTLMode 设置为 TO VOLUME，但 TTLVolume 未指定或非法，使用 DELETE 模式")
 				sql.WriteString(fmt.Sprintf("\nTTL created_at + INTERVAL %d DAY DELETE", days))
 			}
 
 		case "TO DISK": // 移动到指定磁盘
-			if cfg.TTLVolume != "" { // 复用 TTLVolume 字段存储磁盘名
+			if cfg.TTLVolume != "" && validateClickHouseIdent(cfg.TTLVolume) == nil { // 复用 TTLVolume 字段存储磁盘名
 				sql.WriteString(fmt.Sprintf("\nTTL created_at + INTERVAL %d DAY TO DISK '%s'", days, cfg.TTLVolume))
 			} else {
-				logx.Errorf("TTLMode 设置为 TO DISK，但未指定磁盘名，使用 DELETE 模式")
+				logx.Errorf("TTLMode 设置为 TO DISK，但磁盘名未指定或非法，使用 DELETE 模式")
 				sql.WriteString(fmt.Sprintf("\nTTL created_at + INTERVAL %d DAY DELETE", days))
 			}
 
@@ -565,7 +580,7 @@ func (ch *ClickHouse) generateCreateTableSQL(model interface{}, tableName string
 	return sql.String()
 }
 
-//  递归解析结构体字段(包括嵌入字段)
+// 递归解析结构体字段(包括嵌入字段)
 func (ch *ClickHouse) parseStructFields(structType reflect.Type, prefix string) []string {
 	var columns []string
 
@@ -668,6 +683,9 @@ func (ch *ClickHouse) DeleteDB(databaseName ...string) error {
 		if dbname == "" {
 			continue
 		}
+		if err := validateClickHouseIdent(dbname); err != nil {
+			return err
+		}
 		sql := fmt.Sprintf("DROP DATABASE IF EXISTS %s", dbname)
 		if err := ch.db.Exec(sql).Error; err != nil {
 			return fmt.Errorf("删除数据库 %s 失败: %w", dbname, err)
@@ -677,7 +695,7 @@ func (ch *ClickHouse) DeleteDB(databaseName ...string) error {
 	return nil
 }
 
-//  创建分钟统计视图 (支持 Decimal)
+// 创建分钟统计视图 (支持 Decimal)
 func (ch *ClickHouse) createMinuteView(tableName string, numericFields, decimalFields []string) error {
 	viewName := fmt.Sprintf("%s_stats_minute", tableName)
 
@@ -705,7 +723,7 @@ func (ch *ClickHouse) createMinuteView(tableName string, numericFields, decimalF
 	return nil
 }
 
-//  创建小时统计视图 (支持 Decimal)
+// 创建小时统计视图 (支持 Decimal)
 func (ch *ClickHouse) createHourlyView(tableName string, numericFields, decimalFields []string) error {
 	viewName := fmt.Sprintf("%s_stats_hourly", tableName)
 
@@ -732,7 +750,7 @@ func (ch *ClickHouse) createHourlyView(tableName string, numericFields, decimalF
 	return nil
 }
 
-//  查询分钟统计数据
+// 查询分钟统计数据
 func (ch *ClickHouse) QueryMinuteStats(tableName string, startTime, endTime time.Time) ([]map[string]interface{}, error) {
 	viewName := fmt.Sprintf("%s_stats_minute", tableName)
 
@@ -745,7 +763,7 @@ func (ch *ClickHouse) QueryMinuteStats(tableName string, startTime, endTime time
 	return results, err
 }
 
-//  创建日统计视图 (支持 Decimal)
+// 创建日统计视图 (支持 Decimal)
 func (ch *ClickHouse) createDailyView(tableName string, numericFields, decimalFields []string) error {
 	viewName := fmt.Sprintf("%s_stats_daily", tableName)
 
@@ -772,7 +790,7 @@ func (ch *ClickHouse) createDailyView(tableName string, numericFields, decimalFi
 	return nil
 }
 
-//  创建月统计视图 (支持 Decimal)
+// 创建月统计视图 (支持 Decimal)
 func (ch *ClickHouse) createMonthlyView(tableName string, numericFields, decimalFields []string) error {
 	viewName := fmt.Sprintf("%s_stats_monthly", tableName)
 
@@ -824,7 +842,7 @@ func (ch *ClickHouse) QueryDailyStats(tableName string, startDate, endDate time.
 	return results, err
 }
 
-//  通用查询方法 - 支持所有粒度
+// 通用查询方法 - 支持所有粒度
 func (ch *ClickHouse) QueryStats(tableName string, granularity string, startTime, endTime time.Time) ([]map[string]interface{}, error) {
 	var viewName string
 	var timeField string
@@ -1014,7 +1032,7 @@ func (ch *ClickHouse) getClickHouseType(field reflect.StructField) string {
 	}
 }
 
-//  获取数值型字段(排除 Decimal)
+// 获取数值型字段(排除 Decimal)
 func (ch *ClickHouse) getNumericFields(model interface{}) []string {
 	var fields []string
 
@@ -1071,7 +1089,7 @@ func (ch *ClickHouse) getNumericFields(model interface{}) []string {
 	return fields
 }
 
-//  获取 Decimal 类型字段
+// 获取 Decimal 类型字段
 func (ch *ClickHouse) getDecimalFields(model interface{}) []string {
 	var fields []string
 

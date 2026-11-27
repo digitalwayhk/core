@@ -110,6 +110,8 @@ func responseErrorKind(code int) (types.ErrorKind, bool) {
 		return types.ErrorKindNotFound, true
 	case types.PublicCodeConflict:
 		return types.ErrorKindConflict, true
+	case types.PublicCodePayloadTooLarge:
+		return types.ErrorKindPayloadTooLarge, true
 	case types.PublicCodeRateLimited:
 		return types.ErrorKindRateLimited, true
 	case types.PublicCodeUnavailable, types.PublicCodeAuthDependencyUnavailable:
@@ -117,7 +119,30 @@ func responseErrorKind(code int) (types.ErrorKind, bool) {
 	case types.PublicCodeInternal:
 		return types.ErrorKindInternal, true
 	default:
-		return "", false
+		switch {
+		case code >= 40000 && code < 40100:
+			return types.ErrorKindValidation, true
+		case code >= 40100 && code < 40200:
+			return types.ErrorKindUnauthenticated, true
+		case code >= 40300 && code < 40400:
+			return types.ErrorKindForbidden, true
+		case code >= 40400 && code < 40500:
+			return types.ErrorKindNotFound, true
+		case code >= 40900 && code < 41000:
+			return types.ErrorKindConflict, true
+		case code >= 41300 && code < 41400:
+			return types.ErrorKindPayloadTooLarge, true
+		case code >= 42200 && code < 42300:
+			return types.ErrorKindBusiness, true
+		case code >= 42900 && code < 43000:
+			return types.ErrorKindRateLimited, true
+		case code >= 50300 && code < 50400:
+			return types.ErrorKindUnavailable, true
+		case code >= 50000 && code < 50100:
+			return types.ErrorKindInternal, true
+		default:
+			return "", false
+		}
 	}
 }
 func (own *Response) SetCode(code int) {
