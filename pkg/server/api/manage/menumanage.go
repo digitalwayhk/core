@@ -382,10 +382,19 @@ func NewUpdateMenu(instance interface{}) *UpdateMenu {
 	}
 }
 func (own *UpdateMenu) New(instance interface{}) types.IRouter {
-	if own.GetInstance() == nil {
-		own.Operation.New(instance)
+	owner := own.GetInstance()
+	if owner == nil {
+		if prh, ok := instance.(types.IPackRouterHook); ok && prh.GetInstance() != nil {
+			owner = prh.GetInstance()
+		} else {
+			owner = instance
+		}
 	}
-	return own
+	if own.GetInstance() == nil && instance != nil && instance != own {
+		own.Operation.New(owner)
+		return own
+	}
+	return NewUpdateMenu(owner)
 }
 func (own *UpdateMenu) Validation(req types.IRequest) error {
 	return nil

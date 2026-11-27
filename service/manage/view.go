@@ -100,8 +100,14 @@ func (own *View[T]) Do(req types.IRequest) (interface{}, error) {
 		}
 	}
 	own.Model = vm
-	if view, ok := own.instance.(IManageService); ok {
-		view.DoAfter(own, req)
+	if viewSvc, ok := own.instance.(IManageService); ok {
+		data, err := viewSvc.DoAfter(own, req)
+		if err != nil {
+			return nil, err
+		}
+		if data != nil {
+			return data, nil
+		}
 	}
 	return own.Model, nil
 }
@@ -286,10 +292,11 @@ func gormfield(key string, field reflect.StructField) string {
 	if value == "" {
 		return ""
 	}
-	//value = strings.ToLower(value)
+	lowerKey := strings.ToLower(key)
 	args := strings.Split(value, ";")
 	for _, arg := range args {
-		index := strings.Index(arg, key)
+		lowerArg := strings.ToLower(arg)
+		index := strings.Index(lowerArg, lowerKey)
 		if index >= 0 {
 			name := arg[index+len(key):]
 			return name

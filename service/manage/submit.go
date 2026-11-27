@@ -19,10 +19,13 @@ func NewSubmit[T pt.IModel](instance interface{}) *Submit[T] {
 	}
 }
 func (own *Submit[T]) New(instance interface{}) types.IRouter {
-	if own.instance == nil {
-		own.Operation.New(instance)
+	owner, boundInPlace := own.Operation.resolveNewOwner(own, instance)
+	if boundInPlace {
+		return own
 	}
-	return own
+	next := NewSubmit[T](owner)
+	next.initList()
+	return next
 }
 func (own *Submit[T]) Validation(req types.IRequest) error {
 	err, stop := own.Operation.ValidationBefore(own, req)
@@ -36,10 +39,21 @@ func (own *Submit[T]) Validation(req types.IRequest) error {
 	return err
 }
 func (own *Submit[T]) Do(req types.IRequest) (interface{}, error) {
+	if own.Model == nil {
+		return nil, newRecordIDRequiredError()
+	}
 	obm := getIModel(own.Model)
-	model, err := own.list.SearchId(obm.GetID())
+	if obm == nil || obm.GetID() == 0 {
+		return nil, newRecordIDRequiredError()
+	}
+	model, err := own.list.SearchId(obm.GetID(), func(si *pt.SearchItem) {
+		si.Model = own.Model
+	})
 	if err != nil {
 		return nil, err
+	}
+	if model == nil {
+		return nil, newRecordNotFoundError()
 	}
 
 	// Prefer the typed ISubmitHook[T] over the generic DoBefore to avoid
@@ -72,36 +86,52 @@ func (own *Submit[T]) Do(req types.IRequest) (interface{}, error) {
 	}
 	if submit, ok := own.instance.(IManageService); ok {
 		data, err := submit.DoAfter(own, req)
-		return data, err
+		if err != nil || data != nil {
+			return data, err
+		}
 	}
-	return own.Model, nil
+	return model, nil
 }
 func getIModel(instance interface{}) pt.IModel {
-	return instance.(pt.IModel)
+	im, _ := instance.(pt.IModel)
+	return im
 }
 func getbaseModel(instance interface{}) *entity.BaseModel {
-	// Direct type assertion for *entity.BaseModel.
 	if bm, ok := instance.(*entity.BaseModel); ok {
 		return bm
 	}
-	// Walk anonymous (embedded) fields to find *entity.BaseModel.
-	// This handles typical business models: type Product struct { *entity.BaseModel; ... }
-	v := reflect.ValueOf(instance)
-	if v.Kind() == reflect.Ptr {
-		v = v.Elem()
-	}
-	if v.Kind() != reflect.Struct {
+	return findEmbeddedBaseModel(reflect.ValueOf(instance), make(map[reflect.Type]bool))
+}
+
+func findEmbeddedBaseModel(v reflect.Value, visited map[reflect.Type]bool) *entity.BaseModel {
+	if !v.IsValid() {
 		return nil
 	}
-	bmType := reflect.TypeOf(&entity.BaseModel{})
+	if v.Kind() == reflect.Ptr {
+		if v.IsNil() {
+			return nil
+		}
+		if bm, ok := v.Interface().(*entity.BaseModel); ok {
+			return bm
+		}
+		v = v.Elem()
+	}
+	if !v.IsValid() || v.Kind() != reflect.Struct {
+		return nil
+	}
 	t := v.Type()
+	if visited[t] {
+		return nil
+	}
+	visited[t] = true
 	for i := 0; i < t.NumField(); i++ {
 		f := t.Field(i)
-		if f.Anonymous && f.Type == bmType {
-			fv := v.Field(i)
-			if !fv.IsNil() {
-				return fv.Interface().(*entity.BaseModel)
-			}
+		if !f.Anonymous {
+			continue
+		}
+		fv := v.Field(i)
+		if bm := findEmbeddedBaseModel(fv, visited); bm != nil {
+			return bm
 		}
 	}
 	return nil

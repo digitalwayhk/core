@@ -3,6 +3,7 @@ package manage
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 
 	"github.com/digitalwayhk/core/pkg/persistence/entity"
 	pt "github.com/digitalwayhk/core/pkg/persistence/types"
@@ -143,8 +144,13 @@ func (own *Search[T]) GetInstance() interface{} {
 }
 
 func (own *Search[T]) foreignSearch(req types.IRequest) (interface{}, error) {
-	own.View = own.SearchItem.Field.Foreign.FModel
-	own.SearchItem.View = own.View
+	if own.SearchItem == nil || own.SearchItem.Field == nil || own.SearchItem.Field.Foreign == nil || own.SearchItem.Foreign == nil {
+		return nil, newValidationError("foreign search parameters are invalid")
+	}
+	if own.SearchItem.Field.Foreign.FModel != nil {
+		own.View = own.SearchItem.Field.Foreign.FModel
+		own.SearchItem.View = own.View
+	}
 	if ms, ok := own.instance.(IManageSearch); ok {
 		data, err, stop := ms.ForeignSearchBefore(own, req)
 		if stop {
@@ -173,43 +179,100 @@ func (own *Search[T]) foreignSearch(req types.IRequest) (interface{}, error) {
 			if et.Kind() == reflect.Ptr {
 				et = et.Elem()
 			}
-			ps.Model = utils.NewInterfaceByType(et)
+			if et.Kind() == reflect.Struct {
+				ps.Model = utils.NewInterfaceByType(et)
+			}
 		}
 	}
 	sf := utils.GetPropertyType(ps.Model, own.SearchItem.Foreign.OneObjectField)
-	if sf != nil {
-		vf := sf.Type.Elem()
-		ps.Model = utils.NewInterfaceByType(vf)
-		if imn, ok := ps.Model.(pt.IModelNewHook); ok {
-			imn.NewModel()
-		}
-		sliceType := reflect.SliceOf(sf.Type)
-		// 修复：创建切片并获取其指针
-		resultSlice := reflect.MakeSlice(sliceType, 0, ps.Size)
-		resultPtr := reflect.New(sliceType)
-		resultPtr.Elem().Set(resultSlice)
-		result := resultPtr.Interface()
-
-		var action pt.IDataAction = own.list.GetDBAdapter(ps)
-		err := action.Load(ps, result)
+	if sf == nil {
+		return nil, newValidationError("foreign search field is invalid")
+	}
+	elemPtrType := sf.Type
+	if elemPtrType.Kind() == reflect.Struct {
+		elemPtrType = reflect.PointerTo(elemPtrType)
+	}
+	if elemPtrType.Kind() != reflect.Ptr || elemPtrType.Elem().Kind() != reflect.Struct {
+		return nil, newValidationError("foreign search field must reference a struct")
+	}
+	vf := elemPtrType.Elem()
+	ps.Model = utils.NewInterfaceByType(vf)
+	if imn, ok := ps.Model.(pt.IModelNewHook); ok {
+		imn.NewModel()
+	}
+	if ish, ok := ps.Model.(pt.IModelSearchHook); ok {
+		ws, err := ish.SearchWhere(ps.WhereList)
 		if err != nil {
 			return nil, err
 		}
-		data := &view.ForeigData{
-			Rows:  resultPtr.Elem().Interface(), // 取实际的切片值
-			Total: ps.Total,
-			Model: own.SearchItem.Foreign.FModel,
+		for _, w := range ws {
+			_ = utils.SetPropertyValue(ps.Model, w.Column, w.Value)
 		}
-		if ms, ok := own.instance.(IManageSearch); ok {
-			return ms.ForeignSearchAfter(own, data, req)
-		}
-		return data, err
+		ps.WhereList = ws
 	}
-	return nil, nil
+	sliceType := reflect.SliceOf(elemPtrType)
+	// 修复：创建切片并获取其指针
+	resultSlice := reflect.MakeSlice(sliceType, 0, ps.Size)
+	resultPtr := reflect.New(sliceType)
+	resultPtr.Elem().Set(resultSlice)
+	result := resultPtr.Interface()
+
+	var action pt.IDataAction = own.list.GetDBAdapter(ps)
+	err := action.Load(ps, result)
+	if err != nil {
+		return nil, err
+	}
+	data := &view.ForeigData{
+		Rows:  resultPtr.Elem().Interface(), // 取实际的切片值
+		Total: ps.Total,
+		Model: own.SearchItem.Foreign.FModel,
+	}
+	if ms, ok := own.instance.(IManageSearch); ok {
+		return ms.ForeignSearchAfter(own, data, req)
+	}
+	return data, err
 }
 
 func (own *Search[T]) childSearch(req types.IRequest) (interface{}, error) {
-	own.SearchItem.View = own.View
+	if own.SearchItem == nil || own.SearchItem.Parent == nil || own.SearchItem.ChildModel == nil || own.View == nil {
+		return nil, newValidationError("child search parameters are invalid")
+	}
+	var trustedChild *view.ViewChildModel
+	for _, child := range own.View.ChildModels {
+		if child != nil && strings.EqualFold(child.Name, own.SearchItem.ChildModel.Name) {
+			trustedChild = child
+			break
+		}
+	}
+	if trustedChild == nil {
+		return nil, newValidationError("child model is not registered")
+	}
+	resolvedChild := *trustedChild
+	if resolvedChild.ForeignKey == "" && own.SearchItem.ChildModel.ForeignKey != "" {
+		if fkField := trustedChild.ViewModel.ViewField(own.SearchItem.ChildModel.ForeignKey); fkField != nil {
+			if fkField.PropField != "" {
+				resolvedChild.ForeignKey = fkField.PropField
+			} else {
+				resolvedChild.ForeignKey = fkField.Field
+			}
+		}
+	}
+	if resolvedChild.ForeignKey == "" {
+		return nil, newValidationError("child model foreign key is invalid")
+	}
+	if resolvedChild.References == "" && own.SearchItem.ChildModel.References != "" {
+		if refField := own.View.ViewField(own.SearchItem.ChildModel.References); refField != nil {
+			if refField.PropField != "" {
+				resolvedChild.References = refField.PropField
+			} else {
+				resolvedChild.References = refField.Field
+			}
+		} else {
+			return nil, newValidationError("child model references field is invalid")
+		}
+	}
+	own.SearchItem.ChildModel = &resolvedChild
+	own.SearchItem.View = &resolvedChild.ViewModel
 	if ms, ok := own.instance.(IManageSearch); ok {
 		data, err, stop := ms.ChildSearchBefore(own, req)
 		if stop {
@@ -237,30 +300,44 @@ func (own *Search[T]) childSearch(req types.IRequest) (interface{}, error) {
 		childitem.AddWhereN(own.SearchItem.ChildModel.ForeignKey, utils.GetPropertyValue(parent, own.SearchItem.ChildModel.References))
 	}
 	sf := utils.GetPropertyType(parent, own.SearchItem.ChildModel.Name)
-	if sf != nil {
-		vf := sf.Type.Elem()
-		childitem.Model = utils.NewInterfaceByType(vf)
-		if imn, ok := childitem.Model.(pt.IModelNewHook); ok {
-			imn.NewModel()
-		}
-		sliceType := reflect.SliceOf(vf)
-		// 修复：创建切片并获取其指针
-		resultSlice := reflect.MakeSlice(sliceType, 0, childitem.Size)
-		resultPtr := reflect.New(sliceType)
-		resultPtr.Elem().Set(resultSlice)
-		result := resultPtr.Interface()
-
-		childitem.IsPreload = true
-		var action pt.IDataAction = own.list.GetDBAdapter(childitem)
-		err := action.Load(childitem, result)
+	if sf == nil || (sf.Type.Kind() != reflect.Slice && sf.Type.Kind() != reflect.Array) {
+		return nil, newValidationError("child model collection field is invalid")
+	}
+	vf := sf.Type.Elem()
+	isStructElem := vf.Kind() == reflect.Struct || (vf.Kind() == reflect.Ptr && vf.Elem().Kind() == reflect.Struct)
+	if !isStructElem {
+		return nil, newValidationError("child model element type is invalid")
+	}
+	childitem.Model = utils.NewInterfaceByType(vf)
+	if imn, ok := childitem.Model.(pt.IModelNewHook); ok {
+		imn.NewModel()
+	}
+	if ish, ok := childitem.Model.(pt.IModelSearchHook); ok {
+		ws, err := ish.SearchWhere(childitem.WhereList)
 		if err != nil {
 			return nil, err
 		}
-		if ms, ok := own.instance.(IManageSearch); ok {
-			data := ms.OnSearchData(resultPtr.Elem().Interface(), childitem.Total)
-			return ms.ChildSearchAfter(own, data, req)
+		for _, w := range ws {
+			_ = utils.SetPropertyValue(childitem.Model, w.Column, w.Value)
 		}
+		childitem.WhereList = ws
+	}
+	sliceType := reflect.SliceOf(vf)
+	// 修复：创建切片并获取其指针
+	resultSlice := reflect.MakeSlice(sliceType, 0, childitem.Size)
+	resultPtr := reflect.New(sliceType)
+	resultPtr.Elem().Set(resultSlice)
+	result := resultPtr.Interface()
+
+	childitem.IsPreload = true
+	var action pt.IDataAction = own.list.GetDBAdapter(childitem)
+	err = action.Load(childitem, result)
+	if err != nil {
 		return nil, err
 	}
-	return nil, nil
+	if ms, ok := own.instance.(IManageSearch); ok {
+		data := ms.OnSearchData(resultPtr.Elem().Interface(), childitem.Total)
+		return ms.ChildSearchAfter(own, data, req)
+	}
+	return nil, err
 }

@@ -16,10 +16,13 @@ func NewAdd[T pt.IModel](instance interface{}) *Add[T] {
 	}
 }
 func (own *Add[T]) New(instance interface{}) types.IRouter {
-	if own.instance == nil {
-		own.Operation.New(instance)
+	owner, boundInPlace := own.Operation.resolveNewOwner(own, instance)
+	if boundInPlace {
+		return own
 	}
-	return own
+	next := NewAdd[T](owner)
+	next.initList()
+	return next
 }
 func (own *Add[T]) Validation(req types.IRequest) error {
 	err, stop := own.Operation.ValidationBefore(own, req)

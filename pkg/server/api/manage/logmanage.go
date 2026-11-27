@@ -1,3 +1,3 @@
 package manage
 
-type LogManage struct {}
+type LogManage struct{}
