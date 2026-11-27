@@ -580,8 +580,8 @@ func (own *RouterInfo) scopedCacheSource(api IRouter, req IRequest) interface{} 
 	if api == nil {
 		return nil
 	}
-	// 自定义 GetCacheKey 的路由显式拥有键与主动失效契约（如 InvalidateOrderCache），保留原始 source
-	if _, ok := api.(IRouterCacheKey); ok {
+	// 自定义 GetCacheKey 的路由显式拥有缓存键与主动失效契约，保留原始 source
+	if _, ok := api.(interface{ GetCacheKey() string }); ok {
 		return api
 	}
 	if own.GetAuth() && req != nil {

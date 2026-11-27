@@ -236,7 +236,7 @@ func TestSearchForeignAndChildRejectInvalidInputsWithoutPanic(t *testing.T) {
 		Page:       1,
 		Size:       10,
 		Parent:     &nestedProductModel{Name: "p"},
-		ChildModel: &view.ViewChildModel{Name: "NonExistent", ForeignKey: "bad_col"},
+		ChildModel: &view.ViewChildModel{ViewModel: view.ViewModel{Name: "NonExistent"}, ForeignKey: "bad_col"},
 	}
 	_, err = s.Do(&crudRequest{})
 	require.Error(t, err)

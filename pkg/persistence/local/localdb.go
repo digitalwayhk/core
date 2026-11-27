@@ -13,10 +13,19 @@ import (
 )
 
 func GetDbPath(path string) (string, error) {
-	path = strings.TrimPrefix(path, ".")
-	path = strings.TrimPrefix(path, "/")
-	path = strings.TrimSuffix(path, "/")
-	cleaned := filepath.Clean(filepath.FromSlash(path))
+	raw := strings.TrimSpace(path)
+	if raw == "" || filepath.IsAbs(raw) || strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "\\") {
+		return "", errors.New("invalid db path")
+	}
+	slash := filepath.ToSlash(raw)
+	for _, seg := range strings.Split(slash, "/") {
+		if seg == ".." {
+			return "", errors.New("invalid db path")
+		}
+	}
+	slash = strings.TrimPrefix(slash, "./")
+	slash = strings.TrimSuffix(slash, "/")
+	cleaned := filepath.Clean(filepath.FromSlash(slash))
 	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) || filepath.IsAbs(cleaned) {
 		return "", errors.New("invalid db path")
 	}

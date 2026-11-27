@@ -3,6 +3,8 @@ package types
 import (
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 type fakeRouteCacheRuntime struct {
