@@ -32,6 +32,21 @@ end
 return 1
 `)
 
+var withdrawRedisLegacyNode = redis.NewScript(`
+if redis.call('EXISTS', KEYS[6]) == 1 then return -1 end
+local owner = redis.call('GET', KEYS[1])
+local deleted = redis.call('DEL', KEYS[2], KEYS[3])
+local removed = redis.call('SREM', KEYS[4], ARGV[1])
+if deleted > 0 or removed > 0 then
+  redis.call('XADD', KEYS[5], 'MAXLEN', '~', ARGV[3], '*', 'service', ARGV[2], 'action', 'delete', 'node_id', ARGV[1])
+end
+if owner and owner ~= ARGV[1] then return -1 end
+if owner == ARGV[1] then
+  redis.call('PEXPIRE', KEYS[1], ARGV[4])
+end
+return 1
+`)
+
 // LegacyMachineIDLease holds a Redis MachineID slot without advertising a node.
 type LegacyMachineIDLease struct {
 	provider *RedisProvider
@@ -79,6 +94,32 @@ func (l *LegacyMachineIDLease) Release(ctx context.Context) error {
 	p, n := l.provider, &l.node
 	keys := []string{p.slotKey(n), p.nodeKey(n.ServiceName, n.ID), p.indexKey(n.ID), p.serviceKey(n.ServiceName), p.eventsKey()}
 	return releaseRedisLegacySlot.Run(ctx, p.client, keys, n.ID, n.ServiceName, redisDiscoveryEventMaxLen).Err()
+}
+
+// AppliesTo reports whether this lease owns nodeID on provider.
+func (l *LegacyMachineIDLease) AppliesTo(provider ClusterRegistry, nodeID string) bool {
+	if l == nil {
+		return false
+	}
+	redisProvider, ok := provider.(*RedisProvider)
+	return ok && redisProvider != nil && l.provider == redisProvider && l.node.ID != "" && l.node.ID == nodeID
+}
+
+// WithdrawDiscovery removes the Redis discovery entry while keeping the slot reservation active until Release.
+func (l *LegacyMachineIDLease) WithdrawDiscovery(ctx context.Context) error {
+	if l == nil || l.provider == nil || l.provider.closed.Load() {
+		return errors.New("cluster: provider closed")
+	}
+	p, n := l.provider, &l.node
+	keys := []string{p.slotKey(n), p.nodeKey(n.ServiceName, n.ID), p.indexKey(n.ID), p.serviceKey(n.ServiceName), p.eventsKey(), p.prefix + ":owners:" + n.ID}
+	result, err := withdrawRedisLegacyNode.Run(ctx, p.client, keys, n.ID, n.ServiceName, redisDiscoveryEventMaxLen, p.ttl.Milliseconds()).Int()
+	if err != nil {
+		return err
+	}
+	if result == -1 {
+		return ErrRegistrationFenced
+	}
+	return nil
 }
 
 // TTL returns the Redis lease duration used by startup renewal.

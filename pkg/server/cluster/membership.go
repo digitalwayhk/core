@@ -18,6 +18,7 @@ type MembershipManager struct {
 	owner       RegistrationOwner
 	verifyOwner func(context.Context) error
 	observe     func(time.Time, error)
+	legacyLease *LegacyMachineIDLease
 
 	registry        ClusterRegistry
 	nodeID          string
@@ -25,6 +26,7 @@ type MembershipManager struct {
 	stopCh          chan struct{}
 	doneCh          chan struct{}
 	startOnce       sync.Once
+	haltWorkerOnce  sync.Once
 	stopOnce        sync.Once
 	stopDone        chan struct{}
 	stopErrMu       sync.RWMutex
@@ -100,13 +102,8 @@ func (m *MembershipManager) Stop(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// Stop 若先于 Start 调用，也要阻止之后启动新 worker。
-	m.startOnce.Do(func() { close(m.doneCh) })
+	m.haltWorker()
 	m.stopOnce.Do(func() {
-		close(m.stopCh)
-		if m.heartbeatCancel != nil {
-			m.heartbeatCancel()
-		}
 		go func() {
 			stopCtx, cancel := context.WithTimeout(context.Background(), m.stopTimeout)
 			defer cancel()
@@ -130,6 +127,48 @@ func (m *MembershipManager) Stop(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func (m *MembershipManager) haltWorker() {
+	// Stop 或预排空若先于 Start 调用，也要阻止之后启动新 worker。
+	m.startOnce.Do(func() { close(m.doneCh) })
+	m.haltWorkerOnce.Do(func() {
+		close(m.stopCh)
+		if m.heartbeatCancel != nil {
+			m.heartbeatCancel()
+		}
+	})
+}
+
+// WithdrawOwnedRedisDiscovery 停止心跳并摘除 Redis stable 或 legacy AutoMachineID 发现记录。
+func (m *MembershipManager) WithdrawOwnedRedisDiscovery(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if m == nil {
+		return errors.New("cluster: redis owned or legacy AutoMachineID membership required")
+	}
+	redisProvider, ok := m.registry.(*RedisProvider)
+	if !ok || redisProvider == nil {
+		return errors.New("cluster: redis owned or legacy AutoMachineID membership required")
+	}
+	isOwned := m.ownedNode != nil
+	isLegacy := m.legacyLease != nil && m.legacyLease.AppliesTo(redisProvider, m.nodeID)
+	if !isOwned && !isLegacy {
+		return errors.New("cluster: redis owned or legacy AutoMachineID membership required")
+	}
+
+	m.haltWorker()
+	select {
+	case <-m.doneCh:
+	case <-ctx.Done():
+		return fmt.Errorf("cluster membership: wait heartbeat worker stop: %w", ctx.Err())
+	}
+
+	if isOwned {
+		return redisProvider.WithdrawOwnedDiscovery(ctx, m.ownedNode, m.owner)
+	}
+	return m.legacyLease.WithdrawDiscovery(ctx)
 }
 
 func (m *MembershipManager) waitWorker(stopCtx context.Context) error {
@@ -173,6 +212,8 @@ func (m *MembershipManager) deregister(ctx context.Context) error {
 				return errors.New("cluster: owned registration unsupported")
 			}
 			err = owned.ReleaseRegistration(ctx, m.ownedNode, m.owner)
+		} else if m.legacyLease != nil && m.legacyLease.AppliesTo(m.registry, m.nodeID) {
+			err = m.legacyLease.Release(ctx)
 		} else {
 			err = m.registry.Deregister(ctx, m.nodeID)
 		}
@@ -239,6 +280,14 @@ func WithOwnedRegistration(node *NodeInfo, owner RegistrationOwner, verify func(
 		m.owner = owner
 		m.verifyOwner = verify
 		m.observe = observe
+	}
+}
+
+// WithLegacyRedisMembership 为 Redis legacy AutoMachineID 成员绑定启动租约，
+// 供预排空定向摘除发现以及停机时释放编号槽位。
+func WithLegacyRedisMembership(lease *LegacyMachineIDLease) MembershipOption {
+	return func(m *MembershipManager) {
+		m.legacyLease = lease
 	}
 }
 

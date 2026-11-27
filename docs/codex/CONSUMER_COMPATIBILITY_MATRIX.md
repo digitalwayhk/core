@@ -13,6 +13,14 @@
 
 生产消费方必须使用 tag 或精确 commit。移动开发分支只用于临时验证，不得写入生产锁定列。
 
+## v1.17.1：gRPC 预排空（Pre-Drain）
+
+`ServiceContext.PrepareGRPCDrain(ctx, handoff)` 是面向 Redis stable 与 legacy `AutoMachineID` 服务的显式加性能力，用于容器优雅摘流而不改变既有默认停机路径。调用前须保证传入带 deadline 且剩余时间严格大于 `handoff` 的上下文、服务处于运行期、使用标准 `transport/grpc.Server` 且不存在进行中的 Provider 迁移。触发后同步将 gRPC 健康切为 `NOT_SERVING`、停止成员心跳并原子摘除 Redis 发现记录，同时保留持久 `owners` 世代键或 legacy `slots` 编号槽位直至后续 `SetRunState(false)` 清理。等待 `handoff` 窗口后再进入 `GracefulStop` 排空已受理 RPC；等待超时仅返回错误且不强杀在途 RPC，消费方可使用原 `handoff` 与新预算幂等重试，更换 `handoff` 将被拒绝。
+
+| 适用与验证路径 | 说明 | 验证范围 |
+| --- | --- | --- |
+| Redis stable / legacy `AutoMachineID` 节点预排空 | Bitzoom Trades 维护入口 `POST /prepare-grpc-drain` 显式调用 `sc.PrepareGRPCDrain`；普通 Local、etcd、Consul 与固定 MachineID 路径明确拒绝并维持既有行为 | Core `pkg/server/cluster`、`pkg/server/transport/grpc`、`pkg/server/router` 全量与 `-race` 测试覆盖 RESP2 Redis 桩、端到端在途 RPC 超时重试、并发停机唤醒及既有接口兼容检查 |
+
 ## v1.17.0 候选：Redis legacy 就绪与只读预检改选
 
 `ServiceContext.CallServiceUseApiWithPreSendReselect` 是显式新增的只读入口，按发布策略评估为 MINOR。既有 `CallServiceUseApi`、写路由、显式实例和 keyed owner 继续使用原入口。只有业务请求尚未发送、首选端点传输预检失败且上下文仍有效时，才从同一发现快照最多预检一个不同物理端点。业务拒绝、发送后的传输错误和超时均沿原调用返回。本轮无需变更配置、发现 payload、Redis TTL 或持久格式。Redis legacy `AutoMachineID` 启动修复沿用原子竞争和实例围栏。stable 身份与其他 Provider 沿用既有启动契约。

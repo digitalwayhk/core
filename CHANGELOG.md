@@ -6,6 +6,8 @@
 
 ### Added
 
+- 新增显式 `ServiceContext.PrepareGRPCDrain(ctx, handoff)`（及配套 `cluster.RedisProvider.WithdrawOwnedDiscovery`、`LegacyMachineIDLease.WithdrawDiscovery` / `AppliesTo`、`MembershipManager.WithdrawOwnedRedisDiscovery` / `WithLegacyRedisMembership`、`grpc.Server.BeginPreDrain` / `WaitPreDrain`），用于 Redis stable 或 legacy `AutoMachineID` 服务在停止容器前先将 gRPC 健康切换为 `NOT_SERVING` 并定向摘除 Redis 服务发现（保留持久 owner 与编号槽位），等待 `handoff` 窗口后再优雅等待已受理 RPC 排空而不自行退出进程；支持使用原 `handoff` 幂等重试，详见[消费方兼容性矩阵](docs/codex/CONSUMER_COMPATIBILITY_MATRIX.md#v1171grpc-预排空pre-drain)。
+
 - 新增 `ServiceContext.CallServiceUseApiWithPreSendReselect`，供后台专用只读调用显式启用。首选端点在业务发送前传输预检失败时，最多从同一发现快照再预检一个不同物理端点。健康路径仍只有一次预检和一次业务发送，发送开始后不改投。普通、写入、指定实例与 keyed owner 调用沿用原入口。
 
 - 新增显式原SharedKeys组同键有界批量交付，复用原N/W、key租约和成功后fenced ACK，不等凑批，不改消息/组/游标或旧单条入口。自动DLQ组合明确拒绝，真实旧模块/候选MySQL硬杀与原生租约恢复、回归及性能边界见[接入验收](docs/codex/SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)。

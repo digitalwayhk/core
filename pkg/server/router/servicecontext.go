@@ -65,10 +65,13 @@ type ServiceContext struct {
 	isStart                  atomic.Bool
 	terminated               bool
 	shutdownDone             chan struct{}
+	shutdownStarted          chan struct{}
 	shutdownOnce             sync.Once
 	lifecycleMu              sync.Mutex
 	lifecycleOpOnce          sync.Once
 	lifecycleOp              chan struct{} // 串行化启停和 Provider 切换，但不在 Provider 调用期间持有状态锁。
+	preDrain                 *grpcPreDrain
+	providerSwitchActive     bool
 	Pid                      int
 	Hub                      interface{} `json:"-"`
 	StateChan                chan bool   `json:"-"`
@@ -1321,6 +1324,10 @@ func (own *ServiceContext) SetRunState(state bool) {
 	}
 	if !state {
 		own.terminated = true
+		own.providerSwitchActive = false
+		if own.shutdownStarted != nil {
+			close(own.shutdownStarted)
+		}
 		if own.shutdownDone == nil {
 			own.shutdownDone = make(chan struct{})
 		}
@@ -1774,10 +1781,14 @@ func (own *ServiceContext) BeginProviderSwitch(ctx context.Context, to cluster.D
 
 	own.lifecycleMu.Lock()
 	terminated := own.terminated
+	preDraining := own.preDrain != nil
 	switcher := own.ClusterSwitcher
 	own.lifecycleMu.Unlock()
 	if terminated {
 		return closeRejectedSwitchTarget(ctx, to, errors.New("cluster: service context is terminated"))
+	}
+	if preDraining {
+		return closeRejectedSwitchTarget(ctx, to, errors.New("cluster: service context is pre-draining"))
 	}
 	if startup := own.legacyMachineID; startup != nil && !startup.published {
 		return closeRejectedSwitchTarget(ctx, to, errors.New("cluster: legacy MachineID startup is not complete"))
@@ -1790,7 +1801,13 @@ func (own *ServiceContext) BeginProviderSwitch(ctx context.Context, to cluster.D
 			return closeRejectedSwitchTarget(ctx, to, errors.New("stable target lacks atomic ownership capability"))
 		}
 	}
-	return beginProviderSwitch(ctx, switcher, to)
+	if err := beginProviderSwitch(ctx, switcher, to); err != nil {
+		return err
+	}
+	own.lifecycleMu.Lock()
+	own.providerSwitchActive = true
+	own.lifecycleMu.Unlock()
+	return nil
 }
 
 // CompleteProviderSwitch promotes, synchronizes, and finalizes a provider
@@ -1817,7 +1834,13 @@ func (own *ServiceContext) CompleteProviderSwitch(ctx context.Context) error {
 		if err := own.syncProviderAfterSwitch(); err != nil {
 			return err
 		}
-		return transaction.Finalize(ctx)
+		if err := transaction.Finalize(ctx); err != nil {
+			return err
+		}
+		own.lifecycleMu.Lock()
+		own.providerSwitchActive = false
+		own.lifecycleMu.Unlock()
+		return nil
 	}
 	if running {
 		return errors.New("cluster: running provider switch requires transactional switcher")
@@ -1825,7 +1848,13 @@ func (own *ServiceContext) CompleteProviderSwitch(ctx context.Context) error {
 	if err := switcher.Complete(ctx); err != nil {
 		return err
 	}
-	return own.syncProviderAfterSwitch()
+	if err := own.syncProviderAfterSwitch(); err != nil {
+		return err
+	}
+	own.lifecycleMu.Lock()
+	own.providerSwitchActive = false
+	own.lifecycleMu.Unlock()
+	return nil
 }
 
 // RollbackProviderSwitch serializes a management rollback with service
@@ -1844,7 +1873,13 @@ func (own *ServiceContext) RollbackProviderSwitch(ctx context.Context) error {
 	if switcher == nil {
 		return errors.New("cluster: switcher not initialised")
 	}
-	return switcher.Rollback(ctx)
+	if err := switcher.Rollback(ctx); err != nil {
+		return err
+	}
+	own.lifecycleMu.Lock()
+	own.providerSwitchActive = false
+	own.lifecycleMu.Unlock()
+	return nil
 }
 
 func beginProviderSwitch(
@@ -1994,6 +2029,8 @@ func (own *ServiceContext) startMembership(
 			var cleanupErr error
 			if own.stableIdentity != nil {
 				cleanupErr = provider.(cluster.OwnedRegistry).ReleaseRegistration(cleanupCtx, node, own.stableIdentity.owner)
+			} else if startup := own.legacyMachineID; startup != nil && startup.published && startup.lease.AppliesTo(provider, node.ID) {
+				cleanupErr = startup.lease.Release(cleanupCtx)
 			} else {
 				cleanupErr = provider.Deregister(cleanupCtx, node.ID)
 			}
@@ -2018,6 +2055,8 @@ func (own *ServiceContext) startMembership(
 				go own.SetRunState(false)
 			}
 		}))
+	} else if startup := own.legacyMachineID; startup != nil && startup.published && startup.lease.AppliesTo(provider, node.ID) {
+		options = append(options, cluster.WithLegacyRedisMembership(startup.lease))
 	}
 	membership := cluster.NewMembershipManager(provider, node.ID, interval, options...)
 	membership.Start(context.Background())

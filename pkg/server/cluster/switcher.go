@@ -64,6 +64,13 @@ func (s *clusterSwitcher) Current() DiscoveryProvider {
 	return s.current
 }
 
+// MigrationIdle reports whether no provider switch, promotion, or retired close is active.
+func (s *clusterSwitcher) MigrationIdle() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return !s.inProgress && s.pending == nil && s.retired == nil && s.migration == nil
+}
+
 // Begin 启动迁移并持续将 current Provider 的运行节点对账到 pending Provider。
 func (s *clusterSwitcher) Begin(ctx context.Context, to DiscoveryProvider) error {
 	s.opMu.Lock()

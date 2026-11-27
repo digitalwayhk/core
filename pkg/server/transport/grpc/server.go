@@ -49,6 +49,7 @@ type Server struct {
 
 	stateMu       sync.RWMutex
 	started       bool
+	preDraining   bool
 	stopRequested bool
 	completed     bool
 	serveErr      error
@@ -210,12 +211,30 @@ func (s *Server) BeginShutdown() {
 	s.stateMu.Unlock()
 }
 
-// StopContext marks the server NOT_SERVING before graceful shutdown. If ctx
-// expires, in-flight RPCs are forcefully stopped.
-func (s *Server) StopContext(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
+// BeginPreDrain 同步将标准健康状态切换为 NOT_SERVING，同时保留 listener 承接 handoff 窗口内的在途流量。
+func (s *Server) BeginPreDrain() error {
+	if s == nil {
+		return errors.New("grpc server is not running")
 	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.serveErr != nil {
+		return s.serveErr
+	}
+	if s.stopErr != nil {
+		return s.stopErr
+	}
+	if !s.started {
+		return errors.New("grpc server is not running")
+	}
+	if !s.completed {
+		s.preDraining = true
+		s.health.SetServingStatus("", grpc_health_v1.HealthCheckResponse_NOT_SERVING)
+	}
+	return nil
+}
+
+func (s *Server) startGracefulStop() {
 	s.stopOnce.Do(func() {
 		s.stateMu.Lock()
 		if s.completed {
@@ -239,6 +258,43 @@ func (s *Server) StopContext(ctx context.Context) error {
 		}
 		go s.grpcSrv.GracefulStop()
 	})
+}
+
+// WaitPreDrain 发起 GracefulStop 并等待已受理 RPC 结束；若 ctx 超时仅返回错误而不强杀在途 RPC。
+func (s *Server) WaitPreDrain(ctx context.Context) error {
+	if s == nil {
+		return errors.New("grpc server is not running")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.startGracefulStop()
+	select {
+	case <-s.done:
+		if err := s.Err(); err != nil {
+			return err
+		}
+		return s.LastStopError()
+	default:
+	}
+	select {
+	case <-s.done:
+		if err := s.Err(); err != nil {
+			return err
+		}
+		return s.LastStopError()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// StopContext marks the server NOT_SERVING before graceful shutdown. If ctx
+// expires, in-flight RPCs are forcefully stopped.
+func (s *Server) StopContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.startGracefulStop()
 
 	select {
 	case <-s.done:
@@ -336,11 +392,11 @@ func rejectedControlPlaneRoute(path string) string {
 	}
 }
 
-// Check reports whether the Server has started and is not stopping.
+// Check reports whether the Server has started and is not stopping or pre-draining.
 func (s *Server) Check() bool {
 	s.stateMu.RLock()
 	defer s.stateMu.RUnlock()
-	return s.started && !s.stopRequested && !s.completed && s.serveErr == nil
+	return s.started && !s.preDraining && !s.stopRequested && !s.completed && s.serveErr == nil
 }
 
 func pbToPayload(req *pb.PayloadRequest) *coretypes.PayLoad {

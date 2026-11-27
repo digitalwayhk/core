@@ -29,6 +29,17 @@ redis.call('SREM',KEYS[4],ARGV[3])
 redis.call('XADD',KEYS[5],'MAXLEN','~',ARGV[4],'*','service',ARGV[2],'action','delete','node_id',ARGV[3])
 return 1
 `)
+var ownedRedisWithdraw = redis.NewScript(`
+local owner=redis.call('GET',KEYS[1])
+if not owner then return -2 end
+if owner~=ARGV[1] then return -1 end
+local deleted=redis.call('DEL',KEYS[2],KEYS[3])
+local removed=redis.call('SREM',KEYS[4],ARGV[3])
+if deleted>0 or removed>0 then
+  redis.call('XADD',KEYS[5],'MAXLEN','~',ARGV[4],'*','service',ARGV[2],'action','delete','node_id',ARGV[3])
+end
+return 1
+`)
 
 func ownedRedisResult(n int, err error) error {
 	if err != nil {
@@ -81,6 +92,19 @@ func (p *RedisProvider) ReleaseRegistration(ctx context.Context, n *NodeInfo, o 
 		return err
 	}
 	value, err := ownedRedisDelete.Run(ctx, p.client, p.ownedKeys(n), o.token(), n.ServiceName, n.ID, redisDiscoveryEventMaxLen).Int()
+	return ownedRedisResult(value, err)
+}
+
+// WithdrawOwnedDiscovery 原子摘除当前持久 owner 的 Redis 发现记录，保留持久 owner。
+func (p *RedisProvider) WithdrawOwnedDiscovery(ctx context.Context, n *NodeInfo, o RegistrationOwner) error {
+	if p == nil || p.closed.Load() {
+		return errors.New("cluster: provider closed")
+	}
+	owned, err := ownedNode(n, o)
+	if err != nil {
+		return err
+	}
+	value, err := ownedRedisWithdraw.Run(ctx, p.client, p.ownedKeys(owned), o.token(), owned.ServiceName, owned.ID, redisDiscoveryEventMaxLen).Int()
 	return ownedRedisResult(value, err)
 }
 
