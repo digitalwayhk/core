@@ -3,6 +3,7 @@ package types
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"gorm.io/gorm"
@@ -85,27 +86,131 @@ func (own *SearchItem) getcol(col string) string {
 	return stmt.Quote(column)
 }
 
+func isValidColumnIdentifier(col string) bool {
+	if col == "" || strings.HasPrefix(col, ".") || strings.HasSuffix(col, ".") || strings.Contains(col, "..") {
+		return false
+	}
+	for i := 0; i < len(col); i++ {
+		c := col[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// Validate 校验单个 WhereItem 是否仅使用白名单运算符与安全标识符，防止 SQL 注入。
+func (own *WhereItem) Validate() error {
+	if own == nil {
+		return nil
+	}
+	col := strings.TrimSpace(own.Column)
+	if !isValidColumnIdentifier(col) {
+		return fmt.Errorf("invalid where column: %q", own.Column)
+	}
+	rel := strings.ToUpper(strings.TrimSpace(own.Relation))
+	if rel != "" && rel != "AND" && rel != "OR" {
+		return fmt.Errorf("invalid where relation: %q", own.Relation)
+	}
+	prefix := strings.TrimSpace(own.Prefix)
+	for i := 0; i < len(prefix); i++ {
+		if prefix[i] != '(' {
+			return fmt.Errorf("invalid where prefix: %q", own.Prefix)
+		}
+	}
+	suffix := strings.TrimSpace(own.Suffix)
+	for i := 0; i < len(suffix); i++ {
+		if suffix[i] != ')' {
+			return fmt.Errorf("invalid where suffix: %q", own.Suffix)
+		}
+	}
+	sym := strings.ToLower(strings.TrimSpace(own.Symbol))
+	if sym == "" {
+		sym = "="
+	}
+	switch sym {
+	case "=", "!=", "<>", ">", "<", ">=", "<=",
+		SymbolIsNull, SymbolIsNotNull, SymbolLike, SymbolNotLike,
+		SymbolLeft, SymbolRight, SymbolIn, SymbolNotIn:
+		return nil
+	case SymbolBetween:
+		v := reflect.ValueOf(own.Value)
+		if !v.IsValid() || (v.Kind() != reflect.Slice && v.Kind() != reflect.Array) || v.Len() != 2 {
+			return fmt.Errorf("between condition requires a 2-element slice")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported where symbol: %q", own.Symbol)
+	}
+}
+
+// ValidateWhere 校验 SearchItem 中全部查询条件及分组括号配对。
+func (own *SearchItem) ValidateWhere() error {
+	if own == nil {
+		return nil
+	}
+	depth := 0
+	for _, item := range own.WhereList {
+		if item == nil {
+			continue
+		}
+		if err := item.Validate(); err != nil {
+			return err
+		}
+		depth += len(strings.TrimSpace(item.Prefix))
+		depth -= len(strings.TrimSpace(item.Suffix))
+		if depth < 0 {
+			return fmt.Errorf("unbalanced where parentheses")
+		}
+	}
+	if depth != 0 {
+		return fmt.Errorf("unbalanced where parentheses")
+	}
+	return nil
+}
+
+// ValidateSort 校验 SearchItem 排序字段名安全性。
+func (own *SearchItem) ValidateSort() error {
+	if own == nil {
+		return nil
+	}
+	for _, item := range own.SortList {
+		if item == nil {
+			continue
+		}
+		if !isValidColumnIdentifier(strings.TrimSpace(item.Column)) {
+			return fmt.Errorf("invalid sort column: %q", item.Column)
+		}
+	}
+	return nil
+}
+
 func (own *SearchItem) Where(db *gorm.DB) (string, []interface{}) {
 	w := ""
 	own.db = db
 	values := make([]interface{}, 0)
+
+	if err := own.ValidateWhere(); err != nil {
+		return "1 = 0", values
+	}
 
 	for i, item := range own.WhereList {
 		if item == nil {
 			continue
 		}
 
+		item.Column = strings.TrimSpace(item.Column)
 		col := own.getcol(item.Column)
 
 		// 🔧 标准化符号
-		if item.Symbol == "" {
+		if strings.TrimSpace(item.Symbol) == "" {
 			item.Symbol = "="
 		}
 		symbolLower := strings.ToLower(strings.TrimSpace(item.Symbol))
 
 		// 🔧 处理关系符号
-		if item.Relation != "" {
-			item.Relation = strings.ToUpper(strings.Trim(item.Relation, " "))
+		if strings.TrimSpace(item.Relation) != "" {
+			item.Relation = strings.ToUpper(strings.TrimSpace(item.Relation))
 		} else {
 			if i > 0 {
 				item.Relation = "AND"
@@ -140,10 +245,11 @@ func (own *SearchItem) Where(db *gorm.DB) (string, []interface{}) {
 				values = append(values, item.Value)
 
 			case SymbolBetween:
-				// BETWEEN 查询
+				// BETWEEN 查询（兼容任意元素的 2 长切片/数组）
 				w = own.buildBetweenClause(w, col, item)
-				if betweenValues, ok := item.Value.([]interface{}); ok && len(betweenValues) == 2 {
-					values = append(values, betweenValues[0], betweenValues[1])
+				rv := reflect.ValueOf(item.Value)
+				if rv.IsValid() && (rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array) && rv.Len() == 2 {
+					values = append(values, rv.Index(0).Interface(), rv.Index(1).Interface())
 				}
 
 			default:
@@ -151,8 +257,8 @@ func (own *SearchItem) Where(db *gorm.DB) (string, []interface{}) {
 				values = append(values, item.Value)
 			}
 		} else {
-			// 🔧 普通符号: =, !=, >, <, >=, <=
-			w = own.buildWhereClause(w, col, item, " "+strings.ToUpper(item.Symbol), true)
+			// 🔧 白名单普通比较符号: =, !=, <>, >, <, >=, <=
+			w = own.buildWhereClause(w, col, item, " "+strings.ToUpper(symbolLower), true)
 			values = append(values, item.Value)
 		}
 	}
@@ -162,28 +268,32 @@ func (own *SearchItem) Where(db *gorm.DB) (string, []interface{}) {
 
 // 🔧 新增：构建 WHERE 子句
 func (own *SearchItem) buildWhereClause(w, col string, item *WhereItem, symbol string, needPlaceholder bool) string {
+	prefix := strings.TrimSpace(item.Prefix)
+	suffix := strings.TrimSpace(item.Suffix)
 	if w == "" {
-		w = item.Prefix + col + symbol
+		w = prefix + col + symbol
 	} else {
-		w += " " + item.Relation + " " + item.Prefix + col + symbol
+		w += " " + item.Relation + " " + prefix + col + symbol
 	}
 
 	if needPlaceholder {
 		w += " ?"
 	}
 
-	w += item.Suffix
+	w += suffix
 	return w
 }
 
 // 🔧 新增：构建 BETWEEN 子句
 func (own *SearchItem) buildBetweenClause(w, col string, item *WhereItem) string {
+	prefix := strings.TrimSpace(item.Prefix)
+	suffix := strings.TrimSpace(item.Suffix)
 	if w == "" {
-		w = item.Prefix + col + " BETWEEN ? AND ?"
+		w = prefix + col + " BETWEEN ? AND ?"
 	} else {
-		w += " " + item.Relation + " " + item.Prefix + col + " BETWEEN ? AND ?"
+		w += " " + item.Relation + " " + prefix + col + " BETWEEN ? AND ?"
 	}
-	w += item.Suffix
+	w += suffix
 	return w
 }
 
@@ -193,7 +303,11 @@ func (own *SearchItem) Order() string {
 		if item == nil {
 			continue
 		}
-		col := own.getcol(item.Column)
+		trimmed := strings.TrimSpace(item.Column)
+		if !isValidColumnIdentifier(trimmed) {
+			continue
+		}
+		col := own.getcol(trimmed)
 		if order == "" {
 			order = col
 		} else {
@@ -212,7 +326,11 @@ func (own *SearchItem) Order() string {
 func (own *SearchItem) Group() string {
 	var group string
 	for _, item := range own.groupFields {
-		col := own.getcol(item)
+		trimmed := strings.TrimSpace(item)
+		if !isValidColumnIdentifier(trimmed) {
+			continue
+		}
+		col := own.getcol(trimmed)
 		if group == "" {
 			group = col
 		} else {

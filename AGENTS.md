@@ -1,7 +1,5 @@
 # AGENTS.md
 
-@/Users/vincent/.codex/RTK.md
-
 ## 项目说明
 
 本仓库是 `github.com/digitalwayhk/core`，一个 Go 服务框架。

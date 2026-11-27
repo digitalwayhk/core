@@ -23,3 +23,12 @@ func newRecordNotFoundError() error {
 		errors.New("manage record not found"),
 	)
 }
+
+func newValidationError(msg string) error {
+	return servertypes.NewPublicError(
+		servertypes.ErrorKindValidation,
+		servertypes.PublicCodeValidation,
+		msg,
+		errors.New(msg),
+	)
+}

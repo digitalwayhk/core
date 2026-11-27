@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-//一写多读
+// 一写多读
 func Test_Chan_OtoM(t *testing.T) {
 	wg := &sync.WaitGroup{}
 	ch := make(chan int, 100)
@@ -33,7 +33,7 @@ func Test_Chan_OtoM(t *testing.T) {
 	wg.Wait()
 }
 
-//多写一读
+// 多写一读
 func Test_Chan_MtoO(t *testing.T) {
 	wg := &sync.WaitGroup{}
 	ch := make(chan int, 100)
@@ -70,7 +70,7 @@ func Test_Chan_MtoO(t *testing.T) {
 	wg.Wait()
 }
 
-//多写多读
+// 多写多读
 func Test_Chan_MtoM(t *testing.T) {
 	wg := &sync.WaitGroup{}
 	ch := make(chan int, 100)

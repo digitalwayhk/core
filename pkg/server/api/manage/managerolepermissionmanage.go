@@ -99,7 +99,11 @@ func NewBindMenu(instance interface{}) *BindMenu {
 
 // New 创建请求级 BindMenu 操作实例。
 func (own *BindMenu) New(instance interface{}) servertype.IRouter {
-	return NewBindMenu(instance)
+	owner := own.GetInstance()
+	if owner == nil {
+		owner = instance
+	}
+	return NewBindMenu(owner)
 }
 
 // Validation 校验表单中的角色、服务和菜单路径。

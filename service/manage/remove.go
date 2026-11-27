@@ -16,11 +16,22 @@ func NewRemove[T pt.IModel](instance interface{}) *Remove[T] {
 		Operation: NewOperation[T](instance),
 	}
 }
+
+// Clean 归还池前释放待删除旧记录和批量 ID 引用。
+func (own *Remove[T]) Clean() {
+	own.Operation.Clean()
+	own.OldItem = nil
+	own.Ids = nil
+}
+
 func (own *Remove[T]) New(instance interface{}) types.IRouter {
-	if own.instance == nil {
-		own.Operation.New(instance)
+	owner, boundInPlace := own.Operation.resolveNewOwner(own, instance)
+	if boundInPlace {
+		return own
 	}
-	return own
+	next := NewRemove[T](owner)
+	next.initList()
+	return next
 }
 func (own *Remove[T]) Validation(req types.IRequest) error {
 	err, stop := own.Operation.ValidationBefore(own, req)
@@ -30,8 +41,16 @@ func (own *Remove[T]) Validation(req types.IRequest) error {
 	if stop {
 		return err
 	}
+	if own.Model == nil {
+		return newRecordIDRequiredError()
+	}
 	id := (*own.Model).GetID()
-	old, err := own.list.SearchId(id)
+	if id == 0 {
+		return newRecordIDRequiredError()
+	}
+	old, err := own.list.SearchId(id, func(si *pt.SearchItem) {
+		si.Model = own.Model
+	})
 	if err != nil {
 		return err
 	}

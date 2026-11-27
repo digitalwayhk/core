@@ -8,8 +8,6 @@
 
 - 新增显式 `ServiceContext.PrepareGRPCDrain(ctx, handoff)`（及配套 `cluster.RedisProvider.WithdrawOwnedDiscovery`、`LegacyMachineIDLease.WithdrawDiscovery` / `AppliesTo`、`MembershipManager.WithdrawOwnedRedisDiscovery` / `WithLegacyRedisMembership`、`grpc.Server.BeginPreDrain` / `WaitPreDrain`），用于 Redis stable 或 legacy `AutoMachineID` 服务在停止容器前先将 gRPC 健康切换为 `NOT_SERVING` 并定向摘除 Redis 服务发现（保留持久 owner 与编号槽位），等待 `handoff` 窗口后再优雅等待已受理 RPC 排空而不自行退出进程；支持使用原 `handoff` 幂等重试，详见[消费方兼容性矩阵](docs/codex/CONSUMER_COMPATIBILITY_MATRIX.md#v1171grpc-预排空pre-drain)。
 
-- 新增 `ServiceContext.CallServiceUseApiWithPreSendReselect`，供后台专用只读调用显式启用。首选端点在业务发送前传输预检失败时，最多从同一发现快照再预检一个不同物理端点。健康路径仍只有一次预检和一次业务发送，发送开始后不改投。普通、写入、指定实例与 keyed owner 调用沿用原入口。
-
 - 新增显式原SharedKeys组同键有界批量交付，复用原N/W、key租约和成功后fenced ACK，不等凑批，不改消息/组/游标或旧单条入口。自动DLQ组合明确拒绝，真实旧模块/候选MySQL硬杀与原生租约恢复、回归及性能边界见[接入验收](docs/codex/SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)。
 
 - 显式ownership.Options.GroupWork与实例共用GroupWorkBudget支持同租约独立SQL顺序组持续排空；真实单元完成释放本组，不等待无关慢组。新增显式共享CheckFenceShared，原Step与排他Check/Activate默认保持。有限身份/固定worker、真实退出、版本/业务SQL前序和未知结果边界见[指南](docs/codex/OWNERSHIP_SQL_TASKS_GUIDE.md)。无新配置、manifest/卷/消息格式，不自动改变Broker订阅或消费方业务。
@@ -26,8 +24,6 @@
 
 ### Changed
 
-- 标准 Manage Search 从模型声明取得本次查询的字段和子表元数据。展示选项及语言由 View 请求生成。自定义 Search Hook 如果依赖展示字段标志校验筛选或排序，应在对应 Search Hook 声明查询约束。调用 View/Search 工厂的扩展应使用 `New` 返回的请求实例。
-
 - 无需新增配置，policy指纹、StoreID、持久格式、worker/queue、预算及顺序保护保持；溢出或重启缺证明仍保留原件并由应用保守处置，不自动恢复旧paused。v1.9.1同代卷兼容，v1.7.1旧卷的既有迁移边界不变。
 
 ### Deprecated
@@ -36,15 +32,14 @@
 
 ### Removed
 
-- 无。
+- 移除仓库根目录遗留的审查草稿、历史 skill 包及临时调试脚本（`COPILOT_TEST_COVERAGE_BUGS_ROUND5.md`、`COPILOT_TEST_COVERAGE_BUGS_ROUND6.md`、`core-backend-api.skill`、`stream_clear.sh`、`pending.sh`、`stream_info.sh`），并归档 `v1.16.1`、`v1.17.0` 发布变更记录。
 
 ### Fixed
 
-- Redis legacy `AutoMachineID` 将编号占位和 RUNNING 公告分离，完成服务初始化及 REST、gRPC 监听就绪后才加入发现。初始化期间收到 SIGTERM 时沿用 go-zero 停机回调，保留执行中的占位并阻止后续公告，退出后释放原实例占位。混版滚动和旧版回退须核对槽位释放或自然过期，详见[消费方兼容性矩阵](docs/codex/CONSUMER_COMPATIBILITY_MATRIX.md#v1170-候选redis-legacy-就绪与只读预检改选)。
-
-- 隔离标准 Manage View、Search 的池内请求实例与列表，修复并发时结果、分页总数、下拉选项及语言串用。
-- 修复标准 Manage Search 首次查询缺少字段转换元数据的问题。查询沿用模型字段别名、精确类型及子表定义，市场目录等展示 Hook 由 View 执行。
-- 修复首次并发借用 RouterPool 时的初始化竞态。各路由按需发布有界池，稳态借还沿用原有生命周期，WebSocket 长订阅继续独立创建和释放。
+- 修复 Manage 写操作请求池隔离（`NewOperation`、`Add`、`Edit`、`Remove`、`Submit`、`Release` 及管理端绑定接口为活跃借用分配独立实例，仅未绑定原型就地初始化）与 `Edit`/`Remove`/`Submit` 多层嵌套模型及空值保护问题；修正 `View` 关联标签大小写解析、`childSearch` 可信子表元数据绑定，并在 `docs/ai/core-skill/manage.md` 同步更新自定义操作 `New` 模板。
+- 修复 OLTP/OLAP/本地存储隐患：`MySQL` `Clone()` 重置事务状态、禁止在活动事务中执行会引发隐式提交的建表/迁表 DDL 或回退 `m.db` 重放、`Raw`/`Exec`/`IsStatistical` 统一绑定活动事务；`Sqlite` 修正 `IsStatistical`/`Raw`/`Exec` 事务连接、`Clone()` 保留 `MmapSize`、`Rollback()` 必定复位 `isTansaction`；为 `Postgres` 补齐 `GetTransactionDB()`；修复 `local.GetDbFileInfo` 空指针风险与 `DefaultAdapter` 并发初始化/错误返回问题；修正 `ModelList` 唯一哈希检查传递模型上下文及 `BaseModel` 系列校验映射为标准 `PublicError`（400/422）与 `Response` 对 `41300` 及自定义五位错误码前缀分类。
+- 修复路由器、缓存与集群服务发现问题：`serviceAPIPayload` 使用 UUID 生成 `TraceID`（避免未初始化 `snow` panic 与消耗业务 ID）；`HTTPTransport.Health` 拒绝 HTTP 5xx 且限制探活超时；`ChannelPool.genericReset` 递归清理值类型匿名嵌入与嵌套结构体（保留嵌入指针依赖）；`RouteCache` 跳过空 `GetCacheKey()` 防止键冲突并按请求用户隔离无自定义 `GetCacheKey` 的认证路由；`rest.Server` WebSocket 启动不再篡改共享 `Config.Timeout`；`RedisProvider` 补全节点发现指纹；`EtcdProvider.Deregister` 删除节点键而非写入永久离线脏键。
+- 修复并发与运行时边界问题：`Melody` 空会话/空请求防护与 `SessionSubscriptions` 快照拷贝；`event.Stream` 用指针实体替代 `%p` 字符串取消订阅；`outbox` 退避计时下限钳制与 `RedisStreamProvider` 及时响应取消；`WriteBehind` 零重试间隔忙等与 `ReclaimStorage` 循环关闭检查；`SubscribeOwnedEvents` 避免重复注册指标 Provider；修正 PromQL `ServiceRequestRateQuery` 运算符优先级括号及 `Aggregator` 缓存返回值切片隔离拷贝。
 
 - 修复Ownership Runtime既有1个目录gauge和8个错误/撤销/恢复counter被Collector白名单过滤。同时初始化固定Keys的真实目录长度；仅允许9个固定低基数名称，保留动态未知名拒绝、真实零值与不可用缺失的区分；不改变归属、SQL fence、BlockedDue或消息格式。见[验收](docs/codex/OWNERSHIP_METRICS_EXPORT_GAP_2026-11-17.md)。
 
@@ -72,9 +67,33 @@
 
 ### Security
 
+- 防护条件查询 SQL 注入：`types.SearchItem` / `WhereItem` 新增白名单校验并 fail-closed 返回 `"1 = 0"`，`manage.Search.Validation` 同步拒绝非法筛选与排序字段，关联查询 `foreignSearch`/`childSearch` 严格校验类型并锁定声明式外键元数据。
+- 加固数据库与存储路径安全：`MySQL` 与 `ClickHouse` 对动态库名/字符集/TTLVolume 进行标识符白名单校验并参数化元信息查询，拒绝 `__unbound_market__` 或空 `IDBName` 回落；`local.GetDbPath` 收紧目录权限 `0o750` 并拒绝目录穿越；`BadgerL2` 校验目录安全性并禁止在文件锁冲突时因 `reset` 策略删库。
+- 加固管理控制面鉴权与密钥边界：`AIProvider`（含同源代理 `AILLMChatCompletions`）与 `RuntimeTopology` / `RuntimeService` 启用 `WithAuth(true)`；`aiprovider.MergeProbeInput` 在变更 `BaseURL` 时禁止复用已存 `APIKey`；`QueryConfig` 未授权访问一律返回 `AdminView` 脱敏视图；`TestToken` 显式校验本地访问并禁止 `RemoteAccessManageAPI` 放行远端未授权签发。
 - 展示编号不改变服务端认证 UID、Casdoor 在线校验、撤销、WS 或秘密 Claim 加密身份；Manage/ServerManage 禁止设置。启用前先升级全部验证端，不能与旧验证端混用，详见 `docs/codex/TOKEN_DISPLAY_UID_2026-11-04.md`。
-
 - 不序列化任意error，不从错误文字反造结果，不输出payload/身份/凭据或改变SQL事实；不提前确认或扩大重试预算。
+
+## [v1.17.0] - 2026-11-26
+
+### Added
+
+- 新增 `ServiceContext.CallServiceUseApiWithPreSendReselect`，供后台专用只读调用显式启用。首选端点在业务发送前传输预检失败时，最多从同一发现快照再预检一个不同物理端点。健康路径仍只有一次预检和一次业务发送，发送开始后不改投。普通、写入、指定实例与 keyed owner 调用沿用原入口。
+
+### Fixed
+
+- Redis legacy `AutoMachineID` 将编号占位和 RUNNING 公告分离，完成服务初始化及 REST、gRPC 监听就绪后才加入发现。初始化期间收到 SIGTERM 时沿用 go-zero 停机回调，保留执行中的占位并阻止后续公告，退出后释放原实例占位。混版滚动和旧版回退须核对槽位释放或自然过期，详见[消费方兼容性矩阵](docs/codex/CONSUMER_COMPATIBILITY_MATRIX.md#v1170-候选redis-legacy-就绪与只读预检改选)。
+
+## [v1.16.1] - 2026-11-25
+
+### Changed
+
+- 标准 Manage Search 从模型声明取得本次查询的字段和子表元数据。展示选项及语言由 View 请求生成。自定义 Search Hook 如果依赖展示字段标志校验筛选或排序，应在对应 Search Hook 声明查询约束。调用 View/Search 工厂的扩展应使用 `New` 返回的请求实例。
+
+### Fixed
+
+- 隔离标准 Manage View、Search 的池内请求实例与列表，修复并发时结果、分页总数、下拉选项及语言串用。
+- 修复标准 Manage Search 首次查询缺少字段转换元数据的问题。查询沿用模型字段别名、精确类型及子表定义，市场目录等展示 Hook 由 View 执行。
+- 修复首次并发借用 RouterPool 时的初始化竞态。各路由按需发布有界池，稳态借还沿用原有生命周期，WebSocket 长订阅继续独立创建和释放。
 
 ## [v1.16.0] - 2026-11-23
 

@@ -68,6 +68,7 @@ func (own *AIProvider) Do(req types.IRequest) (interface{}, error) {
 func (own *AIProvider) RouterInfo() *types.RouterInfo {
 	return api.ServerRouterInfoWithOptions(own,
 		router.WithPathType(types.ServerManagerType),
+		router.WithAuth(true),
 		withSystemEndpointRateLimit(),
 	)
 }
@@ -116,6 +117,7 @@ func (own *SaveAIProvider) Do(req types.IRequest) (interface{}, error) {
 func (own *SaveAIProvider) RouterInfo() *types.RouterInfo {
 	return api.ServerRouterInfoWithOptions(own,
 		router.WithPathType(types.ServerManagerType),
+		router.WithAuth(true),
 		withSystemEndpointRateLimit(),
 	)
 }
@@ -171,6 +173,7 @@ func (own *TestAIProvider) Do(req types.IRequest) (interface{}, error) {
 func (own *TestAIProvider) RouterInfo() *types.RouterInfo {
 	return api.ServerRouterInfoWithOptions(own,
 		router.WithPathType(types.ServerManagerType),
+		router.WithAuth(true),
 		withSystemEndpointRateLimit(),
 	)
 }
@@ -239,6 +242,7 @@ func (own *AILLMChatCompletions) RouterInfo() *types.RouterInfo {
 	return api.ServerRouterInfoWithOptions(own,
 		router.WithPath(aiprovider.ChatCompletionsPath),
 		router.WithPathType(types.ServerManagerType),
+		router.WithAuth(true),
 		router.WithMethod(http.MethodPost),
 		// page-agent 多轮调用较密，放宽限流。
 		router.WithExternalRateLimit(30, 60),

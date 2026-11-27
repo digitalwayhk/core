@@ -773,9 +773,7 @@ func TestSubmit_HappyPath_StateChangeAndSave(t *testing.T) {
 	assert.True(t, svc.doAfterCalled, "DoAfter should be called after successful Submit.Do")
 }
 
-// for update (adds to updateList) when no DoBefore hook is set.
-// Note: Release.Do does not call list.Save, so the DB adapter is not invoked;
-// the item lands in UpdateArray() instead.
+// TestRelease_HappyPath_CallsUpdate 验证 Release.Do 会更新记录并调用 Save 持久化。
 func TestRelease_HappyPath_CallsUpdate(t *testing.T) {
 	da := &extendedMockDataAction{
 		loadFn: func(si *pt.SearchItem, result interface{}) error {
@@ -802,5 +800,6 @@ func TestRelease_HappyPath_CallsUpdate(t *testing.T) {
 	result, err := rel.Do(req)
 	require.NoError(t, err)
 	require.NotNil(t, result)
-	require.Len(t, svc.cachedList.UpdateArray(), 1, "item should be enqueued for update")
+	require.Len(t, da.updated, 1, "Release.Do must save updated item to adapter")
+	require.True(t, svc.doAfterCalled, "DoAfter should be called after Release.Do")
 }

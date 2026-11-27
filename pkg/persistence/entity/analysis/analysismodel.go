@@ -12,7 +12,7 @@ type IAnalysisModel interface {
 	SearchSQL() string
 }
 
-//TODO:处理行情时再补充
+// TODO:处理行情时再补充
 type AnalysisModel struct {
 	IAnalysisModel `json:"-" gorm:"-"`
 	dateLatitude   *DateLatitude

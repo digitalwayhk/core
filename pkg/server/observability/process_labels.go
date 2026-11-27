@@ -6,10 +6,10 @@ import (
 )
 
 var (
-	processLabelMu      sync.Mutex
-	processService      string
-	processInstanceID   string
-	processLabelsReady  bool
+	processLabelMu     sync.Mutex
+	processService     string
+	processInstanceID  string
+	processLabelsReady bool
 )
 
 // RegisterProcessLabels 注册进程级 service / service_instance_id。

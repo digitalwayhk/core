@@ -23,16 +23,15 @@ type View[T pt.IModel] struct {
 
 func NewView[T pt.IModel](instance interface{}) *View[T] {
 	return &View[T]{
-		instance: instance,
+		instance: unwrapManageOwner(instance),
 	}
 }
 func (own *View[T]) New(instance interface{}) types.IRouter {
-	if own.instance != nil {
-		instance = own.instance
-	} else if prh, ok := instance.(types.IPackRouterHook); ok {
-		instance = prh.GetInstance()
+	owner, boundInPlace := resolveManageRouterOwner(&own.instance, own, instance)
+	if boundInPlace {
+		return own
 	}
-	return NewView[T](instance)
+	return NewView[T](owner)
 }
 
 // Clean 归还池前释放请求生成的视图。
@@ -70,7 +69,9 @@ func (own *View[T]) Do(req types.IRequest) (interface{}, error) {
 	list := entity.NewModelList[T](nil)
 	if gl, ok := own.instance.(IGetModelList); ok {
 		l := gl.GetList()
-		list = l.(*entity.ModelList[T])
+		if typed, ok := l.(*entity.ModelList[T]); ok && typed != nil {
+			list = typed
+		}
 	}
 	if view, ok := own.instance.(IManageService); ok {
 		data, err, stop := view.DoBefore(own, req)
@@ -100,8 +101,14 @@ func (own *View[T]) Do(req types.IRequest) (interface{}, error) {
 		}
 	}
 	own.Model = vm
-	if view, ok := own.instance.(IManageService); ok {
-		view.DoAfter(own, req)
+	if viewSvc, ok := own.instance.(IManageService); ok {
+		data, err := viewSvc.DoAfter(own, req)
+		if err != nil {
+			return nil, err
+		}
+		if data != nil {
+			return data, nil
+		}
 	}
 	return own.Model, nil
 }
@@ -286,10 +293,11 @@ func gormfield(key string, field reflect.StructField) string {
 	if value == "" {
 		return ""
 	}
-	//value = strings.ToLower(value)
+	lowerKey := strings.ToLower(key)
 	args := strings.Split(value, ";")
 	for _, arg := range args {
-		index := strings.Index(arg, key)
+		lowerArg := strings.ToLower(arg)
+		index := strings.Index(lowerArg, lowerKey)
 		if index >= 0 {
 			name := arg[index+len(key):]
 			return name

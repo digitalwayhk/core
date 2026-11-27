@@ -633,6 +633,9 @@ func (r *RedisStreamProvider) processOwnPending(
 ) time.Duration {
 	// 连续排空 pending；每条成功后在 handle 内 refreshOwner 续约，避免长 drain 丢 lease。
 	for {
+		if ctx.Err() != nil {
+			return 0
+		}
 		entries, err := r.client.XReadGroup(ctx, &redis.XReadGroupArgs{
 			Group: options.Group, Consumer: options.Consumer,
 			Streams: []string{key, "0"}, Count: 1, Block: 0,
@@ -669,6 +672,9 @@ func (r *RedisStreamProvider) reclaimPending(
 ) time.Duration {
 	start := "0-0"
 	for {
+		if ctx.Err() != nil {
+			return 0
+		}
 		// 长 reclaim 期间保持 lease，避免被 standby 抢占后仍继续 XAutoClaim。
 		if !r.refreshOwner(ctx, subject, options) {
 			return 50 * time.Millisecond

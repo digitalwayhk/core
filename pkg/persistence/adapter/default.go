@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"errors"
+	"sync"
 
 	"github.com/digitalwayhk/core/pkg/persistence/database/oltp"
 	"github.com/digitalwayhk/core/pkg/persistence/types"
@@ -15,6 +16,7 @@ func GetGlobalSqliteInstance(name string) *oltp.Sqlite {
 }
 
 type DefaultAdapter struct {
+	mu            sync.RWMutex
 	isTansaction  bool                       //是否开启事务
 	localdbs      map[string]types.IDataBase //当前操作的数据库集合
 	readDBs       map[string]types.IDataBase //读数据库
@@ -26,10 +28,13 @@ type DefaultAdapter struct {
 	IsLog         bool                       //是否打印日志
 }
 
-var defaultAda *DefaultAdapter
+var (
+	defaultAda     *DefaultAdapter
+	defaultAdaOnce sync.Once
+)
 
 func NewDefaultAdapter() *DefaultAdapter {
-	if defaultAda == nil {
+	defaultAdaOnce.Do(func() {
 		defaultAda = &DefaultAdapter{
 			isTansaction: false,
 			localdbs:     make(map[string]types.IDataBase),
@@ -39,7 +44,7 @@ func NewDefaultAdapter() *DefaultAdapter {
 			saveType:     0,
 			IsLog:        false,
 		}
-	}
+	})
 	return defaultAda
 }
 
@@ -62,15 +67,17 @@ func getIDBName(item interface{}) (types.IDBName, error) {
 	return nil, errors.New("item is not IDBName")
 }
 func GetDefalueLocalDB(name string) types.IDataBase {
-	if db, exists := defaultAda.localdbs[name]; exists {
+	ada := NewDefaultAdapter()
+	ada.mu.Lock()
+	defer ada.mu.Unlock()
+	if db, exists := ada.localdbs[name]; exists {
 		return db
 	}
 	sl := oltp.NewSqlite()
-	sl.IsLog = defaultAda.IsLog
+	sl.IsLog = ada.IsLog
 	sl.Name = name
-	defaultAda.localdbs[name] = sl
+	ada.localdbs[name] = sl
 
-	//logx.Infof("创建默认SQLite实例: %s", name)
 	return sl
 }
 func (own *DefaultAdapter) getLocalDB(model interface{}) (types.IDataBase, error) {
@@ -87,20 +94,27 @@ func (own *DefaultAdapter) getLocalDB(model interface{}) (types.IDataBase, error
 	instance := GetGlobalSqliteInstance(name)
 
 	//  只在第一次时检查表
-	if _, exists := own.localdbs[name]; !exists {
+	own.mu.Lock()
+	_, exists := own.localdbs[name]
+	if !exists {
 		if !config.IsServerInitializing() {
+			own.mu.Unlock()
 			err = instance.HasTable(model)
 			if err != nil {
 				return nil, err
 			}
+			own.mu.Lock()
 		}
 		own.localdbs[name] = instance
 		logx.Infof(" 绑定全局Sqlite实例到适配器: %s", name)
 	}
+	own.mu.Unlock()
 
 	return instance, err
 }
 func (own *DefaultAdapter) getMapDB(name string, conncettype types.DBConnectType) (types.IDataBase, error) {
+	own.mu.RLock()
+	defer own.mu.RUnlock()
 	if conncettype == types.ReadAndWriteType {
 		if idb, ok := own.writeDB[name]; ok {
 			return idb, nil
@@ -132,75 +146,52 @@ func (own *DefaultAdapter) getRemoteDB(model interface{}, connecttype types.DBCo
 	if err != nil {
 		return nil, err
 	}
-	if db != nil {
-		return db, nil
+	if db == nil {
+		return nil, errors.New("remote database is not configured")
 	}
-	// idb, err := models.GetConfigRemoteDB(name, connecttype, own.IsLog, true)
-	// if err != nil {
-	// 	return nil, err
-	// }
-	// if idb == nil && own.IsCreateTable {
-	// 	err = idb.HasTable(model)
-	// 	if err != nil {
-	// 		midb, err := models.GetConfigRemoteDB(name, types.ManageType, own.IsLog, true)
-	// 		if err != nil {
-	// 			err = midb.HasTable(model)
-	// 			return nil, err
-	// 		}
-	// 	}
-	// }
-	// if connecttype == types.ReadAndWriteType {
-	// 	own.writeDB[name] = idb
-	// 	return idb, nil
-	// }
-	// if connecttype == types.OnlyReadType {
-	// 	own.readDBs[name] = idb
-	// 	return idb, nil
-	// }
-	// if connecttype == types.ManageType {
-	// 	own.manageDB[name] = idb
-	// 	return idb, nil
-	// }
 	return db, nil
 }
 
 func (own *DefaultAdapter) Load(item *types.SearchItem, result interface{}) error {
-	var err error
-	own.currentDB, err = own.getdb(item.Model)
+	dbs, err := own.getdb(item.Model)
 	if err != nil {
 		return err
 	}
-	for _, db := range own.currentDB {
-		err = db.Load(item, result)
-		if err != nil {
+	own.mu.Lock()
+	own.currentDB = dbs
+	own.mu.Unlock()
+	for _, db := range dbs {
+		if err = db.Load(item, result); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 func (own *DefaultAdapter) Raw(sql string, data interface{}) error {
-	var err error
-	own.currentDB, err = own.getdb(data)
+	dbs, err := own.getdb(data)
 	if err != nil {
 		return err
 	}
-	for _, db := range own.currentDB {
-		err = db.Raw(sql, data)
-		if err != nil {
+	own.mu.Lock()
+	own.currentDB = dbs
+	own.mu.Unlock()
+	for _, db := range dbs {
+		if err = db.Raw(sql, data); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 func (own *DefaultAdapter) Exec(sql string, data interface{}) error {
-	var err error
-	own.currentDB, err = own.getdb(data)
+	dbs, err := own.getdb(data)
 	if err != nil {
 		return err
 	}
-	for _, db := range own.currentDB {
-		err = db.Exec(sql, data)
-		if err != nil {
+	own.mu.Lock()
+	own.currentDB = dbs
+	own.mu.Unlock()
+	for _, db := range dbs {
+		if err = db.Exec(sql, data); err != nil {
 			return err
 		}
 	}
@@ -210,110 +201,134 @@ func (own *DefaultAdapter) GetModelDB(model interface{}) (interface{}, error) {
 	return own.getdb(model)
 }
 func (own *DefaultAdapter) Transaction() error {
+	own.mu.Lock()
 	own.isTansaction = true
+	own.mu.Unlock()
 	return nil
 }
 
 func (own *DefaultAdapter) Insert(data interface{}) error {
-	var err error
-	own.currentDB, err = own.getdb(data)
+	dbs, err := own.getdb(data)
 	if err != nil {
 		return err
 	}
-	for _, db := range own.currentDB {
-		err = db.Insert(data)
-		if err != nil {
+	own.mu.Lock()
+	own.currentDB = dbs
+	own.mu.Unlock()
+	for _, db := range dbs {
+		if err = db.Insert(data); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 func (own *DefaultAdapter) Update(data interface{}) error {
-	var err error
-	own.currentDB, err = own.getdb(data)
+	dbs, err := own.getdb(data)
 	if err != nil {
 		return err
 	}
-	for _, db := range own.currentDB {
-		err = db.Update(data)
-		if err != nil {
+	own.mu.Lock()
+	own.currentDB = dbs
+	own.mu.Unlock()
+	for _, db := range dbs {
+		if err = db.Update(data); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 func (own *DefaultAdapter) Delete(data interface{}) error {
-	var err error
-	own.currentDB, err = own.getdb(data)
+	dbs, err := own.getdb(data)
 	if err != nil {
 		return err
 	}
-	for _, db := range own.currentDB {
-		err = db.Delete(data)
-		if err != nil {
+	own.mu.Lock()
+	own.currentDB = dbs
+	own.mu.Unlock()
+	for _, db := range dbs {
+		if err = db.Delete(data); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 func (own *DefaultAdapter) getdb(data interface{}) ([]types.IDataBase, error) {
+	own.mu.RLock()
+	saveType := own.saveType
+	inTx := own.isTansaction
+	own.mu.RUnlock()
+
 	dbs := make([]types.IDataBase, 0)
-	if own.saveType == types.OnlyLocal || own.saveType == types.LocalAndRemote {
+	if saveType == types.OnlyLocal || saveType == types.LocalAndRemote {
 		ldb, err := own.getLocalDB(data)
 		if err != nil {
 			return nil, err
 		}
-		if own.isTansaction {
+		if inTx {
 			ldb.Transaction()
 		}
 		dbs = append(dbs, ldb)
-		if own.saveType == types.OnlyLocal {
+		if saveType == types.OnlyLocal {
 			return dbs, nil
 		}
 	}
-	if own.saveType == types.OnlyRemote || own.saveType == types.LocalAndRemote {
+	if saveType == types.OnlyRemote || saveType == types.LocalAndRemote {
 		rdb, err := own.getRemoteDB(data, 0)
 		if err != nil {
 			return nil, err
 		}
-		if own.isTansaction {
+		if inTx {
 			rdb.Transaction()
 		}
 		dbs = append(dbs, rdb)
-		if own.saveType == types.OnlyRemote {
+		if saveType == types.OnlyRemote {
 			return dbs, nil
 		}
 	}
 	return dbs, nil
 }
 func (own *DefaultAdapter) Commit() error {
-	if own.isTansaction {
-		own.isTansaction = false
-		for _, db := range own.currentDB {
-			err := db.Commit()
-			if err != nil {
-				return err
-			}
+	own.mu.Lock()
+	if !own.isTansaction {
+		own.mu.Unlock()
+		return nil
+	}
+	own.isTansaction = false
+	dbs := append([]types.IDataBase(nil), own.currentDB...)
+	own.mu.Unlock()
+
+	for _, db := range dbs {
+		if err := db.Commit(); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 func (own *DefaultAdapter) Rollback() error {
-	if own.isTansaction {
-		own.isTansaction = false
-		for _, db := range own.currentDB {
-			err := db.Rollback()
-			if err != nil {
-				return err
-			}
+	own.mu.Lock()
+	if !own.isTansaction {
+		own.mu.Unlock()
+		return nil
+	}
+	own.isTansaction = false
+	dbs := append([]types.IDataBase(nil), own.currentDB...)
+	own.mu.Unlock()
+
+	for _, db := range dbs {
+		if err := db.Rollback(); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 func (own *DefaultAdapter) SetSaveType(saveType types.SaveType) {
+	own.mu.Lock()
 	own.saveType = saveType
+	own.mu.Unlock()
 }
 
 func (own *DefaultAdapter) GetRunDB() interface{} {
+	own.mu.RLock()
+	defer own.mu.RUnlock()
 	return own.currentDB
 }

@@ -35,9 +35,9 @@
 ```
 pkg/         — 框架核心包 (server, persistence, dec, utils, localization, fileserver)
 service/     — 服务层 (manage CRUD 等)
-examples/    — 13 个编号示例 + demo 完整示例
+examples/    — 编号示例（如 01-simple-shop ~ 08-admin-manage-ui）及 examples/integration 集成套件
 web/admin/   — 前端管理后台 (git submodule)
-docs/        — 文档 (codex/, copilot/ 为 AI 代理参考)
+docs/        — 文档 (ai/core-skill 为 AI 指引权威源，codex/ 为设计专题文档)
 models/      — 项目数据模型
 ```
 
@@ -98,12 +98,14 @@ func (own *TokenModel) NewModel() {
 **规则**:
 - 每个嵌入 `*entity.Model` 或 `*entity.BaseModel` 的结构体必须实现 `NewModel()` 初始化方法
 - `BaseModel.GetHash()` 对 `Code` 取哈希；无稳定 `Code` 的记录用 `entity.Model`
+- 每个服务必须在**启动阶段、接受请求前**通过 models 组合根调用 `EnsureStorage()` 触发自动建库、建表和补列；禁止在请求路径、Provider、Hook 或事务中建表，也不得另行编写 GORM `AutoMigrate` 脚本
 - 校验语义按基类区分：`BaseModel.AddValid()` 要求 ID 非零且 Code 非空、`UpdateValid()` 要求 Code 非空、`RemoveValid()` 拒绝 State > 0；而 `entity.Model` 三个方法**恒返回 nil**，直接嵌入它的模型必须自己实现校验（另见 `BaseOrderModel` 要求 TraceID+UserID 且禁删、`BaseRecordModel` 禁改禁删）
 
 ### 4. 持久化操作
 
 ```go
-list := entity.NewModelList[models.OrderModel](nil)
+// 推荐显式注入 IDataAction（dbAction）；仅未传时回落默认适配器
+list := entity.NewModelList[models.OrderModel](dbAction)
 item := list.NewItem()
 list.Add(item)
 list.Save()
@@ -194,11 +196,11 @@ go test ./pkg/server/router/...
 go test ./examples/... -count=1
 go test ./pkg/dec/example/...
 
-# 全量测试
-go test ./...
+# 完整验证与集成测试建议在隔离 CI 或远程测试机环境执行：
+go test ./... -count=1
 ```
 
-测试 Token 获取: `GET /api/servermanage/testtoken?userid={id}&type=0`
+测试 Token 获取: `GET /api/servermanage/testtoken?userid={id}&type=0`（仅限本机/局域网受信任调试访问，`RemoteAccessManageAPI` 不会放行远端未授权请求）
 - type=0: 普通用户 token
 - type=1: 管理 token
 - type=2: 服务管理 token

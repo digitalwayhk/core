@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2237,8 +2236,14 @@ func (own *ServiceContext) CallServiceUseApiWithPreSendReselect(ctx context.Cont
 
 func (own *ServiceContext) serviceAPIPayload(api types.IRouter) *types.PayLoad {
 	info := api.RouterInfo()
+	traceID := ""
+	if id, err := uuid.NewV4(); err == nil {
+		traceID = id.String()
+	} else {
+		traceID = fmt.Sprintf("trace-%d", time.Now().UnixNano())
+	}
 	return &types.PayLoad{
-		TraceID:       strconv.Itoa(int(own.NewID())),
+		TraceID:       traceID,
 		SourceService: own.Service.Name,
 		SourcePath:    "",
 		TargetService: info.GetServiceName(),
@@ -2562,15 +2567,27 @@ func (own *ServiceContext) makeCrossNodeSender() cluster.CrossNodeSender {
 		if attempts <= 0 {
 			attempts = 1
 		}
+		preflightCtx, cancel := withBoundedPreflightContext(ctx, 3*time.Second)
 		selection, err := transport.SelectWithRetry(
-			ctx, own.TransportSelector, payload, endpoints,
+			preflightCtx, own.TransportSelector, payload, endpoints,
 			attempts, own.Config.Transport.RetryDelay,
 		)
+		cancel()
 		if err != nil {
 			return nil, err
 		}
 		return transport.SendSelection(ctx, own.TransportSelector, selection, payload)
 	}
+}
+
+func withBoundedPreflightContext(ctx context.Context, maxWait time.Duration) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		return context.WithTimeout(context.Background(), maxWait)
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= maxWait {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, maxWait)
 }
 
 func initCluster(sc *ServiceContext) error {

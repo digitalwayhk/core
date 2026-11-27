@@ -13,18 +13,22 @@ func TestAIProviderRouterInfoIsServerManage(t *testing.T) {
 	info := (&AIProvider{}).RouterInfo()
 	require.Equal(t, "/api/servermanage/aiprovider", info.GetPath())
 	require.Equal(t, types.ServerManagerType, info.GetPathType())
+	require.True(t, info.GetAuth())
 
 	save := (&SaveAIProvider{}).RouterInfo()
 	require.Equal(t, "/api/servermanage/saveaiprovider", save.GetPath())
 	require.Equal(t, types.ServerManagerType, save.GetPathType())
+	require.True(t, save.GetAuth())
 
 	test := (&TestAIProvider{}).RouterInfo()
 	require.Equal(t, "/api/servermanage/testaiprovider", test.GetPath())
 	require.Equal(t, types.ServerManagerType, test.GetPathType())
+	require.True(t, test.GetAuth())
 
 	llm := (&AILLMChatCompletions{}).RouterInfo()
 	require.Equal(t, aiprovider.ChatCompletionsPath, llm.GetPath())
 	require.Equal(t, types.ServerManagerType, llm.GetPathType())
+	require.True(t, llm.GetAuth())
 	require.NotNil(t, llm.ResponseHandlerFunc)
 }
 

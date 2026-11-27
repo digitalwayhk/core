@@ -23,15 +23,18 @@ func TestTransactionDBPreservesRollback(t *testing.T) {
 	var rows []*transactionProbe
 	require.NoError(t, base.Load(&types.SearchItem{Model: &transactionProbe{}, Page: 1, Size: 1, SkipCount: true}, &rows))
 	db := base.GetRunDB().(*gorm.DB)
-	for _, driver := range []string{"sqlite", "mysql"} {
+	for _, driver := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(driver, func(t *testing.T) {
 			tx := db.Begin()
 			require.NoError(t, tx.Error)
 			var action types.ITransactionDB
-			if driver == "sqlite" {
+			switch driver {
+			case "sqlite":
 				action = &Sqlite{db: db, tx: tx, isTansaction: true}
-			} else {
+			case "mysql":
 				action = &MySQL{db: db, tx: tx, isTansaction: true}
+			case "postgres":
+				action = &Postgres{db: db, tx: tx, txRequested: true}
 			}
 			running, err := action.GetTransactionDB()
 			require.NoError(t, err)
@@ -47,7 +50,7 @@ func TestTransactionDBPreservesRollback(t *testing.T) {
 
 // TestTransactionDBRejectsUnstartedTransaction 验证懒事务未绑定连接和普通连接均被拒绝。
 func TestTransactionDBRejectsUnstartedTransaction(t *testing.T) {
-	for _, action := range []types.ITransactionDB{NewSqlite(), NewMySQL(&Config{})} {
+	for _, action := range []types.ITransactionDB{NewSqlite(), NewMySQL(&Config{}), NewPostgres(types.StorageConfig{})} {
 		_, err := action.GetTransactionDB()
 		require.Error(t, err)
 	}

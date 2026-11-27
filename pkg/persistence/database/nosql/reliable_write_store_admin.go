@@ -33,7 +33,7 @@ func (admin *ReliableWriteStoreAdmin[T]) PurgeLocal(ctx context.Context, item *T
 // 原生NoRewrite、已重写文件及实际磁盘/准入是否恢复分别核验；后台LSM压缩仍由Badger负责。
 func (admin *ReliableWriteStoreAdmin[T]) ReclaimStorage(ctx context.Context, maxRounds int) (StorageReclaimResult, error) {
 	var out StorageReclaimResult
-	if admin == nil || admin.db == nil || admin.db.IsClosed() {
+	if admin == nil || admin.db == nil || admin.db.IsClosed() || admin.db.manager == nil || admin.db.manager.db == nil {
 		return out, ErrWriteStoreClosed
 	}
 	if maxRounds < 1 || maxRounds > 100 {
@@ -45,6 +45,9 @@ func (admin *ReliableWriteStoreAdmin[T]) ReclaimStorage(ctx context.Context, max
 	for range maxRounds {
 		if e := ctx.Err(); e != nil {
 			return out, e
+		}
+		if admin.db.IsClosed() || admin.db.manager == nil || admin.db.manager.db == nil {
+			return out, ErrWriteStoreClosed
 		}
 		out.Attempts++
 		e := admin.db.manager.db.RunValueLogGC(admin.db.manager.config.GCDiscardRatio)

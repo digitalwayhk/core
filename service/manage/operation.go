@@ -13,30 +13,73 @@ type Operation[T pt.IModel] struct {
 	Model    *T `json:"model"`
 }
 
+func unwrapManageOwner(instance interface{}) interface{} {
+	for instance != nil {
+		prh, ok := instance.(st.IPackRouterHook)
+		if !ok {
+			break
+		}
+		next := prh.GetInstance()
+		if next == nil || next == instance {
+			break
+		}
+		instance = next
+	}
+	return instance
+}
+
 func NewOperation[T pt.IModel](instance interface{}) Operation[T] {
 	return Operation[T]{
-		instance: instance,
+		instance: unwrapManageOwner(instance),
 	}
 }
-func (own *Operation[T]) New(instance interface{}) st.IRouter {
-	if own.instance == nil {
-		if prh, ok := instance.(st.IPackRouterHook); ok {
-			own.instance = prh.GetInstance()
-		} else {
-			own.instance = instance
-		}
-	}
+
+func (own *Operation[T]) initList() {
 	if gl, ok := own.instance.(IGetModelList); ok {
 		l := gl.GetList()
-		own.list = l.(*entity.ModelList[T])
+		own.list, _ = l.(*entity.ModelList[T])
 	}
-	return own
+}
+
+func resolveManageRouterOwner(boundInstance *interface{}, self st.IRouter, instance interface{}) (interface{}, bool) {
+	owner := unwrapManageOwner(*boundInstance)
+	if owner == nil {
+		owner = unwrapManageOwner(instance)
+	}
+	if *boundInstance == nil && instance != nil && instance != self && owner != nil && owner != self {
+		*boundInstance = owner
+		return owner, true
+	}
+	return owner, false
+}
+
+func (own *Operation[T]) resolveNewOwner(self st.IRouter, instance interface{}) (interface{}, bool) {
+	owner, boundInPlace := resolveManageRouterOwner(&own.instance, self, instance)
+	if boundInPlace {
+		own.initList()
+	}
+	return owner, boundInPlace
+}
+
+// Clean 归还池前释放请求模型与列表引用。
+func (own *Operation[T]) Clean() {
+	own.list = nil
+	own.Model = nil
+}
+
+func (own *Operation[T]) New(instance interface{}) st.IRouter {
+	owner, boundInPlace := own.resolveNewOwner(own, instance)
+	if boundInPlace {
+		return own
+	}
+	next := &Operation[T]{
+		instance: owner,
+	}
+	next.initList()
+	return next
 }
 func (own *Operation[T]) Parse(req st.IRequest) error {
-	if gml, ok := own.instance.(IGetModelList); ok {
-		list := gml.GetList()
-		own.list = list.(*entity.ModelList[T])
-	}
+	own.initList()
 	if ms, ok := own.instance.(IManageService); ok {
 		err := ms.ParseBefore(own, req)
 		if err != nil {
