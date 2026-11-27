@@ -2,6 +2,7 @@ package manage
 
 import (
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 
@@ -22,16 +23,18 @@ type Search[T pt.IModel] struct {
 
 func NewSearch[T pt.IModel](instance interface{}) *Search[T] {
 	return &Search[T]{
-		instance: instance,
+		instance: unwrapManageOwner(instance),
 	}
 }
 func (own *Search[T]) New(instance interface{}) types.IRouter {
-	if own.instance != nil {
-		instance = own.instance
-	} else if prh, ok := instance.(types.IPackRouterHook); ok {
-		instance = prh.GetInstance()
+	owner, boundInPlace := resolveManageRouterOwner(&own.instance, own, instance)
+	if boundInPlace {
+		own.modelList()
+		return own
 	}
-	return NewSearch[T](instance)
+	next := NewSearch[T](owner)
+	next.modelList()
+	return next
 }
 
 // Clean 归还池前释放查询及结果引用，下一请求重新获取 ModelList。
@@ -44,7 +47,7 @@ func (own *Search[T]) Clean() {
 func (own *Search[T]) modelList() *entity.ModelList[T] {
 	if own.list == nil {
 		if owner, ok := own.instance.(IGetModelList); ok {
-			own.list = owner.GetList().(*entity.ModelList[T])
+			own.list, _ = owner.GetList().(*entity.ModelList[T])
 		}
 	}
 	return own.list
@@ -113,6 +116,9 @@ func markUnpublishedFields(fields []*view.FieldModel) {
 }
 
 func (own *Search[T]) Do(req types.IRequest) (interface{}, error) {
+	if own.SearchItem == nil {
+		return nil, newValidationError("查询参数不能为空")
+	}
 	list := own.modelList()
 	if own.SearchItem.Field != nil && own.SearchItem.Foreign != nil {
 		return own.foreignSearch(req)
@@ -130,6 +136,12 @@ func (own *Search[T]) Do(req types.IRequest) (interface{}, error) {
 		if err != nil {
 			return nil, err
 		}
+	}
+	if list == nil {
+		list = own.modelList()
+	}
+	if list == nil {
+		return nil, errors.New("model list is not initialized")
 	}
 	item := own.SearchItem.ToSearchItem()
 	item.Model = list.NewItem()
@@ -172,7 +184,7 @@ func (own *Search[T]) foreignSearch(req types.IRequest) (interface{}, error) {
 	}
 
 	ps := own.SearchItem.ToSearchItem()
-	ps.Model = own.list.NewItem()
+	ps.Model = own.modelList().NewItem()
 	typeName := utils.GetTypeName(ps.Model)
 	if typeName != own.SearchItem.Foreign.ManyObjectTypeName {
 		// 先按字段名/json标签查找，再按元素类型名查找
@@ -227,7 +239,11 @@ func (own *Search[T]) foreignSearch(req types.IRequest) (interface{}, error) {
 	resultPtr.Elem().Set(resultSlice)
 	result := resultPtr.Interface()
 
-	var action pt.IDataAction = own.list.GetDBAdapter(ps)
+	list := own.modelList()
+	if list == nil {
+		return nil, errors.New("model list is not initialized")
+	}
+	var action pt.IDataAction = list.GetDBAdapter(ps)
 	err := action.Load(ps, result)
 	if err != nil {
 		return nil, err
@@ -294,7 +310,7 @@ func (own *Search[T]) childSearch(req types.IRequest) (interface{}, error) {
 	}
 
 	childitem := own.SearchItem.ToSearchItem()
-	parent := own.list.NewItem()
+	parent := own.modelList().NewItem()
 	values, err := json.Marshal(own.SearchItem.Parent)
 	if err != nil {
 		return nil, err
@@ -340,7 +356,11 @@ func (own *Search[T]) childSearch(req types.IRequest) (interface{}, error) {
 	result := resultPtr.Interface()
 
 	childitem.IsPreload = true
-	var action pt.IDataAction = own.list.GetDBAdapter(childitem)
+	list := own.modelList()
+	if list == nil {
+		return nil, errors.New("model list is not initialized")
+	}
+	var action pt.IDataAction = list.GetDBAdapter(childitem)
 	err = action.Load(childitem, result)
 	if err != nil {
 		return nil, err

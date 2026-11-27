@@ -492,11 +492,20 @@ func (own *ModelList[T]) LoadList(item *types.SearchItem) error {
 	return err
 }
 func (own *ModelList[T]) PreLoadList(item *types.SearchItem) error {
+	if own == nil {
+		return errors.New("model list is nil")
+	}
+	if item == nil {
+		return errors.New("search item is nil")
+	}
 	item.IsPreload = true
 	err := own.load(item)
 	return err
 }
 func (own *ModelList[T]) ReLoadList() error {
+	if own == nil {
+		return errors.New("model list is nil")
+	}
 	return own.load(own.searchItem)
 }
 func (own *ModelList[T]) ToArray() []*T {
@@ -531,11 +540,24 @@ func (own *ModelList[T]) OnLoad(ada types.IDataAction, item *types.SearchItem) e
 	}
 	return err
 }
-func (own *ModelList[T]) load(item *types.SearchItem) error {
+func (own *ModelList[T]) load(item *types.SearchItem) (retErr error) {
+	if own == nil {
+		return errors.New("model list is nil")
+	}
+	if item == nil {
+		return errors.New("search item is nil")
+	}
 	defer func() {
 		if err := recover(); err != nil {
-			msg := errors.New(utils.GetTypeName(own.hideEntity) + " 基础类型未初始化,缺失 NewModel 方法 或 error:" + fmt.Sprint(err) + "/r/n 查询信息:" + utils.PrintObj(item))
+			entityName := utils.GetTypeName(new(T))
+			if own.hideEntity != nil {
+				entityName = utils.GetTypeName(own.hideEntity)
+			}
+			msg := errors.New(entityName + " 基础类型未初始化,缺失 NewModel 方法 或 error:" + fmt.Sprint(err) + "/r/n 查询信息:" + utils.PrintObj(item))
 			logx.Error(msg)
+			if retErr == nil {
+				retErr = msg
+			}
 		}
 	}()
 	if err := own.searchHook(item); err != nil {
@@ -548,6 +570,12 @@ func (own *ModelList[T]) load(item *types.SearchItem) error {
 	return own.OnLoad(ada, item)
 }
 func (own *ModelList[T]) searchHook(item *types.SearchItem) error {
+	if own == nil {
+		return errors.New("model list is nil")
+	}
+	if item == nil {
+		return errors.New("search item is nil")
+	}
 	// 根据预期大小智能分配容量
 	expectedSize := item.Size
 	if expectedSize <= 0 {

@@ -277,3 +277,111 @@ func TestViewDoPropagatesDoAfterErrorAndOverride(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/api/manage/s/m/view", nil)
 	_ = router.NewRequest(&router.ServiceRouter{}, req)
 }
+
+type wrapperBindOwner struct {
+	*manage.ManageService[nestedProductModel]
+	action       *extendedMockDataAction
+	childHookHit bool
+	searchHit    bool
+}
+
+func (*wrapperBindOwner) Routers() []st.IRouter { return nil }
+
+func (o *wrapperBindOwner) GetList() interface{} {
+	return entity.NewModelList[nestedProductModel](o.action)
+}
+
+func (o *wrapperBindOwner) ViewChildModel(child *view.ViewChildModel) {
+	if child != nil && child.Name == "Children" {
+		o.childHookHit = true
+		child.Title = "wrapped-children"
+	}
+}
+
+func (o *wrapperBindOwner) SearchBefore(sender interface{}, req st.IRequest) (interface{}, error, bool) {
+	o.searchHit = true
+	return nil, nil, false
+}
+
+func TestViewAndSearchWrapperInPlaceBindAndPoolIsolation(t *testing.T) {
+	action := &extendedMockDataAction{
+		loadFn: func(si *pt.SearchItem, result interface{}) error {
+			slice := result.(*[]*nestedProductModel)
+			item := &nestedProductModel{Name: "from-wrapped-search"}
+			item.NewModel()
+			*slice = append(*slice, item)
+			return nil
+		},
+	}
+	owner := &wrapperBindOwner{action: action}
+	owner.ManageService = manage.NewManageService[nestedProductModel](owner)
+
+	// 包装路由先以 nil 构造，再调用 New(owner) 并丢弃返回值（v1.11 兼容模式）
+	v := manage.NewView[nestedProductModel](nil)
+	boundView := v.New(owner)
+	require.Same(t, v, boundView, "first New(owner) on nil-bound View must bind in place")
+
+	out, err := v.Do(&crudRequest{})
+	require.NoError(t, err)
+	require.True(t, owner.childHookHit, "bound View must invoke owner ViewChildModel hook")
+	vm, ok := out.(*view.ViewModel)
+	require.True(t, ok)
+	require.NotEmpty(t, vm.ChildModels)
+	require.Equal(t, "wrapped-children", vm.ChildModels[0].Title)
+
+	// 已绑定原型再次 New 必须返回彼此隔离的实例
+	v2 := v.New(owner).(*manage.View[nestedProductModel])
+	v3 := v.New(owner).(*manage.View[nestedProductModel])
+	require.NotSame(t, v, v2)
+	require.NotSame(t, v2, v3)
+	v2.Model = &view.ViewModel{Name: "req-2"}
+	require.Nil(t, v3.Model)
+
+	s := manage.NewSearch[nestedProductModel](nil)
+	boundSearch := s.New(owner)
+	require.Same(t, s, boundSearch, "first New(owner) on nil-bound Search must bind in place")
+
+	s.SearchItem = &view.SearchItem{Page: 1, Size: 10}
+	require.NoError(t, s.Validation(&crudRequest{}))
+	res, err := s.Do(&crudRequest{})
+	require.NoError(t, err)
+	require.True(t, owner.searchHit, "bound Search must invoke owner SearchBefore hook")
+	td, ok := res.(*view.TableData)
+	require.True(t, ok)
+	rows := td.Rows.([]*nestedProductModel)
+	require.Len(t, rows, 1)
+	require.Equal(t, "from-wrapped-search", rows[0].Name)
+
+	s2 := s.New(owner).(*manage.Search[nestedProductModel])
+	s3 := s.New(owner).(*manage.Search[nestedProductModel])
+	require.NotSame(t, s, s2)
+	require.NotSame(t, s2, s3)
+	s2.SearchItem = &view.SearchItem{Page: 2}
+	require.Nil(t, s3.SearchItem)
+}
+
+func TestUnboundSearchDoReturnsErrorWithoutPanic(t *testing.T) {
+	unbound := manage.NewSearch[nestedProductModel](nil)
+	unbound.SearchItem = &view.SearchItem{Page: 1, Size: 10}
+	data, err := unbound.Do(&crudRequest{})
+	require.Nil(t, data)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "model list is not initialized")
+
+	// Foreign/Child 若未能解析到有效列表同样返回明确错误，不 panic
+	unbound.SearchItem = &view.SearchItem{
+		Page: 1,
+		Size: 10,
+		Field: &view.FieldModel{
+			Field:   "Children",
+			Foreign: &view.ForeignModel{OneObjectField: "Children"},
+		},
+		Foreign: &view.ForeignModel{
+			ManyObjectTypeName: "nestedProductModel",
+			OneObjectField:     "Children",
+		},
+	}
+	data, err = unbound.Do(&crudRequest{})
+	require.Nil(t, data)
+	require.Error(t, err)
+}

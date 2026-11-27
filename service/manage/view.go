@@ -23,16 +23,15 @@ type View[T pt.IModel] struct {
 
 func NewView[T pt.IModel](instance interface{}) *View[T] {
 	return &View[T]{
-		instance: instance,
+		instance: unwrapManageOwner(instance),
 	}
 }
 func (own *View[T]) New(instance interface{}) types.IRouter {
-	if own.instance != nil {
-		instance = own.instance
-	} else if prh, ok := instance.(types.IPackRouterHook); ok {
-		instance = prh.GetInstance()
+	owner, boundInPlace := resolveManageRouterOwner(&own.instance, own, instance)
+	if boundInPlace {
+		return own
 	}
-	return NewView[T](instance)
+	return NewView[T](owner)
 }
 
 // Clean 归还池前释放请求生成的视图。
@@ -70,7 +69,9 @@ func (own *View[T]) Do(req types.IRequest) (interface{}, error) {
 	list := entity.NewModelList[T](nil)
 	if gl, ok := own.instance.(IGetModelList); ok {
 		l := gl.GetList()
-		list = l.(*entity.ModelList[T])
+		if typed, ok := l.(*entity.ModelList[T]); ok && typed != nil {
+			list = typed
+		}
 	}
 	if view, ok := own.instance.(IManageService); ok {
 		data, err, stop := view.DoBefore(own, req)

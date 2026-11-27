@@ -41,17 +41,24 @@ func (own *Operation[T]) initList() {
 	}
 }
 
-func (own *Operation[T]) resolveNewOwner(self st.IRouter, instance interface{}) (interface{}, bool) {
-	owner := unwrapManageOwner(own.instance)
+func resolveManageRouterOwner(boundInstance *interface{}, self st.IRouter, instance interface{}) (interface{}, bool) {
+	owner := unwrapManageOwner(*boundInstance)
 	if owner == nil {
 		owner = unwrapManageOwner(instance)
 	}
-	if own.instance == nil && instance != nil && instance != self {
-		own.instance = owner
-		own.initList()
+	if *boundInstance == nil && instance != nil && instance != self && owner != nil && owner != self {
+		*boundInstance = owner
 		return owner, true
 	}
 	return owner, false
+}
+
+func (own *Operation[T]) resolveNewOwner(self st.IRouter, instance interface{}) (interface{}, bool) {
+	owner, boundInPlace := resolveManageRouterOwner(&own.instance, self, instance)
+	if boundInPlace {
+		own.initList()
+	}
+	return owner, boundInPlace
 }
 
 // Clean 归还池前释放请求模型与列表引用。
