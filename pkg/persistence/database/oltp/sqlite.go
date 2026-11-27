@@ -3,6 +3,8 @@ package oltp
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -779,9 +781,27 @@ func (own *Sqlite) GetDBName(data interface{}) error {
 
 // getPath 获取数据库路径
 func (own *Sqlite) getPath() (string, error) {
-	key := own.Name
+	key := strings.TrimSpace(own.Name)
 	if key == "" {
 		key = "models"
+	}
+	if own.fixedName && filepath.IsAbs(key) {
+		slash := filepath.ToSlash(key)
+		for _, seg := range strings.Split(slash, "/") {
+			if seg == ".." {
+				return "", errors.New("invalid db path")
+			}
+		}
+		cleaned := filepath.Clean(key)
+		if cleaned == string(filepath.Separator) {
+			return "", errors.New("invalid db path")
+		}
+		if err := os.MkdirAll(filepath.Dir(cleaned), 0o750); err != nil {
+			return "", errors.New("create db dir error:" + err.Error())
+		}
+		dns := strings.TrimSuffix(cleaned, ".ldb") + ".ldb"
+		own.Path = dns
+		return dns, nil
 	}
 
 	path, err := local.GetDbPath(key)
