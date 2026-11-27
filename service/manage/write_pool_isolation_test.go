@@ -283,11 +283,13 @@ type wrapperBindOwner struct {
 	action       *extendedMockDataAction
 	childHookHit bool
 	searchHit    bool
+	getListCalls int
 }
 
 func (*wrapperBindOwner) Routers() []st.IRouter { return nil }
 
 func (o *wrapperBindOwner) GetList() interface{} {
+	o.getListCalls++
 	return entity.NewModelList[nestedProductModel](o.action)
 }
 
@@ -337,14 +339,18 @@ func TestViewAndSearchWrapperInPlaceBindAndPoolIsolation(t *testing.T) {
 	v2.Model = &view.ViewModel{Name: "req-2"}
 	require.Nil(t, v3.Model)
 
+	beforeSearchNew := owner.getListCalls
 	s := manage.NewSearch[nestedProductModel](nil)
 	boundSearch := s.New(owner)
 	require.Same(t, s, boundSearch, "first New(owner) on nil-bound Search must bind in place")
+	require.Equal(t, beforeSearchNew, owner.getListCalls, "Search.New must defer GetList until request execution")
 
 	s.SearchItem = &view.SearchItem{Page: 1, Size: 10}
 	require.NoError(t, s.Validation(&crudRequest{}))
+	require.Equal(t, beforeSearchNew, owner.getListCalls, "Search.Validation must not eagerly trigger GetList")
 	res, err := s.Do(&crudRequest{})
 	require.NoError(t, err)
+	require.Equal(t, beforeSearchNew+1, owner.getListCalls)
 	require.True(t, owner.searchHit, "bound Search must invoke owner SearchBefore hook")
 	td, ok := res.(*view.TableData)
 	require.True(t, ok)
@@ -356,8 +362,39 @@ func TestViewAndSearchWrapperInPlaceBindAndPoolIsolation(t *testing.T) {
 	s3 := s.New(owner).(*manage.Search[nestedProductModel])
 	require.NotSame(t, s, s2)
 	require.NotSame(t, s2, s3)
+	require.Equal(t, beforeSearchNew+1, owner.getListCalls, "factory New on bound Search must not eagerly trigger GetList")
 	s2.SearchItem = &view.SearchItem{Page: 2}
 	require.Nil(t, s3.SearchItem)
+}
+
+func TestSearchValidationAndToSearchItemRejectNilFiltersSafely(t *testing.T) {
+	require.NotPanics(t, func() {
+		var nilItem *view.SearchItem
+		converted := nilItem.ToSearchItem()
+		require.NotNil(t, converted)
+
+		withNils := &view.SearchItem{
+			Page:      1,
+			Size:      10,
+			WhereList: []*view.SearchWhere{nil, {Name: "name", Symbol: "=", Value: "ok"}},
+			SortList:  []*view.SearchSort{nil, {Name: "id", Isdesc: true}},
+			View:      &view.ViewModel{Fields: []*view.FieldModel{{Field: "name", PropField: "Name"}}},
+		}
+		converted = withNils.ToSearchItem()
+		require.Len(t, converted.WhereList, 1)
+		require.Len(t, converted.SortList, 1)
+	})
+
+	s := manage.NewSearch[nestedProductModel](nil)
+	s.SearchItem = &view.SearchItem{Page: 1, Size: 10, WhereList: []*view.SearchWhere{nil}}
+	err := s.Validation(&crudRequest{})
+	require.Error(t, err)
+	require.Equal(t, st.ErrorKindValidation, st.ResolvePublicError(err).Kind)
+
+	s.SearchItem = &view.SearchItem{Page: 1, Size: 10, SortList: []*view.SearchSort{nil}}
+	err = s.Validation(&crudRequest{})
+	require.Error(t, err)
+	require.Equal(t, st.ErrorKindValidation, st.ResolvePublicError(err).Kind)
 }
 
 func TestUnboundSearchDoReturnsErrorWithoutPanic(t *testing.T) {

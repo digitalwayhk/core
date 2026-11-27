@@ -29,12 +29,9 @@ func NewSearch[T pt.IModel](instance interface{}) *Search[T] {
 func (own *Search[T]) New(instance interface{}) types.IRouter {
 	owner, boundInPlace := resolveManageRouterOwner(&own.instance, own, instance)
 	if boundInPlace {
-		own.modelList()
 		return own
 	}
-	next := NewSearch[T](owner)
-	next.modelList()
-	return next
+	return NewSearch[T](owner)
 }
 
 // Clean 归还池前释放查询及结果引用，下一请求重新获取 ModelList。
@@ -74,6 +71,16 @@ func (own *Search[T]) Parse(req types.IRequest) error {
 func (own *Search[T]) Validation(req types.IRequest) error {
 	if own.SearchItem == nil {
 		return newValidationError("查询参数不能为空")
+	}
+	for _, w := range own.SearchItem.WhereList {
+		if w == nil {
+			return newValidationError("查询条件不合法: where item is nil")
+		}
+	}
+	for _, s := range own.SearchItem.SortList {
+		if s == nil {
+			return newValidationError("排序字段不合法: sort item is nil")
+		}
 	}
 	if own.SearchItem.Page == 0 {
 		own.SearchItem.Page = 1
