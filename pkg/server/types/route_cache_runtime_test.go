@@ -68,3 +68,47 @@ func TestRouterInfoUseCacheRejectsFrozenMetadataMutation(t *testing.T) {
 	}()
 	info.UseCache(time.Second)
 }
+
+type captureCacheRuntime struct {
+	sources []interface{}
+}
+
+func (*captureCacheRuntime) EnableRoute(string, time.Duration) error { return nil }
+func (c *captureCacheRuntime) Get(_ string, src interface{}) (interface{}, bool, error) {
+	c.sources = append(c.sources, src)
+	return nil, false, nil
+}
+func (c *captureCacheRuntime) Set(_ string, src interface{}, _ interface{}, _ time.Duration) error {
+	c.sources = append(c.sources, src)
+	return nil
+}
+func (c *captureCacheRuntime) Delete(_ string, src interface{}) error {
+	c.sources = append(c.sources, src)
+	return nil
+}
+func (*captureCacheRuntime) DeleteRoute(string) error { return nil }
+
+type authCacheRequest struct {
+	shardTestRequest
+	userID string
+}
+
+func (r *authCacheRequest) GetUser() (string, string) { return r.userID, "" }
+
+func TestRouterInfoAuthRouteScopesCacheByUser(t *testing.T) {
+	runtime := &captureCacheRuntime{}
+	info := &RouterInfo{Path: "/api/private/report", ServiceName: "test", Auth: true, PathType: PrivateType}
+	info.SetCacheManager("test", runtime)
+	info.UseCache(time.Second)
+	api := &plainPoolRouter{}
+
+	_ = info.getCacheForRequest(api, &authCacheRequest{userID: "user-1"})
+	_ = info.getCacheForRequest(api, &authCacheRequest{userID: "user-2"})
+	require.Len(t, runtime.sources, 2)
+	s1, ok1 := runtime.sources[0].(scopedRouteCacheSource)
+	s2, ok2 := runtime.sources[1].(scopedRouteCacheSource)
+	require.True(t, ok1)
+	require.True(t, ok2)
+	require.Equal(t, "user-1", s1.UserID)
+	require.Equal(t, "user-2", s2.UserID)
+}

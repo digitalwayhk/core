@@ -65,6 +65,7 @@ func (own *RuntimeTopology) Do(req types.IRequest) (interface{}, error) {
 func (own *RuntimeTopology) RouterInfo() *types.RouterInfo {
 	return api.ServerRouterInfoWithOptions(own,
 		router.WithPathType(types.ServerManagerType),
+		router.WithAuth(true),
 		withSystemEndpointRateLimit(),
 	)
 }
@@ -119,6 +120,7 @@ func (own *RuntimeService) Do(req types.IRequest) (interface{}, error) {
 func (own *RuntimeService) RouterInfo() *types.RouterInfo {
 	return api.ServerRouterInfoWithOptions(own,
 		router.WithPathType(types.ServerManagerType),
+		router.WithAuth(true),
 		withSystemEndpointRateLimit(),
 	)
 }

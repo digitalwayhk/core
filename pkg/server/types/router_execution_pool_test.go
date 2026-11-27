@@ -339,3 +339,45 @@ func TestRouterInfoExecDoRejectsFrozenMetadataMutationAndReturnsRequest(t *testi
 	info.Path = originalPath
 	require.Same(t, requestRouter, info.New(), "ExecDo 冻结校验失败后仍应归还请求实例")
 }
+
+type embeddedPoolArgs struct {
+	ServiceName string
+	Nested      struct {
+		Depth int
+		Label string
+	}
+	Owner *plainPoolRouter
+}
+
+type embeddedPoolRouter struct {
+	embeddedPoolArgs
+	Nested struct {
+		Inner struct {
+			Note string
+		}
+	}
+}
+
+func (*embeddedPoolRouter) Parse(IRequest) error             { return nil }
+func (*embeddedPoolRouter) Validation(IRequest) error        { return nil }
+func (*embeddedPoolRouter) Do(IRequest) (interface{}, error) { return nil, nil }
+func (*embeddedPoolRouter) RouterInfo() *RouterInfo          { return nil }
+
+func TestRouterInfoGenericResetClearsAnonymousAndNestedStructFieldsWhileKeepingEmbeddedPointers(t *testing.T) {
+	info := &RouterInfo{Path: "/api/test/embedded-reset", ServiceName: "test"}
+	owner := &plainPoolRouter{marker: 7}
+	r := &embeddedPoolRouter{}
+	r.ServiceName = "stale-service"
+	r.embeddedPoolArgs.Nested.Depth = 3
+	r.embeddedPoolArgs.Nested.Label = "stale"
+	r.Owner = owner
+	r.Nested.Inner.Note = "sensitive"
+
+	info.genericReset(r)
+
+	require.Empty(t, r.ServiceName)
+	require.Zero(t, r.embeddedPoolArgs.Nested.Depth)
+	require.Empty(t, r.embeddedPoolArgs.Nested.Label)
+	require.Empty(t, r.Nested.Inner.Note)
+	require.Same(t, owner, r.Owner, "embedded pointer references must not be wiped during genericReset")
+}

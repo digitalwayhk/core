@@ -74,7 +74,6 @@ func NewServer(context *router.ServiceContext, isWebSocket, isCors bool, origin 
 	}
 	ser.IsWebSocket = isWebSocket
 	if ser.IsWebSocket {
-		context.Config.Timeout = 0
 		restConf.Timeout = 0
 	}
 	ser.IsCors = isCors

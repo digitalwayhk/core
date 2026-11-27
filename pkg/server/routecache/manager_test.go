@@ -229,3 +229,18 @@ func TestRouteCacheTakeBestEffortDoesNotCacheLoaderError(t *testing.T) {
 
 	assert.Equal(t, int32(2), loads.Load())
 }
+
+type blankCacheKey string
+
+func (k blankCacheKey) GetCacheKey() string { return string(k) }
+
+func TestRouteCacheSkipsEmptyCustomCacheKey(t *testing.T) {
+	manager := newWeightedL1Manager(t, 16, 1024, 4096)
+	_, err := routecache.BuildKey(blankCacheKey(""))
+	require.ErrorIs(t, err, routecache.ErrEmptyCacheKey)
+
+	require.NoError(t, manager.Set("/api/items", blankCacheKey("   "), map[string]string{"v": "x"}, time.Second))
+	_, ok, err := manager.Get("/api/items", blankCacheKey(""))
+	require.NoError(t, err)
+	assert.False(t, ok)
+}

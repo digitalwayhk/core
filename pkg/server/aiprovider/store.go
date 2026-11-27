@@ -403,13 +403,18 @@ func MergeProbeInput(incoming Config) (Config, error) {
 		return Config{}, err
 	}
 	normalize(&incoming)
+	usingStoredKey := incoming.APIKey == "" || incoming.APIKey == MaskedAPIKey
+	if usingStoredKey && strings.TrimSpace(existing.APIKey) != "" && incoming.BaseURL != "" &&
+		!strings.EqualFold(strings.TrimRight(incoming.BaseURL, "/"), strings.TrimRight(existing.BaseURL, "/")) {
+		return Config{}, errors.New("修改 baseURL 进行探测时必须显式提供 apiKey，不能复用已保存密钥")
+	}
 	if incoming.Model == "" {
 		incoming.Model = existing.Model
 	}
 	if incoming.BaseURL == "" {
 		incoming.BaseURL = existing.BaseURL
 	}
-	if incoming.APIKey == "" || incoming.APIKey == MaskedAPIKey {
+	if usingStoredKey {
 		incoming.APIKey = existing.APIKey
 	}
 	if incoming.Provider == "" {

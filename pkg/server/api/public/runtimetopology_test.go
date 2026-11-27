@@ -13,12 +13,14 @@ func TestRuntimeTopologyRouterInfoIsServerManage(t *testing.T) {
 	info := (&RuntimeTopology{}).RouterInfo()
 	require.Equal(t, "/api/servermanage/runtimetopology", info.GetPath())
 	require.Equal(t, types.ServerManagerType, info.GetPathType())
+	require.True(t, info.GetAuth())
 }
 
 func TestRuntimeServiceRouterInfoIsServerManage(t *testing.T) {
 	info := (&RuntimeService{}).RouterInfo()
 	require.Equal(t, "/api/servermanage/runtimeservice", info.GetPath())
 	require.Equal(t, types.ServerManagerType, info.GetPathType())
+	require.True(t, info.GetAuth())
 }
 
 func TestRuntimeTopologyRejectsBadWindow(t *testing.T) {

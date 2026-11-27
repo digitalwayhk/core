@@ -52,7 +52,9 @@ func (h *HTTPTransport) Health(ctx context.Context, target string) error {
 	if !strings.Contains(target, "://") {
 		target = "http://" + target
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	healthCtx, cancel := withBoundedHealthTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(healthCtx, http.MethodGet, target, nil)
 	if err != nil {
 		return err
 	}
@@ -61,7 +63,20 @@ func (h *HTTPTransport) Health(ctx context.Context, target string) error {
 		return err
 	}
 	resp.Body.Close()
+	if resp.StatusCode >= http.StatusInternalServerError {
+		return fmt.Errorf("http: health check status %d", resp.StatusCode)
+	}
 	return nil
+}
+
+func withBoundedHealthTimeout(ctx context.Context, maxWait time.Duration) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		return context.WithTimeout(context.Background(), maxWait)
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= maxWait {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, maxWait)
 }
 
 func postJSON(ctx context.Context, client *http.Client, url string, data []byte, token, traceID string, maxResponseBytes int64) ([]byte, error) {

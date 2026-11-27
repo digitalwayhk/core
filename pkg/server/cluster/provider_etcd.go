@@ -125,9 +125,7 @@ func (e *EtcdProvider) Deregister(ctx context.Context, nodeID string) error {
 	if err != nil {
 		return err
 	}
-	node.Status = NodeStatusOffline
-	data, _ := json.Marshal(node)
-	result, err := e.client.Txn(ctx).If(clientv3.Compare(clientv3.Version(e.ownerKey(node)), "=", 0)).Then(clientv3.OpPut(e.nodeKey(node.ServiceName, node.ID), string(data))).Commit()
+	result, err := e.client.Txn(ctx).If(clientv3.Compare(clientv3.Version(e.ownerKey(node)), "=", 0)).Then(clientv3.OpDelete(e.nodeKey(node.ServiceName, node.ID))).Commit()
 	if err != nil {
 		return err
 	}
@@ -136,7 +134,7 @@ func (e *EtcdProvider) Deregister(ctx context.Context, nodeID string) error {
 	}
 	// Revoke lease so the key will be cleaned up.
 	if leaseID, ok := e.leases[nodeID]; ok {
-		e.client.Revoke(ctx, leaseID)
+		_, _ = e.client.Revoke(ctx, leaseID)
 		delete(e.leases, nodeID)
 	}
 	return nil
