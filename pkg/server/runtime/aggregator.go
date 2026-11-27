@@ -138,7 +138,7 @@ func (a *Aggregator) Topology(ctx context.Context, window string) (*TopologyResp
 	cacheKey := "topology|" + window
 	if cached, ok := a.cacheGet(cacheKey); ok {
 		if resp, ok := cached.(*TopologyResponse); ok {
-			return resp, nil
+			return cloneTopologyResponse(resp), nil
 		}
 	}
 
@@ -249,7 +249,7 @@ func (a *Aggregator) Topology(ctx context.Context, window string) (*TopologyResp
 	}
 	resp.Warnings = dedupeRuntimeWarnings(resp.Warnings)
 	a.cacheSet(cacheKey, resp)
-	return resp, nil
+	return cloneTopologyResponse(resp), nil
 }
 
 func (a *Aggregator) fillServiceMetrics(
@@ -630,7 +630,7 @@ func (a *Aggregator) ServiceDetail(ctx context.Context, window, service string) 
 	cacheKey := "service|" + window + "|" + svc
 	if cached, ok := a.cacheGet(cacheKey); ok {
 		if detail, ok := cached.(*ServiceDetailResponse); ok {
-			return detail, nil
+			return cloneServiceDetailResponse(detail), nil
 		}
 	}
 
@@ -794,7 +794,42 @@ func (a *Aggregator) ServiceDetail(ctx context.Context, window, service string) 
 
 	detail.Warnings = dedupeRuntimeWarnings(detail.Warnings)
 	a.cacheSet(cacheKey, detail)
-	return detail, nil
+	return cloneServiceDetailResponse(detail), nil
+}
+
+func cloneTopologyResponse(src *TopologyResponse) *TopologyResponse {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.Services = append([]ServiceNode(nil), src.Services...)
+	cp.Edges = append([]ServiceEdge(nil), src.Edges...)
+	cp.Warnings = append([]RuntimeWarning(nil), src.Warnings...)
+	return &cp
+}
+
+func cloneServiceDetailResponse(src *ServiceDetailResponse) *ServiceDetailResponse {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.Routes = append([]RouteMetrics(nil), src.Routes...)
+	cp.Instances = append([]InstanceMetrics(nil), src.Instances...)
+	cp.Warnings = append([]RuntimeWarning(nil), src.Warnings...)
+	if src.Components != nil {
+		cp.Components = make([]ComponentSnapshot, len(src.Components))
+		for i, c := range src.Components {
+			if c.Gauges != nil {
+				gauges := make(map[string]*float64, len(c.Gauges))
+				for k, v := range c.Gauges {
+					gauges[k] = v
+				}
+				c.Gauges = gauges
+			}
+			cp.Components[i] = c
+		}
+	}
+	return &cp
 }
 
 func dedupeRuntimeWarnings(warnings []RuntimeWarning) []RuntimeWarning {

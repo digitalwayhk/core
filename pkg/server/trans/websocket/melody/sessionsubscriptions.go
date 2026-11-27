@@ -731,14 +731,26 @@ func webSocketPublicMessage(err error) string {
 func (s *SessionSubscriptions) GetAllSubscriptions() map[string]map[uint64]types.IRouter {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.subscriptions
+	copied := make(map[string]map[uint64]types.IRouter, len(s.subscriptions))
+	for ch, subs := range s.subscriptions {
+		inner := make(map[uint64]types.IRouter, len(subs))
+		for k, v := range subs {
+			inner[k] = v
+		}
+		copied[ch] = inner
+	}
+	return copied
 }
 func (s *SessionSubscriptions) GetSubscriptions(channel string) map[uint64]types.IRouter {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	if subs, exists := s.subscriptions[channel]; exists {
-		return subs
+		copied := make(map[uint64]types.IRouter, len(subs))
+		for k, v := range subs {
+			copied[k] = v
+		}
+		return copied
 	}
 	return nil
 }

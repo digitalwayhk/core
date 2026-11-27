@@ -13,6 +13,7 @@ func TestPromQLServiceRateUsesAllowlistedWindow(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, q, `service="shop-order"`)
 	require.Contains(t, q, `[15s]`)
+	require.Contains(t, q, `) + (`)
 }
 
 func TestPromQLRejectsUnknownWindow(t *testing.T) {

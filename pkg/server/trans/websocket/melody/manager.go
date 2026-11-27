@@ -257,25 +257,25 @@ func (mm *MelodyManager) setupHandlers() {
 		if strings.Contains(errMsg, "close 1001") ||
 			strings.Contains(errMsg, "going away") {
 			// 客户端正常离开，使用Info级别
-			logx.Infof("WebSocket客户端正常断开: %s", s.Request.RemoteAddr)
+			logx.Infof("WebSocket客户端正常断开: %s", sessionRemoteAddr(s))
 			return
 		}
 
 		// 检查是否是其他正常的关闭码
 		if strings.Contains(errMsg, "close 1000") { // 正常关闭
-			logx.Infof("WebSocket连接正常关闭: %s", s.Request.RemoteAddr)
+			logx.Infof("WebSocket连接正常关闭: %s", sessionRemoteAddr(s))
 			return
 		}
 
 		// 检查缓冲区满的问题
 		if strings.Contains(errMsg, "message buffer is full") {
-			logx.Errorf("WebSocket缓冲区满，强制断开连接: %s", s.Request.RemoteAddr)
+			logx.Errorf("WebSocket缓冲区满，强制断开连接: %s", sessionRemoteAddr(s))
 			mm.handleBufferFullError(s)
 			return
 		}
 
 		// 其他错误使用Error级别
-		logx.Errorf("WebSocket异常错误: %v, RemoteAddr: %s", err, s.Request.RemoteAddr)
+		logx.Errorf("WebSocket异常错误: %v, RemoteAddr: %s", err, sessionRemoteAddr(s))
 	})
 
 	// 定期统计
@@ -464,7 +464,7 @@ func (mm *MelodyManager) handleSubscribe(s *melody.Session, msg *Message) {
 	}
 
 	if subscriptions.HandleSubscribe(msg) {
-		logx.Infof("客户端订阅成功: %s, 频道: %s", s.Request.RemoteAddr, msg.Channel)
+		logx.Infof("客户端订阅成功: %s, 频道: %s", sessionRemoteAddr(s), msg.Channel)
 	}
 }
 
@@ -480,7 +480,7 @@ func (mm *MelodyManager) handleUnsubscribe(s *melody.Session, msg *Message) {
 
 	subscriptions.HandleUnsubscribe(msg)
 
-	logx.Infof("客户端退订成功: %s, 频道: %s", s.Request.RemoteAddr, msg.Channel)
+	logx.Infof("客户端退订成功: %s, 频道: %s", sessionRemoteAddr(s), msg.Channel)
 }
 
 func (mm *MelodyManager) parseSubscriptionRequest(info *types.RouterInfo, data interface{}) (api types.IRouter, err error) {
@@ -562,14 +562,14 @@ func (mm *MelodyManager) sendToSession(s *melody.Session, event, channel string,
 
 	// 🔧 修复：处理WebSocket写入错误
 	if err := s.Write(msgData); err != nil {
-		logx.Errorf("WebSocket写入失败: %v, RemoteAddr: %s", err, s.Request.RemoteAddr)
+		logx.Errorf("WebSocket写入失败: %v, RemoteAddr: %s", err, sessionRemoteAddr(s))
 		// 可以考虑标记连接为已断开或触发重连逻辑
 	}
 }
 
 func (mm *MelodyManager) sendError(s *melody.Session, channel, errMsg string) {
-	if s.IsClosed() {
-		logx.Errorf("尝试向已关闭的WebSocket连接发送消息: %s", s.Request.RemoteAddr)
+	if s == nil || s.IsClosed() {
+		logx.Errorf("尝试向已关闭的WebSocket连接发送消息: %s", sessionRemoteAddr(s))
 		return
 	}
 	// 🔧 修复：使用更安全的错误发送
@@ -586,8 +586,15 @@ func (mm *MelodyManager) sendError(s *melody.Session, channel, errMsg string) {
 	}
 
 	if err := s.Write(msgData); err != nil {
-		logx.Errorf("发送错误消息失败: %v, RemoteAddr: %s", err, s.Request.RemoteAddr)
+		logx.Errorf("发送错误消息失败: %v, RemoteAddr: %s", err, sessionRemoteAddr(s))
 	}
+}
+
+func sessionRemoteAddr(s *melody.Session) string {
+	if s == nil || s.Request == nil {
+		return "unknown"
+	}
+	return s.Request.RemoteAddr
 }
 
 // WebSocket路由处理器
@@ -604,6 +611,10 @@ func (mm *MelodyManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 
 // 获取统计信息
 func (mm *MelodyManager) GetStats() map[string]interface{} {
+	mm.subscriptionsMu.RLock()
+	subsCount := len(mm.subscriptions)
+	mm.subscriptionsMu.RUnlock()
+
 	mm.stats.mu.RLock()
 	defer mm.stats.mu.RUnlock()
 
@@ -612,7 +623,7 @@ func (mm *MelodyManager) GetStats() map[string]interface{} {
 		"active_connections":  mm.stats.activeConnections,
 		"total_messages":      mm.stats.totalMessages,
 		"total_subscriptions": mm.stats.totalSubscriptions,
-		"subscriptions_count": len(mm.subscriptions),
+		"subscriptions_count": subsCount,
 	}
 }
 

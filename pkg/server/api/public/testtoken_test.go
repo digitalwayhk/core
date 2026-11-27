@@ -10,9 +10,6 @@ import (
 
 func TestTestTokenValidationRejectsRemoteEvenWithRemoteAccessManageAPI(t *testing.T) {
 	const name = "testtoken-remote-guard"
-	sc := router.NewServiceContextWithConfig(&router.InitRequest{}, nil)
-	_ = sc
-
 	ctx := &router.ServiceContext{}
 	ctx.SetServerOption(&types.ServerOption{RemoteAccessManageAPI: true})
 

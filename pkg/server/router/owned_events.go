@@ -14,7 +14,8 @@ func (sc *ServiceContext) SubscribeOwnedEvents(sub event.OwnedSubscription) (*ow
 	}
 	sc.ownedMetricsMu.Lock()
 	defer sc.ownedMetricsMu.Unlock()
-	if sc.ownedMetrics == nil {
+	firstMetrics := sc.ownedMetrics == nil
+	if firstMetrics {
 		sc.ownedMetrics = &ownedRuntimeMetrics{}
 	}
 	if sc.ownedMetrics.size() >= 64 {
@@ -29,9 +30,13 @@ func (sc *ServiceContext) SubscribeOwnedEvents(sub event.OwnedSubscription) (*ow
 		return nil, err
 	}
 	sc.ownedMetrics.add(runtime)
-	if err := sc.RegisterRuntimeMetricProviders(sc.ownedMetrics); err != nil {
-		_ = runtime.Close(context.Background())
-		return nil, err
+	if firstMetrics {
+		if err := sc.RegisterRuntimeMetricProviders(sc.ownedMetrics); err != nil {
+			sc.ownedMetrics.remove(runtime)
+			sc.ownedMetrics = nil
+			_ = runtime.Close(context.Background())
+			return nil, err
+		}
 	}
 	return runtime, nil
 }

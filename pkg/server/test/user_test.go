@@ -69,7 +69,6 @@ func Test_map_struct(t *testing.T) {
 	ts[Test1{Name: "2"}] = "2"
 	ts[Test1{Name: "3"}] = "3"
 
-	
 	t.Log(ts[t1])
 }
 func test(key interface{}, mp map[interface{}]string) {

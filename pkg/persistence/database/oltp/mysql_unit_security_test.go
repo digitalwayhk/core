@@ -11,6 +11,8 @@ import (
 	"gorm.io/gorm"
 )
 
+var _ types.IDBName = (*testDynamicDBModel)(nil)
+
 type testDynamicDBModel struct {
 	remote string
 	local  string
