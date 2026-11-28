@@ -47,6 +47,19 @@ for i=4,#ARGV do table.insert(ids,ARGV[i]) end
 return redis.call("XACK",KEYS[1],ARGV[1],unpack(ids))
 `)
 
+var redisSharedBatchAckAndReleaseScript = redis.NewScript(`
+if redis.call("GET",KEYS[2])~=ARGV[2] then return redis.error_reply("RELIABLE_OWNER_LOST") end
+if redis.call("GET",KEYS[3])~=ARGV[3] then return redis.error_reply("SHARED_GROUP_MODE_LOST") end
+for i=4,#ARGV do
+ if #redis.call("XPENDING",KEYS[1],ARGV[1],ARGV[i],ARGV[i],1)~=1 then return redis.error_reply("SHARED_BATCH_PENDING_CHANGED") end
+end
+local ids={}
+for i=4,#ARGV do table.insert(ids,ARGV[i]) end
+local acked=redis.call("XACK",KEYS[1],ARGV[1],unpack(ids))
+redis.call("DEL",KEYS[2])
+return acked
+`)
+
 // SubscribeSharedKeyBatchReliable复用原固定调度与按键token；有限自动DLQ不能静默用于整批失败。
 func (r *RedisStreamProvider) SubscribeSharedKeyBatchReliable(ctx context.Context, subject string, o ReliableSubscribeOptions, maxBatch int, handler func(context.Context, string, []*Message) error) (func(), error) {
 	if !o.SharedKeys || o.scopeMarker != "" || maxBatch < 1 || maxBatch > MaxSharedKeyBatchSize || handler == nil {
@@ -98,15 +111,20 @@ func (r *RedisStreamProvider) processSharedReliableBatch(ctx context.Context, st
 	if err != nil || work.Err() != nil {
 		return errors.Join(err, work.Err())
 	}
-	if !r.renewOwner(ctx, subject, o) {
+	useAckRelease := o.releaseSharedOnAck && o.ownerKey != ""
+	if !useAckRelease && !r.renewOwner(ctx, subject, o) {
 		return errors.New("redis-stream: reliable owner lost before batch ack")
 	}
 	ackArgs := []any{o.Group, o.ownerToken, redisSharedMarker(o)}
 	for _, id := range ids {
 		ackArgs = append(ackArgs, id)
 	}
+	ackScript := redisSharedBatchAckScript
+	if useAckRelease {
+		ackScript = redisSharedBatchAckAndReleaseScript
+	}
 	err = r.observeReliableAck(ctx, stream, o.Group, head.ID, func() error {
-		count, e := redisSharedBatchAckScript.Run(ctx, r.client, []string{stream, o.ownerKey, r.ownerLockKey(subject, o.Group)}, ackArgs...).Int64()
+		count, e := ackScript.Run(ctx, r.client, []string{stream, o.ownerKey, r.ownerLockKey(subject, o.Group)}, ackArgs...).Int64()
 		if e != nil {
 			return e
 		}
@@ -116,6 +134,9 @@ func (r *RedisStreamProvider) processSharedReliableBatch(ctx context.Context, st
 		return nil
 	})
 	if err == nil {
+		if useAckRelease && o.sharedReleased != nil {
+			*o.sharedReleased = true
+		}
 		r.deliveryMetrics.batchAcked.Add(int64(len(ids)))
 	}
 	return err

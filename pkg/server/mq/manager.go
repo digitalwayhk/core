@@ -152,6 +152,26 @@ func (m *MQManager) Current() MQProvider {
 	return m.current
 }
 
+// OutboxLeaderMQProvider 是可选扩展：按服务粒度协调单活 Outbox 发布租约。
+type OutboxLeaderMQProvider interface {
+	TryHoldOutboxLeader(ctx context.Context, service, holder string, ttl time.Duration) (bool, error)
+}
+
+// TryHoldOutboxLeader 在底层 provider 支持时尝试获取或续期指定服务 Outbox 发布租约；未实现时默认放行。
+func (m *MQManager) TryHoldOutboxLeader(ctx context.Context, service, holder string, ttl time.Duration) (bool, error) {
+	m.mu.RLock()
+	if m.closed || m.current == nil {
+		m.mu.RUnlock()
+		return false, ErrNotConnected
+	}
+	elector, ok := m.current.(OutboxLeaderMQProvider)
+	m.mu.RUnlock()
+	if !ok {
+		return true, nil
+	}
+	return elector.TryHoldOutboxLeader(ctx, service, holder, ttl)
+}
+
 // Health returns nil when the active provider is healthy.
 func (m *MQManager) Health(ctx context.Context) error {
 	m.mu.RLock()

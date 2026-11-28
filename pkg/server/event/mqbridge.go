@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sync/atomic"
+	"time"
 
 	"github.com/digitalwayhk/core/pkg/server/mq"
 )
@@ -38,6 +39,14 @@ func (b *MQBridge) EnsureOrderedReliable() error {
 	}
 	b.requireOrderedReliable.Store(true)
 	return nil
+}
+
+// TryHoldOutboxLeader 尝试持有指定服务的单活 Outbox 发布租约；未连接或不支持时透传对应状态。
+func (b *MQBridge) TryHoldOutboxLeader(ctx context.Context, service, holder string, ttl time.Duration) (bool, error) {
+	if b == nil || b.manager == nil {
+		return true, nil
+	}
+	return b.manager.TryHoldOutboxLeader(ctx, service, holder, ttl)
 }
 
 // EnsureSharedKeyReliable 验证底层显式支持跨实例分键，同时开启空 key 发布门禁。

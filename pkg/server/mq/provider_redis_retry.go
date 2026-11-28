@@ -63,6 +63,29 @@ end
 return redis.call("XACK", KEYS[1], ARGV[1], ARGV[2])
 `)
 
+var redisSharedPlainAckAndReleaseScript = redis.NewScript(`
+if redis.call("GET", KEYS[2]) ~= ARGV[3] then
+  return redis.error_reply("RELIABLE_OWNER_LOST")
+end
+local acked = redis.call("XACK", KEYS[1], ARGV[1], ARGV[2])
+redis.call("DEL", KEYS[2])
+return acked
+`)
+
+var redisSharedAckAndReleaseScript = redis.NewScript(`
+if redis.call("GET", KEYS[3]) ~= ARGV[3] then
+  return redis.error_reply("RELIABLE_OWNER_LOST")
+end
+local retryType = redis.call("TYPE", KEYS[2])["ok"]
+if retryType ~= "none" and retryType ~= "hash" then
+  return redis.error_reply("RETRY_STATE_WRONG_TYPE")
+end
+local acked = redis.call("XACK", KEYS[1], ARGV[1], ARGV[2])
+redis.call("HDEL", KEYS[2], ARGV[2])
+redis.call("DEL", KEYS[3])
+return acked
+`)
+
 type redisReliableRetryError struct {
 	cause error
 	delay time.Duration
@@ -147,12 +170,21 @@ func (r *RedisStreamProvider) processReliableMessage(
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if !r.renewOwner(ctx, subject, options) {
+		useAckRelease := options.releaseSharedOnAck && options.ownerKey != ""
+		if !useAckRelease && !r.renewOwner(ctx, subject, options) {
 			return errors.New("redis-stream: reliable owner lost before ack")
 		}
-		return r.observeReliableAck(ctx, streamKey, options.Group, messageID, func() error {
-			return redisReliablePlainAckScript.Run(ctx, r.client, []string{streamKey, r.reliableOwnerKey(subject, options)}, options.Group, messageID, reliableOwnerToken(options)).Err()
+		ackScript := redisReliablePlainAckScript
+		if useAckRelease {
+			ackScript = redisSharedPlainAckAndReleaseScript
+		}
+		ackErr := r.observeReliableAck(ctx, streamKey, options.Group, messageID, func() error {
+			return ackScript.Run(ctx, r.client, []string{streamKey, r.reliableOwnerKey(subject, options)}, options.Group, messageID, reliableOwnerToken(options)).Err()
 		})
+		if ackErr == nil && useAckRelease && options.sharedReleased != nil {
+			*options.sharedReleased = true
+		}
+		return ackErr
 	}
 
 	retryKey := r.redisReliableRetryKey(subject, options.Group)
@@ -169,13 +201,21 @@ func (r *RedisStreamProvider) processReliableMessage(
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if !r.renewOwner(ctx, subject, options) {
+			useAckRelease := options.releaseSharedOnAck && options.ownerKey != ""
+			if !useAckRelease && !r.renewOwner(ctx, subject, options) {
 				return errors.New("redis-stream: reliable owner lost before ack")
 			}
+			ackScript := redisReliableAckScript
+			if useAckRelease {
+				ackScript = redisSharedAckAndReleaseScript
+			}
 			if ackErr := r.observeReliableAck(ctx, streamKey, options.Group, messageID, func() error {
-				return redisReliableAckScript.Run(ctx, r.client, []string{streamKey, retryKey, r.reliableOwnerKey(subject, options)}, options.Group, messageID, reliableOwnerToken(options)).Err()
+				return ackScript.Run(ctx, r.client, []string{streamKey, retryKey, r.reliableOwnerKey(subject, options)}, options.Group, messageID, reliableOwnerToken(options)).Err()
 			}); ackErr != nil {
 				return fmt.Errorf("redis-stream: ack successful delivery: %w", ackErr)
+			}
+			if useAckRelease && options.sharedReleased != nil {
+				*options.sharedReleased = true
 			}
 			return nil
 		}

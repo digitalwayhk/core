@@ -3,6 +3,8 @@ package event
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"os"
 	"strconv"
@@ -85,6 +87,8 @@ type outboxPublisher struct {
 	batch           int
 	keyConcurrency  int
 	external        bool
+	singleActive    bool
+	leaderToken     string
 	bridge          *ServiceEventBridge
 	notify          chan struct{}
 	cancel          context.CancelFunc
@@ -116,12 +120,18 @@ func newOutboxPublisher(bridge *ServiceEventBridge, options OutboxOptions) (*out
 		return nil, errors.New("event outbox source service is empty")
 	}
 	if options.Interval <= 0 {
-		options.Interval = 100 * time.Millisecond
+		interval := 100 * time.Millisecond
+		if raw := strings.TrimSpace(os.Getenv("CORE_OUTBOX_INTERVAL_MS")); raw != "" {
+			if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 5 && parsed <= 1000 {
+				interval = time.Duration(parsed) * time.Millisecond
+			}
+		}
+		options.Interval = interval
 	}
 	if options.BatchSize <= 0 {
 		batch := 100
 		if raw := strings.TrimSpace(os.Getenv("CORE_OUTBOX_BATCH_SIZE")); raw != "" {
-			if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 1 && parsed <= 2000 {
+			if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 1 && parsed <= 4000 {
 				batch = parsed
 			}
 		}
@@ -130,12 +140,22 @@ func newOutboxPublisher(bridge *ServiceEventBridge, options OutboxOptions) (*out
 	if options.KeyConcurrency <= 0 {
 		options.KeyConcurrency = 1
 	}
+	singleActive := false
+	leaderToken := ""
+	if raw := strings.TrimSpace(os.Getenv("CORE_OUTBOX_SINGLE_ACTIVE")); raw != "" {
+		if parsed, err := strconv.ParseBool(raw); err == nil && parsed {
+			var nonce [16]byte
+			_, _ = rand.Read(nonce[:])
+			singleActive = true
+			leaderToken = hex.EncodeToString(nonce[:])
+		}
+	}
 	ctx, cancel := context.WithCancel(bridge.ctx)
 	publisher := &outboxPublisher{
 		source: options.SourceService, store: options.Store, interval: options.Interval,
 		batch: options.BatchSize, keyConcurrency: options.KeyConcurrency,
-		external: options.External, bridge: bridge,
-		notify: make(chan struct{}, 1), cancel: cancel,
+		external: options.External, singleActive: singleActive, leaderToken: leaderToken,
+		bridge: bridge, notify: make(chan struct{}, 1), cancel: cancel,
 	}
 	if options.Admission != nil {
 		publisher.admission = options.Admission.CheckServiceAdmission
@@ -181,6 +201,8 @@ func (p *outboxPublisher) drain(ctx context.Context) {
 	}
 	blocked := p.blocked
 	noProgressRounds := 0
+	shortTailChecks := 0
+	var lastLeaderRenewAt time.Time
 	for {
 		if ctx.Err() != nil {
 			return
@@ -188,6 +210,20 @@ func (p *outboxPublisher) drain(ctx context.Context) {
 		p.advanceOutboxRetry(time.Now(), false)
 		if p.admission != nil && p.admission() != nil {
 			return
+		}
+		if p.singleActive && p.bridge != nil && p.external {
+			if lastLeaderRenewAt.IsZero() || time.Since(lastLeaderRenewAt) >= 750*time.Millisecond {
+				held, leaderErr := p.bridge.tryHoldOutboxLeader(ctx, p.source, p.leaderToken, 2*time.Second)
+				if leaderErr != nil {
+					p.failures.Add(1)
+					logx.Errorw("event_outbox_leader_failed", logx.Field("service", p.source), logx.Field("error", leaderErr))
+					return
+				}
+				if !held {
+					return
+				}
+				lastLeaderRenewAt = time.Now()
+			}
 		}
 		// 一个批次最多新增batch个失败key；跨批前达到两批预算即退回原worker，等到期或一次显式提前重试。
 		// 因此集合峰值最多3*batch-1，不随持续输入无限增长；达限形成明确容量背压。
@@ -219,8 +255,13 @@ func (p *outboxPublisher) drain(ctx context.Context) {
 		if progressed {
 			noProgressRounds = 0
 			if len(items) < p.batch {
-				return
+				if shortTailChecks >= 1 {
+					return
+				}
+				shortTailChecks++
+				continue
 			}
+			shortTailChecks = 0
 			continue
 		}
 		// 本批无进展：若 store 支持 skip blocked key，再拉一轮，避免 hot key 饿死其他 key。

@@ -113,8 +113,10 @@ type ReliableSubscribeOptions struct {
 	// false 保留旧行为；Count 在该模式中是所有实例共享的 PEL 预算，必须一致。
 	SharedKeys bool
 	// 以下只由 Redis provider 为一次执行注入，不属于应用可设置的合同。
-	ownerKey   string
-	ownerToken string
+	ownerKey           string
+	ownerToken         string
+	releaseSharedOnAck bool
+	sharedReleased     *bool
 	// scopeMarker只由持续归属入口注入，原SharedKeys合同保持不变。
 	scopeMarker       string
 	scopeMessageLimit int64

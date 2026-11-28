@@ -146,6 +146,9 @@ func (r *RedisStreamProvider) processSharedReliableMessage(ctx context.Context, 
 		return err
 	}
 	options.ownerToken = hex.EncodeToString(token[:])
+	released := false
+	options.releaseSharedOnAck = true
+	options.sharedReleased = &released
 	ttl := ownerLeaseTTL(options)
 	acquired, err := redisSharedAcquireScript.Run(ctx, r.client, []string{streamKey, options.ownerKey, r.ownerLockKey(subject, options.Group)}, options.Group, item.ID, options.ownerToken, ttl.Milliseconds(), options.Consumer, redisSharedMarker(options)).Int()
 	if err != nil {
@@ -180,6 +183,9 @@ func (r *RedisStreamProvider) processSharedReliableMessage(ctx context.Context, 
 	defer func() {
 		cancel()
 		<-stopped
+		if result == nil && released {
+			return
+		}
 		releaseCtx, stop := context.WithTimeout(context.Background(), time.Second)
 		defer stop()
 		delay := int64(0)

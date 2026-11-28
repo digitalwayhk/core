@@ -95,7 +95,7 @@ func (h *sharedBatchLostAckHook) ProcessHook(next redis.ProcessHook) redis.Proce
 	return func(ctx context.Context, cmd redis.Cmder) error {
 		err := next(ctx, cmd)
 		a := cmd.Args()
-		if err == nil && cmd.Name() == "evalsha" && len(a) > 1 && fmt.Sprint(a[1]) == redisSharedBatchAckScript.Hash() && h.lost.CompareAndSwap(false, true) {
+		if err == nil && cmd.Name() == "evalsha" && len(a) > 1 && (fmt.Sprint(a[1]) == redisSharedBatchAckScript.Hash() || fmt.Sprint(a[1]) == redisSharedBatchAckAndReleaseScript.Hash()) && h.lost.CompareAndSwap(false, true) {
 			return errors.New("synthetic ack response lost after execution")
 		}
 		return err
@@ -107,6 +107,7 @@ func TestSharedKeyBatchLostAckDoesNotReplayAcknowledgedPrefix(t *testing.T) {
 	p := newWindowRedisProvider(t)
 	ctx := context.Background()
 	require.NoError(t, redisSharedBatchAckScript.Load(ctx, p.client).Err())
+	require.NoError(t, redisSharedBatchAckAndReleaseScript.Load(ctx, p.client).Err())
 	hook := new(sharedBatchLostAckHook)
 	p.client.AddHook(hook)
 	for i := 1; i <= 8; i++ {

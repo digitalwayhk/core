@@ -56,6 +56,11 @@ type BatchExternalPublisher interface {
 	PublishBatch(ctx context.Context, requests []PublishRequest) []error
 }
 
+// OutboxLeaderElector 是可选扩展：在 CORE_OUTBOX_SINGLE_ACTIVE 启用时由外部适配层协调单活 Outbox 租约。
+type OutboxLeaderElector interface {
+	TryHoldOutboxLeader(ctx context.Context, service, holder string, ttl time.Duration) (bool, error)
+}
+
 type ExternalSubscriber interface {
 	Subscribe(ctx context.Context, subject string) (func(), error)
 }
@@ -734,6 +739,17 @@ func (b *ServiceEventBridge) hasBatchExternal() bool {
 	}
 	_, ok := b.externalPublisher().(BatchExternalPublisher)
 	return ok
+}
+
+func (b *ServiceEventBridge) tryHoldOutboxLeader(ctx context.Context, service, holder string, ttl time.Duration) (bool, error) {
+	if b == nil {
+		return true, nil
+	}
+	elector, ok := b.externalPublisher().(OutboxLeaderElector)
+	if !ok || elector == nil {
+		return true, nil
+	}
+	return elector.TryHoldOutboxLeader(ctx, service, holder, ttl)
 }
 
 func (b *ServiceEventBridge) prepareOutboxPublish(ctx context.Context, req PublishRequest) (PublishRequest, error) {

@@ -388,7 +388,7 @@ func (h *lostAckReplyHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook
 	return func(ctx context.Context, cmd redis.Cmder) error {
 		err := next(ctx, cmd)
 		args := cmd.Args()
-		if err == nil && len(args) > 1 && args[1] == redisReliablePlainAckScript.Hash() && h.lost.CompareAndSwap(false, true) {
+		if err == nil && len(args) > 1 && (args[1] == redisReliablePlainAckScript.Hash() || args[1] == redisSharedPlainAckAndReleaseScript.Hash()) && h.lost.CompareAndSwap(false, true) {
 			return errors.New("test: ACK response lost after Redis applied it")
 		}
 		return err

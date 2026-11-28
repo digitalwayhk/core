@@ -446,6 +446,34 @@ func (r *RedisStreamProvider) releaseOwner(ctx context.Context, subject string, 
 	_ = redisOwnerReleaseScript.Run(ctx, r.client, []string{lockKey}, options.Consumer).Err()
 }
 
+var redisOutboxLeaderScript = redis.NewScript(`
+local cur = redis.call("GET", KEYS[1])
+if not cur then
+  redis.call("SET", KEYS[1], ARGV[1], "PX", ARGV[2])
+  return 1
+end
+if cur == ARGV[1] then
+  return redis.call("PEXPIRE", KEYS[1], ARGV[2])
+end
+return 0
+`)
+
+// TryHoldOutboxLeader 尝试持有指定服务 Outbox 的单活发布租约；锁空即抢占，同持有人续租，异持有人让出。
+func (r *RedisStreamProvider) TryHoldOutboxLeader(ctx context.Context, service, holder string, ttl time.Duration) (bool, error) {
+	if r == nil || r.client == nil {
+		return false, ErrNotConnected
+	}
+	if service == "" || holder == "" || ttl <= 0 {
+		return false, errors.New("mq: invalid outbox leader arguments")
+	}
+	key := r.prefix + ":outbox-leader:" + service
+	n, err := redisOutboxLeaderScript.Run(ctx, r.client, []string{key}, holder, ttl.Milliseconds()).Int()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
 // stillOwner 只读 fencing：已丢 owner 则不得 ACK。不续约、不抢占，避免与 refresh 语义混淆。
 func (r *RedisStreamProvider) stillOwner(ctx context.Context, subject string, options ReliableSubscribeOptions) bool {
 	lockKey := r.ownerLockKey(subject, options.Group)

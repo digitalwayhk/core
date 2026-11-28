@@ -55,6 +55,120 @@ end
 return redis.call("XREADGROUP", "GROUP", ARGV[1], ARGV[2], "COUNT", ARGV[3], "STREAMS", KEYS[1], ">")
 `
 
+const redisKeyedReadWithPendingScript = `
+if redis.call("GET", KEYS[2]) ~= ARGV[2] then
+  return redis.error_reply("RELIABLE_OWNER_LOST")
+end
+local info = redis.call("XPENDING", KEYS[1], ARGV[1])
+local pending = tonumber(info[1]) or 0
+local cap = tonumber(ARGV[3]) or 0
+local maxAck = tonumber(ARGV[4]) or 0
+if maxAck > 0 and maxAck < cap then
+  cap = maxAck
+end
+local count = cap - pending
+if count <= 0 then
+  return {{KEYS[1], {}}, {"__core_meta:" .. tostring(pending) .. ":0:0", {}}}
+end
+local wasEmpty = pending == 0 and 1 or 0
+local res = redis.call("XREADGROUP", "GROUP", ARGV[1], ARGV[2], "COUNT", count, "STREAMS", KEYS[1], ">")
+local rows = {}
+if res and #res > 0 and res[1][2] then
+  rows = res[1][2]
+end
+return {{KEYS[1], rows}, {"__core_meta:" .. tostring(pending) .. ":" .. tostring(wasEmpty) .. ":" .. tostring(count), {}}}
+`
+
+const redisSharedReadWithPendingScript = `
+if redis.call("GET", KEYS[2]) ~= ARGV[3] then
+  return redis.error_reply("SHARED_GROUP_MODE_LOST")
+end
+local info = redis.call("XPENDING", KEYS[1], ARGV[1])
+local pending = tonumber(info[1]) or 0
+local cap = tonumber(ARGV[4]) or 0
+local maxAck = tonumber(ARGV[5]) or 0
+if maxAck > 0 and maxAck < cap then
+  cap = maxAck
+end
+local count = cap - pending
+if count <= 0 then
+  return {{KEYS[1], {}}, {"__core_meta:" .. tostring(pending) .. ":0:0", {}}}
+end
+local wasEmpty = pending == 0 and 1 or 0
+local res = redis.call("XREADGROUP", "GROUP", ARGV[1], ARGV[2], "COUNT", count, "STREAMS", KEYS[1], ">")
+local rows = {}
+if res and #res > 0 and res[1][2] then
+  rows = res[1][2]
+end
+return {{KEYS[1], rows}, {"__core_meta:" .. tostring(pending) .. ":" .. tostring(wasEmpty) .. ":" .. tostring(count), {}}}
+`
+
+func canDirectAdmitDistinctRows(rows []redis.XMessage, window int64) bool {
+	if len(rows) == 0 || int64(len(rows)) > window {
+		return false
+	}
+	seen := make(map[string]struct{}, len(rows))
+	for _, row := range rows {
+		k := string(redisMessageData(row.Values["ordering_key"]))
+		if k == "" {
+			return false
+		}
+		if _, dup := seen[k]; dup {
+			return false
+		}
+		seen[k] = struct{}{}
+	}
+	return true
+}
+
+func (r *RedisStreamProvider) readReliableKeyedWithPending(ctx context.Context, key, subject string, options ReliableSubscribeOptions, window int64) (rows []redis.XMessage, pendingBefore int64, wasEmpty bool, requested int64, err error) {
+	if options.scopeMarker != "" {
+		pending, err := r.client.XPending(ctx, key, options.Group).Result()
+		if err != nil {
+			return nil, 0, false, 0, err
+		}
+		requested, ok := redisReliableReadQuota(window, pending.Count, options.lifecycle)
+		if !ok {
+			return nil, pending.Count, pending.Count == 0, 0, nil
+		}
+		streams, err := r.readReliableKeyed(ctx, key, subject, options, requested)
+		if err != nil {
+			return nil, pending.Count, pending.Count == 0, requested, err
+		}
+		for _, st := range streams {
+			rows = append(rows, st.Messages...)
+		}
+		return rows, pending.Count, pending.Count == 0, requested, nil
+	}
+	maxAck := int64(0)
+	if options.lifecycle != nil && options.lifecycle.Retry.MaxAckPending > 0 {
+		maxAck = int64(options.lifecycle.Retry.MaxAckPending)
+	}
+	script := redisKeyedReadWithPendingScript
+	args := []interface{}{key, r.ownerLockKey(subject, options.Group), options.Group, options.Consumer, window, maxAck}
+	if options.SharedKeys {
+		script = redisSharedReadWithPendingScript
+		args = []interface{}{key, r.ownerLockKey(subject, options.Group), options.Group, options.Consumer, redisSharedMarker(options), sharedRedisWindow(options), maxAck}
+	}
+	streams, err := r.evalXStreamSliceScript(ctx, script, 2, args...)
+	if err != nil {
+		return nil, 0, false, 0, err
+	}
+	for _, st := range streams {
+		if strings.HasPrefix(st.Stream, "__core_meta:") {
+			parts := strings.Split(strings.TrimPrefix(st.Stream, "__core_meta:"), ":")
+			if len(parts) == 3 {
+				pendingBefore, _ = strconv.ParseInt(parts[0], 10, 64)
+				wasEmpty = parts[1] == "1"
+				requested, _ = strconv.ParseInt(parts[2], 10, 64)
+			}
+			continue
+		}
+		rows = append(rows, st.Messages...)
+	}
+	return rows, pendingBefore, wasEmpty, requested, nil
+}
+
 func (r *RedisStreamProvider) claimReliableKeyed(ctx context.Context, key, subject string, options ReliableSubscribeOptions, cursor string, count int64) ([]redis.XMessage, string, error) {
 	return r.claimReliableKeyedSkipping(ctx, key, subject, options, cursor, count, nil)
 }
@@ -427,35 +541,46 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 			morePending = cursor != "0-0"
 		}
 
-		// PEL 与新读取每轮各最多一页。预取上限同时约束本 owner 新增的 PEL，
-		// 接管时已存在的超限 PEL 只分页恢复，不继续扩大。
-		pending, err := r.client.XPending(ctx, key, options.Group).Result()
+		// PEL 与新读取合并为单次 Lua 调用；若读取前 PEL 为空且本地无活动/翻页状态，则直接准入首条按 key 任务。
+		startedAt := time.Now()
+		rows, pendingBefore, wasEmpty, requested, err := r.readReliableKeyedWithPending(ctx, key, subject, options, window)
 		if err == nil {
-			metrics.prefetched.Store(pending.Count)
-			count, allowed := redisReliableReadQuota(window, pending.Count, options.lifecycle)
-			if allowed {
-				startedAt := time.Now()
-				entries, readErr := r.readReliableKeyed(ctx, key, subject, options, count)
-				if readErr == nil {
-					readAt := time.Now()
-					var readNew int64
-					for _, entry := range entries {
-						observeRedisKeyedRead(ctx, startedAt, readAt, "new", key, options.Group, entry.Messages)
-						for _, message := range entry.Messages {
-							readNew++
-							if int64(len(readTimes)) < window {
-								readTimes[message.ID] = readAt
-							}
-							metrics.newRead.Add(1)
-							metrics.publishToReadNanos.Add(redisMessageAge(message.ID, readAt).Nanoseconds())
+			metrics.prefetched.Store(pendingBefore + int64(len(rows)))
+			if len(rows) > 0 {
+				readAt := time.Now()
+				observeRedisKeyedRead(ctx, startedAt, readAt, "new", key, options.Group, rows)
+				for _, message := range rows {
+					metrics.newRead.Add(1)
+					metrics.publishToReadNanos.Add(redisMessageAge(message.ID, readAt).Nanoseconds())
+				}
+				if wasEmpty && len(tasks) == 0 && cursor == "0-0" && canDirectAdmitDistinctRows(rows, window) {
+					for _, work := range r.reliableKeyedWorks(ctx, key, subject, options, rows, handler) {
+						if task, exists := tasks[work.key]; exists {
+							remember(task, work.id)
+							continue
+						}
+						if int64(len(tasks)) == window {
+							break
+						}
+						work = r.observeRedisKeyedWork(ctx, work, key, options.Group, readAt, readAt, true, metrics)
+						sequence++
+						tasks[work.key] = &redisKeyedTask{work: work, sequence: sequence}
+						remember(tasks[work.key], work.id)
+						admitted = true
+					}
+					if int64(len(tasks)) < window && requested > 0 && int64(len(rows)) == requested {
+						dirtyForPoll = true
+					}
+				} else {
+					for _, message := range rows {
+						if int64(len(readTimes)) < window {
+							readTimes[message.ID] = readAt
 						}
 					}
-					if readNew > 0 {
-						// 新消息也先进入 PEL，只有最早消息可准入，不能绕过旧 pending。
-						cursor = "0-0"
-						forceImmediatePoll = true
-						continue
-					}
+					// 新消息也先进入 PEL，只有最早消息可准入，不能绕过旧 pending。
+					cursor = "0-0"
+					forceImmediatePoll = true
+					continue
 				}
 			}
 		}

@@ -9,9 +9,13 @@ import (
 
 func (r *Runtime) runGroupWork(l *groupWorkLease, stage func(func(context.Context) error) error, restore func() error) error {
 	b := l.budget
+	var lastRestoreAt time.Time
 	for l.ctx.Err() == nil {
-		if err := restore(); err != nil {
-			return err
+		if r.options.Restore != nil || lastRestoreAt.IsZero() || time.Since(lastRestoreAt) >= r.options.Manifest.Timing.Renew {
+			if err := restore(); err != nil {
+				return err
+			}
+			lastRestoreAt = time.Now()
 		}
 		quota, err := b.acquire(l.ctx)
 		if err != nil {

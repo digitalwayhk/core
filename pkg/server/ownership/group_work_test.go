@@ -117,6 +117,11 @@ func TestGroupWorkBSuccessorDoesNotWaitForA(t *testing.T) {
 	case <-time.After(700 * time.Millisecond):
 		t.Fatal("B2仍被无关A1完成屏障阻塞")
 	}
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return queries["A"] >= 1
+	}, time.Second, time.Millisecond, "A1应已进入执行且仍受hold阻塞")
 	mu.Lock()
 	aQueries := queries["A"]
 	concurrentSameGroup := bad

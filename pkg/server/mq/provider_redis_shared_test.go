@@ -59,6 +59,7 @@ func TestSharedKeyRedisLostAckReplyDoesNotReplayAckedWork(t *testing.T) {
 	p := newWindowRedisProvider(t)
 	ctx := context.Background()
 	require.NoError(t, redisReliablePlainAckScript.Load(ctx, p.client).Err())
+	require.NoError(t, redisSharedPlainAckAndReleaseScript.Load(ctx, p.client).Err())
 	hook := &lostAckReplyHook{}
 	p.client.AddHook(hook)
 	var first, second atomic.Int32
