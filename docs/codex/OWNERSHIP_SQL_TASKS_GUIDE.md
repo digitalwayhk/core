@@ -55,7 +55,7 @@ MaxOwned是持有归属key的容量，不是金融或SQL并发许可。固定64�
 
 ## 验证边界
 
-Core以真实Redis/MySQL默认时限保留旧51秒RED并验证同桶健康SQL实际提交、原暂停/后继/attempt与MQ PEL保全；独立PID正常/硬杀接管验证旧SQL锁跨租约及迟到凭据拒绝。完整命令与失败证据见[专项验收](OWNERSHIP_BLOCKED_DUE_2026-11-17.md)。这些不代表消费方金融功能、Full-E4、500ms–1s目标、UAT或容量通过；应用仍须正式包独立复测。
+Core以真实Redis/MySQL默认时限保留旧51秒RED并验证同桶健康SQL实际提交、原暂停/后继/attempt与MQ PEL保全；独立PID正常/硬杀接管验证旧SQL锁跨租约及迟到凭据拒绝。完整命令与失败证据见[专项验收](archive/OWNERSHIP_BLOCKED_DUE_2026-11-17.md)。这些不代表消费方金融功能、Full-E4、500ms–1s目标、UAT或容量通过；应用仍须正式包独立复测。
 
 
 ## 显式同租约独立组（新增MINOR能力）
@@ -142,4 +142,4 @@ func (t sharedFenceTransaction) LockFenceShared(scope, key string) (ownership.Fe
 
 回退同样先停稳真实回调，改回Step与旧排他Check；原SQL事实和guard仍可用，不删状态。但旧版本恢复原桶串行/整批等待成本，混跑不能验收新独立完成合同。此能力不自动改变SubscribeOwnedEvents的Broker消费模型；例11现有MQ/WS路径保持零值兼容。
 
-实际RED/GREEN、SQL/进程/性能与NOT_RUN见[本轮验收](OWNERSHIP_SQL_INDEPENDENT_GROUPS_2026-11-18.md)。Core组件通过不代表Bitzoom已经接入、金融/UAT/Full-E4或500/s容量通过。
+实际RED/GREEN、SQL/进程/性能与NOT_RUN见[本轮验收](archive/OWNERSHIP_SQL_INDEPENDENT_GROUPS_2026-11-18.md)。Core组件通过不代表Bitzoom已经接入、金融/UAT/Full-E4或500/s容量通过。

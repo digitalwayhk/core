@@ -6,62 +6,21 @@
 
 ### Added
 
-- 新增显式原SharedKeys组同键有界批量交付，复用原N/W、key租约和成功后fenced ACK，不等凑批，不改消息/组/游标或旧单条入口。自动DLQ组合明确拒绝，真实旧模块/候选MySQL硬杀与原生租约恢复、回归及性能边界见[接入验收](docs/codex/SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)。
-
-- 显式ownership.Options.GroupWork与实例共用GroupWorkBudget支持同租约独立SQL顺序组持续排空；真实单元完成释放本组，不等待无关慢组。新增显式共享CheckFenceShared，原Step与排他Check/Activate默认保持。有限身份/固定worker、真实退出、版本/业务SQL前序和未知结果边界见[指南](docs/codex/OWNERSHIP_SQL_TASKS_GUIDE.md)。无新配置、manifest/卷/消息格式，不自动改变Broker订阅或消费方业务。
-
-- 新增显式 `ownership.Observation.BlockedDue` 子集，真实业务全阻挡可保留健康归属，不隐藏Due或伪造LastConfirmed；部分可执行、错误/未知/执行/续租保护保持，旧零值与默认JSON不变。SQL持久任务继续复用公开Store+StartRuntime，见[接入](docs/codex/OWNERSHIP_SQL_TASKS_GUIDE.md)。
-
-- 显式 `WriteBehindExecutionOptions.IndependentGroups` / `UseWriteBehindWithFailureHandlerOptions` 允许同store独立顺序组有界持续排空：固定worker、组首独立target与真实本地确认，健康组不再等待无关慢组整轮返回。旧入口/零值保持；target须线程安全且各组独立提交，不能替代跨组原子事务。API、恢复和代价见[指南](docs/codex/WRITE_BEHIND_INDEPENDENT_GROUP_DRAIN_GUIDE.md)。
-
-- 新增可靠本地读取门面 `ScanLocalPage`：正limit/框架上限、范围绑定cursor、键数/原始字节预算、精确Prefix、取消/关闭和错误不跳过。旧API、配置与卷不变；每页独立快照，不承诺跨页一致。见[正式指南](docs/codex/RELIABLE_LOCAL_SCAN_PAGE_GUIDE.md)。
-
-- 普通用户签名前 Hook 可通过可选 `ITokenUIDMutator.SetTokenUID` 设置展示用 JWT `uid`；原始认证身份由保留字段 `auth_identity_uid` 携带，既有接口不变。
-
-- 有界 write-behind 在固定回调背压时，按既有 ScanLimit 有限保留同进程当前尝试的原错误链；现有 disposition metrics 新增 CauseRetained/CauseCapacity/CauseOverflow。
+- 新增 `manage.IManageServiceName` 可选接口、`ManageService[T].SetServiceName` / `ManageServiceName` 与 `WithManageServiceName`：允许下游独立服务仓库在目录名与服务名不一致时显式声明所属服务名，标准 CRUD 与自定义 `Operation[T]` 按钮统一生成 `/api/manage/<service>/<manage>/<cmd>` 路由。
+- 新增 `persistence/types.ISchemaEnsurer` 可选接口与 `oltp.EnsureModels(action, models...)` 启动阶段显式建表预热入口（`Sqlite`/`MySQL`/`Postgres` 事务内禁止调用），并支持可选严格模式（`oltp.SetStrictSchema(true)` / 实例 `StrictSchema`）及 `entity.SetRequireExplicitAdapter(true)` 显式适配器检查。
+- 新增 `docs/codex/README.md` 导航索引并建立 `docs/codex/archive/` 归档目录。
 
 ### Changed
 
-- 无需新增配置，policy指纹、StoreID、持久格式、worker/queue、预算及顺序保护保持；溢出或重启缺证明仍保留原件并由应用保守处置，不自动恢复旧paused。v1.9.1同代卷兼容，v1.7.1旧卷的既有迁移边界不变。
-
-### Deprecated
-
-- 无。
-
-### Removed
-
-- 无。
+- 补齐 `examples/01-simple-shop`、`examples/02-shop-payment`、`examples/03-shop-inheritance` 与 `examples/05-shop-casdoor-rbac` 的 `IInitializeService.Initialize()` -> `models.EnsureStorage()`（统一使用 `oltp.EnsureModels`）监听前存储预热接线，并更新 `README.md` 与 `docs/codex/UPGRADE_FROM_V1_3.md`。
+- 将 `docs/codex/` 下 100 份历史日期专项报告与一次性审查 Prompt 归档至 `docs/codex/archive/`，同步更新全仓相对链接，并清理 `[Unreleased]` 中与历史版本重复的条目。
+- 收敛 `pkg/persistence/database/oltp` 跨驱动公共辅助逻辑（`common_helpers.go`），并将 `sharedbadger.go`、`servicecontext.go`、`mysql.go`、`clickhouse.go` 按职责同包拆分为多个内聚文件，保持包名与公开 API 100% 兼容。
+- 升级根 `go.mod` 中 `go.opentelemetry.io/otel*` 至 `v1.47.0`、同步对齐 `tools/go.mod`，并在 `TestSecurityPatchedDependencyVersions` 锁定安全版本门禁。
 
 ### Fixed
 
-- 修复Ownership Runtime既有1个目录gauge和8个错误/撤销/恢复counter被Collector白名单过滤。同时初始化固定Keys的真实目录长度；仅允许9个固定低基数名称，保留动态未知名拒绝、真实零值与不可用缺失的区分；不改变归属、SQL fence、BlockedDue或消息格式。见[验收](docs/codex/OWNERSHIP_METRICS_EXPORT_GAP_2026-11-17.md)。
-
-- 普通Redis SharedKeys将原PEL页中已知候选正文读取合并为有界pipeline，减少调度器逐条网络往返；原W/N、失败退避、顺序、fence/成功ACK与Owned单项reader保持。无新API/配置/格式，真实三进程对照与剩余间隙见[验收](docs/codex/REDIS_SHARED_KEY_SUCCESSOR_GAP_2026-11-17.md)。
-
-- 收短显式IndependentGroups确认控制区，结果等待原FIFO时不持syncExecMu；原执行器短内存保护归还已退出worker的组/槽。原FIFO仅有界合并相邻同store确认，不跨前台或元数据屏障；保留实际事务身份、取消/未知、pending/hook及恢复，无新API/配置/卷格式，普通v1.13.4不变。见[验收](docs/codex/WRITE_BEHIND_CONFIRMATION_CONVOY_2026-11-16.md)。
-
-- 普通UseWriteBehind在已验证且身份/版本/实际编码未变时，免除currentSyncItems和本地确认的重复完整业务编解码；首次target仍取得真实T，原CAS、可靠提交、pending/hook及codec回退保持，无新API/配置/卷格式。后台分配下降与Save P99波动分别报告，见[验收及升级](docs/codex/PLAIN_WRITE_BEHIND_CONFIRMATION_2026-11-16.md)。
-
-- 减少独立组write-behind实际target在途组的重复queue Seek、普通SharedKeys头完成后的尾PEL正文重取、固定/动态Owned纯观测的重复分类；有限身份提示不保存payload，执行前仍取原件并保留fence/成功ACK。无新API、配置或卷格式，锁专项WIP未发布，Save P99未证明改善。详见[本轮验收和升级](docs/codex/RELIABLE_PENDING_SCAN_FIX_2026-11-16.md)。
-
-- 修复Badger回收memtable中途硬杀遗留0字节.mem导致首次重开报`Create a new file`：Core Unix可写打开入口在同目录flock下仅回收真正空技术WAL，非空数据/可靠刷盘/原锁/卷格式不变，无依赖升级。只读、绕锁及尚未实现该锁适配的平台不自动处理。详见[恢复专项](docs/codex/BADGER_EMPTY_MEMTABLE_RECOVERY_2026-11-16.md)。
-
-- 修复v1.13.0显式独立组手动等待者遗漏新Save/应用确认通知：复用原triggerSync，同时唤醒自动worker与代际等待者。原选批前捕获代际，防止选批结束到等待之间丢通知；无新API、预算或格式变化。
-
-- 修复普通Redis SharedKeys会话重复读取已知PEL正文的放大；ID元数据合计不超过原window，原PEL分页/顺序/fence/ACK保持。生命周期acquire与standby可恢复超时复用原轮次余量补读容量，不放宽stale或硬限。见[验收和角色升级](docs/codex/REDIS_PENDING_CAPACITY_BUDGET_2026-11-14.md)。
-
-- 修复内置生命周期owner完整Inspect超时未独立刷新容量的路径缺口：仅可恢复超时且原整轮有余量时补一次轻量读取；完整错误/计数、回收门禁、4s示例新鲜度和hard容量保持。增加原entry固定原因诊断、9项低基数counter和限频状态日志，无新API/配置/持久格式。见[验收与边界](docs/codex/LIFECYCLE_OWNER_CAPACITY_REFRESH_2026-11-13.md)。
-
-- 修复 Outbox 在健康满批持续时失败 OrderingKey 的重试饥饿；沿既有 Interval 恢复资格，Notify 同窗口最多提前一次，失败屏障集合有界。保留 earliest-first、发布后确认、同 key 前序及 at-least-once；无新增 API、配置、依赖或卷格式。详见[验证及背压边界](docs/codex/OUTBOX_RETRY_FAIRNESS_2026-11-12.md)。
-
-- 有界ReliableWriteStore对同事务新wrapper保守复用独立快照，字节核验后免除重复完整回读/解码；原双JSON规范指纹、ID、失败原件与事务恢复保持。无需新配置，详见[验证](docs/codex/WRITE_BEHIND_TRANSACTION_SNAPSHOT_REUSE_2026-11-11.md).
-
-- 隔离一轮旧Unknown与新target错误，按ID/版本/指纹/target attempt/BatchID核验原错误归属；仅已提交Unknown可保留，旧证明不能用于新attempt或新版本。详见[验收与升级](docs/codex/WRITE_BEHIND_DEFERRED_CAUSE_2026-11-04.md)。
-
-### Security
-
-- 展示编号不改变服务端认证 UID、Casdoor 在线校验、撤销、WS 或秘密 Claim 加密身份；Manage/ServerManage 禁止设置。启用前先升级全部验证端，不能与旧验证端混用，详见 `docs/codex/TOKEN_DISPLAY_UID_2026-11-04.md`。
-- 不序列化任意error，不从错误文字反造结果，不输出payload/身份/凭据或改变SQL事实；不提前确认或扩大重试预算。
+- 收口 `service/manage/view.go` 外键推断规则：可空标量指针（如 `*string`、`*int`、`*bool`）按普通字段渲染，普通无 `<Field>ID` 且无关联标签的结构体静默跳过不再误刷外键错误日志；仅显式声明关联标签却缺失字段时记录错误并返回空外键配置。
+- 恢复并对齐 `.github/workflows/ci.yml`（覆盖全部 `CI_QUALITY_GATE_MATRIX.md` `required/*` 门禁）与 `.github/workflows/ci-scheduled.yml`。
 
 ## [v1.18.1] - 2026-11-28
 
@@ -129,20 +88,20 @@
 ## [v1.16.0] - 2026-11-23
 
 - 新增显式ServiceContext.SubscribeSharedKeyBatchEvent及可选Provider批量合同：原SharedKeys组内取同键已就绪连续前缀，最多MaxBatch、不等凑批，复用原N/W、key token、续约、PEL恢复及全部成功后的fenced ACK。
-- 保持原单条入口与Options可比较性；不同类型/重叠处理器保序，MaxBatch为上限。Redis支持，缺能力/自动DLQ组合明确拒绝，原策略不静默降级。无新配置、消息或组持久格式；停稳原回调后启用，原ID幂等及旧/新进程滚动边界见[正式指南与证据](docs/codex/SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)。
+- 保持原单条入口与Options可比较性；不同类型/重叠处理器保序，MaxBatch为上限。Redis支持，缺能力/自动DLQ组合明确拒绝，原策略不静默降级。无新配置、消息或组持久格式；停稳原回调后启用，原ID幂等及旧/新进程滚动边界见[正式指南与证据](docs/codex/archive/SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)。
 - 真Redis/MySQL与正式旧模块独立PID接管、回归及差轮分别记录，事务减少不等于P99或消费方容量通过；未操作Bitzoom/Full-E4。
 
 ## [v1.15.0] - 2026-11-18
 
 - 新增显式Options.GroupWork、实例共用GroupWorkBudget及ServiceContext.NewOwnedWorkBudget；同租约内独立SQL组真实完成后推进后继，不等无关慢组，保留同组前序、有限身份/固定worker和真实退出。
 - 新增显式SharedFenceTransaction/CheckFenceShared共享锁定当前读；原Step、排他Check/Activate及Ready/恢复/续租/SQL幂等保持。无新配置、Manifest/卷/消息格式；启用需要应用原模型回调及SQL适配。
-- 真实Redis/MySQL、普通/race、独立PID原schema/SIGKILL、例11固定/动态/保全迁移/mTLS/双Gateway WS通过。原生三轮8s对照新P99仍514–611ms，首次探索FAIL保留，不宣称消费方功能或容量通过。[接入与验收](docs/codex/OWNERSHIP_SQL_INDEPENDENT_GROUPS_2026-11-18.md)。
+- 真实Redis/MySQL、普通/race、独立PID原schema/SIGKILL、例11固定/动态/保全迁移/mTLS/双Gateway WS通过。原生三轮8s对照新P99仍514–611ms，首次探索FAIL保留，不宣称消费方功能或容量通过。[接入与验收](docs/codex/archive/OWNERSHIP_SQL_INDEPENDENT_GROUPS_2026-11-18.md)。
 
 ## [v1.14.1] - 2026-11-17
 
 ### Fixed
 
-- 将Ownership快照已提供的directory_keys及8个目录错误/撤销/恢复counter加入原Collector固定白名单，恢复原有低基数观测链，并补正固定Keys目录长度初始化；类型、单位、已知零与未知缺失边界保留，动态名不放行。无新API、配置、依赖或持久格式，不变更归属或业务调度。升级与验证见[专项报告](docs/codex/OWNERSHIP_METRICS_EXPORT_GAP_2026-11-17.md)。
+- 将Ownership快照已提供的directory_keys及8个目录错误/撤销/恢复counter加入原Collector固定白名单，恢复原有低基数观测链，并补正固定Keys目录长度初始化；类型、单位、已知零与未知缺失边界保留，动态名不放行。无新API、配置、依赖或持久格式，不变更归属或业务调度。升级与验证见[专项报告](docs/codex/archive/OWNERSHIP_METRICS_EXPORT_GAP_2026-11-17.md)。
 
 ## [v1.14.0] - 2026-11-17
 
@@ -152,7 +111,7 @@
 
 ### Changed
 
-- 解除阻挡后给可执行工作原有 Stall 资格窗口；Step 错误、未知观测、Execution、续租和 SQL fence 保护保持。旧零值与默认JSON、API入口、Manifest指纹、预算及持久格式不变，无需迁移卷、重建消费组或清消息。相关owner须升级并接应用真实分类；旧实例仍按旧停滞语义。见[接入](docs/codex/OWNERSHIP_SQL_TASKS_GUIDE.md)和[真实验收及边界](docs/codex/OWNERSHIP_BLOCKED_DUE_2026-11-17.md)。
+- 解除阻挡后给可执行工作原有 Stall 资格窗口；Step 错误、未知观测、Execution、续租和 SQL fence 保护保持。旧零值与默认JSON、API入口、Manifest指纹、预算及持久格式不变，无需迁移卷、重建消费组或清消息。相关owner须升级并接应用真实分类；旧实例仍按旧停滞语义。见[接入](docs/codex/OWNERSHIP_SQL_TASKS_GUIDE.md)和[真实验收及边界](docs/codex/archive/OWNERSHIP_BLOCKED_DUE_2026-11-17.md)。
 
 ## [v1.13.6] - 2026-11-17
 
@@ -162,7 +121,7 @@
 
 ### Changed
 
-- 真实8候选8→1往返RED/GREEN、三进程多轮、原生2分钟租约SIGKILL恢复与普通/race验证通过。受控网络下后继间隙下降，但仍有竞争/调度成本；1ms回包代理不等于现场idle PING或主窗RTT，不宣称全部现场延迟或容量已解决。详见[精确结果、失败和升级](docs/codex/REDIS_SHARED_KEY_SUCCESSOR_GAP_2026-11-17.md)。
+- 真实8候选8→1往返RED/GREEN、三进程多轮、原生2分钟租约SIGKILL恢复与普通/race验证通过。受控网络下后继间隙下降，但仍有竞争/调度成本；1ms回包代理不等于现场idle PING或主窗RTT，不宣称全部现场延迟或容量已解决。详见[精确结果、失败和升级](docs/codex/archive/REDIS_SHARED_KEY_SUCCESSOR_GAP_2026-11-17.md)。
 
 ## [v1.13.5] - 2026-11-16
 
@@ -172,7 +131,7 @@
 
 ### Changed
 
-- 无新公开 API、配置、依赖或持久格式；普通 v1.13.4 路径和旧有界零值行为保持，已启用独立组者升级即可。确认事务数约减少 80%，但同机受控延迟目标的 Save P99 有回退，不代表前台长尾或消费方容量通过。04 首轮额外启停竞态和恢复请求 500 未在本专项修复，原始失败与后续通过分别保留。详见[验收、兼容和风险](docs/codex/WRITE_BEHIND_CONFIRMATION_CONVOY_2026-11-16.md)。
+- 无新公开 API、配置、依赖或持久格式；普通 v1.13.4 路径和旧有界零值行为保持，已启用独立组者升级即可。确认事务数约减少 80%，但同机受控延迟目标的 Save P99 有回退，不代表前台长尾或消费方容量通过。04 首轮额外启停竞态和恢复请求 500 未在本专项修复，原始失败与后续通过分别保留。详见[验收、兼容和风险](docs/codex/archive/WRITE_BEHIND_CONFIRMATION_CONVOY_2026-11-16.md)。
 
 ## [v1.13.4] - 2026-11-16
 
@@ -183,7 +142,7 @@
 
 ### Changed
 
-- 无新公开API、配置、依赖或卷格式，无需切有界模式或清理原卷。多轮后台分配下降，Save P99仍有差轮；本轮不含锁/Prefix/yield/compaction调整，不代表消费方SQL、端到端或容量已通过。见[实际验收及升级](docs/codex/PLAIN_WRITE_BEHIND_CONFIRMATION_2026-11-16.md)。
+- 无新公开API、配置、依赖或卷格式，无需切有界模式或清理原卷。多轮后台分配下降，Save P99仍有差轮；本轮不含锁/Prefix/yield/compaction调整，不代表消费方SQL、端到端或容量已通过。见[实际验收及升级](docs/codex/archive/PLAIN_WRITE_BEHIND_CONFIRMATION_2026-11-16.md)。
 
 ## [v1.13.3] - 2026-11-16
 
@@ -195,7 +154,7 @@
 
 ### Changed
 
-- 不包含锁专项WIP。真实扫描成本改善与Save P99分开验收，后者未证明改善；消费方功能/UAT/容量为NOT_RUN。详见[验证、资源及升级边界](docs/codex/RELIABLE_PENDING_SCAN_FIX_2026-11-16.md)。
+- 不包含锁专项WIP。真实扫描成本改善与Save P99分开验收，后者未证明改善；消费方功能/UAT/容量为NOT_RUN。详见[验证、资源及升级边界](docs/codex/archive/RELIABLE_PENDING_SCAN_FIX_2026-11-16.md)。
 
 ## [v1.13.2] - 2026-11-16
 
@@ -233,7 +192,7 @@
 
 ### Fixed
 
-- 修复普通Redis SharedKeys会话重复读取已知PEL正文的放大；ID元数据合计不超过原window，原PEL分页/顺序/fence/ACK保持。生命周期acquire与standby可恢复超时复用原轮次余量补读容量，不放宽stale或硬限。见[验收和角色升级](docs/codex/REDIS_PENDING_CAPACITY_BUDGET_2026-11-14.md)。
+- 修复普通Redis SharedKeys会话重复读取已知PEL正文的放大；ID元数据合计不超过原window，原PEL分页/顺序/fence/ACK保持。生命周期acquire与standby可恢复超时复用原轮次余量补读容量，不放宽stale或硬限。见[验收和角色升级](docs/codex/archive/REDIS_PENDING_CAPACITY_BUDGET_2026-11-14.md)。
 
 ### Changed
 
@@ -253,7 +212,7 @@
 
 ### Fixed
 
-- 修复内置生命周期owner完整Inspect超时未独立刷新容量的路径缺口：仅可恢复超时且原整轮有余量时补一次轻量读取；完整错误/计数、回收门禁、4s示例新鲜度和hard容量保持。增加原entry固定原因诊断、9项低基数counter和限频状态日志，无新API/配置/持久格式。见[验收与边界](docs/codex/LIFECYCLE_OWNER_CAPACITY_REFRESH_2026-11-13.md)。
+- 修复内置生命周期owner完整Inspect超时未独立刷新容量的路径缺口：仅可恢复超时且原整轮有余量时补一次轻量读取；完整错误/计数、回收门禁、4s示例新鲜度和hard容量保持。增加原entry固定原因诊断、9项低基数counter和限频状态日志，无新API/配置/持久格式。见[验收与边界](docs/codex/archive/LIFECYCLE_OWNER_CAPACITY_REFRESH_2026-11-13.md)。
 
 ### Changed
 
@@ -263,7 +222,7 @@
 
 ### Fixed
 
-- 修复 Outbox 在健康满批持续时失败 OrderingKey 的重试饥饿；沿既有 Interval 恢复资格，Notify 同窗口最多提前一次，失败屏障集合有界。保留 earliest-first、发布后确认、同 key 前序及 at-least-once；无新增 API、配置、依赖或卷格式。详见[验证及背压边界](docs/codex/OUTBOX_RETRY_FAIRNESS_2026-11-12.md)。
+- 修复 Outbox 在健康满批持续时失败 OrderingKey 的重试饥饿；沿既有 Interval 恢复资格，Notify 同窗口最多提前一次，失败屏障集合有界。保留 earliest-first、发布后确认、同 key 前序及 at-least-once；无新增 API、配置、依赖或卷格式。详见[验证及背压边界](docs/codex/archive/OUTBOX_RETRY_FAIRNESS_2026-11-12.md)。
 
 ### Changed
 
@@ -277,7 +236,17 @@
 
 ### Changed
 
-- 无公开API、配置、依赖或卷格式变化，无需消费方开关；可靠刷盘及FIFO不变。持续窗口收益有范围，排空和部分短窗有回退，详见[完整验证](docs/codex/WRITE_BEHIND_TRANSACTION_SNAPSHOT_REUSE_2026-11-11.md)。Core组件结果不代表消费方UAT或容量。
+- 无公开API、配置、依赖或卷格式变化，无需消费方开关；可靠刷盘及FIFO不变。持续窗口收益有范围，排空和部分短窗有回退，详见[完整验证](docs/codex/archive/WRITE_BEHIND_TRANSACTION_SNAPSHOT_REUSE_2026-11-11.md)。Core组件结果不代表消费方UAT或容量。
+
+## [v1.11.0] - 2026-11-04
+
+### Added
+
+- 普通用户签名前 Hook 可通过可选 `ITokenUIDMutator.SetTokenUID` 设置展示用 JWT `uid`；原始认证身份由保留字段 `auth_identity_uid` 携带，既有接口不变。
+
+### Security
+
+- 展示编号不改变服务端认证 UID、Casdoor 在线校验、撤销、WS 或秘密 Claim 加密身份；Manage/ServerManage 禁止设置。启用前先升级全部验证端，不能与旧验证端混用，详见 `docs/codex/archive/TOKEN_DISPLAY_UID_2026-11-04.md`。
 
 ## [v1.10.0] - 2026-11-04
 
@@ -299,7 +268,7 @@
 
 ### Fixed
 
-- 隔离一轮旧Unknown与新target错误，按ID/版本/指纹/target attempt/BatchID核验原错误归属；仅已提交Unknown可保留，旧证明不能用于新attempt或新版本。详见[验收与升级](docs/codex/WRITE_BEHIND_DEFERRED_CAUSE_2026-11-04.md)。
+- 隔离一轮旧Unknown与新target错误，按ID/版本/指纹/target attempt/BatchID核验原错误归属；仅已提交Unknown可保留，旧证明不能用于新attempt或新版本。详见[验收与升级](docs/codex/archive/WRITE_BEHIND_DEFERRED_CAUSE_2026-11-04.md)。
 
 ### Security
 
@@ -325,7 +294,7 @@
 
 ### Fixed
 
-- 有界终态首次导入在组标记已经不存在时免除跨块重复空组Seek和删除墓碑；点读属于当前事务最终写集，有标记仍保留精确范围核验，不弱化顺序、未解决原件、冲突/回滚和恢复保护。详见[修复记录](docs/codex/WRITE_BEHIND_EMPTY_GROUP_MIGRATION_2026-11-03.md)。
+- 有界终态首次导入在组标记已经不存在时免除跨块重复空组Seek和删除墓碑；点读属于当前事务最终写集，有标记仍保留精确范围核验，不弱化顺序、未解决原件、冲突/回滚和恢复保护。详见[修复记录](docs/codex/archive/WRITE_BEHIND_EMPTY_GROUP_MIGRATION_2026-11-03.md)。
 
 ### Security
 
@@ -365,7 +334,7 @@
 
 - Gateway引用心跳改用既有服务级同步转发器注册表，启动期取得MQ句柄；关闭取消并等待实际刷新及worker退出后才关闭引用租约，已关闭运行时不能复活引用。
 - RegisterOwnedKey/CallServiceOwned和内部Resolver读取使用原生命周期锁快照，停止后新调用明确失败，锁不跨外部操作；未知副作用不自动重试。
-- 真实进程验收核对实际退出错误及退出race日志，不再忽略业务断言完成后的清理失败。保留原mTLS、用户隔离、归属fence与WS恢复合同，无新生产API、配置或持久格式。详见[修复记录](docs/codex/OWNERSHIP_WS_SHUTDOWN_RACE_2026-11-02.md)。
+- 真实进程验收核对实际退出错误及退出race日志，不再忽略业务断言完成后的清理失败。保留原mTLS、用户隔离、归属fence与WS恢复合同，无新生产API、配置或持久格式。详见[修复记录](docs/codex/archive/OWNERSHIP_WS_SHUTDOWN_RACE_2026-11-02.md)。
 
 ## [v1.8.0] - 2026-11-02
 
@@ -388,7 +357,7 @@
 
 ### Security
 
-- 菜单快照仅接受认证服务身份且核对 SourceService/TargetService，不注册 HTTP 路由、不读取业务数据或配置；保留所有既有 ServerManage 拒绝与WS边界。真实双进程 mTLS、无证书/伪造来源拒绝及重启后菜单读取见 [修复记录](docs/codex/INTERNAL_MENU_SNAPSHOT_FIX_2026-11-02.md)。
+- 菜单快照仅接受认证服务身份且核对 SourceService/TargetService，不注册 HTTP 路由、不读取业务数据或配置；保留所有既有 ServerManage 拒绝与WS边界。真实双进程 mTLS、无证书/伪造来源拒绝及重启后菜单读取见 [修复记录](docs/codex/archive/INTERNAL_MENU_SNAPSHOT_FIX_2026-11-02.md)。
 
 ## [v1.7.0] - 2026-11-01
 
@@ -399,7 +368,7 @@
 
 ### Changed
 
-- 统计执行下沉到持久化层；未知驱动不再按 MySQL 执行，显式方言与实际连接不一致时报错。SQLite 周桶统一 ISO 周年，例如 2021-01-01 从 2021-W00 变为 2020-W53，需核对历史报表与快照。MySQL ManageStore 连接最大生命周期从不限变为30分钟；这些共享行为变化在未启用 PostgreSQL 时也生效。迁移说明见 [v1.7.0 发布说明](docs/codex/RELEASE_V1_7_0_2026-11-01.md)。
+- 统计执行下沉到持久化层；未知驱动不再按 MySQL 执行，显式方言与实际连接不一致时报错。SQLite 周桶统一 ISO 周年，例如 2021-01-01 从 2021-W00 变为 2020-W53，需核对历史报表与快照。MySQL ManageStore 连接最大生命周期从不限变为30分钟；这些共享行为变化在未启用 PostgreSQL 时也生效。迁移说明见 [v1.7.0 发布说明](docs/codex/archive/RELEASE_V1_7_0_2026-11-01.md)。
 
 ### Deprecated
 
@@ -421,47 +390,47 @@
 
 ### Fixed
 
-- 修正有界write-behind后台选批的target/group/具体queue底层范围；复用绑定既有mode提交版本的target范围结果，绑定前完成冷核验。同轮选中快照在BatchID就绪后只写一次，不变cursor不重复写；保留原FIFO、事务核验、有限预算、失败屏障及v1.6.3空组修复。详见[修复与证据](docs/codex/WRITE_BEHIND_SELECTION_CONTENTION_2026-10-31.md)。
+- 修正有界write-behind后台选批的target/group/具体queue底层范围；复用绑定既有mode提交版本的target范围结果，绑定前完成冷核验。同轮选中快照在BatchID就绪后只写一次，不变cursor不重复写；保留原FIFO、事务核验、有限预算、失败屏障及v1.6.3空组修复。详见[修复与证据](docs/codex/archive/WRITE_BEHIND_SELECTION_CONTENTION_2026-10-31.md)。
 
 ### Changed
 
-- 更新权威skill、正式指南和04/07说明；API/配置/格式/StoreID/policy不变，无新开关或卷迁移。选批工作下降，但整体Save P99没有一致改善；Mac异常轮及既有Badger恢复FAIL全部保留，不宣称全面性能验收。升级、回退与NOT_RUN见[发布说明](docs/codex/RELEASE_V1_6_4_2026-10-31.md)。
+- 更新权威skill、正式指南和04/07说明；API/配置/格式/StoreID/policy不变，无新开关或卷迁移。选批工作下降，但整体Save P99没有一致改善；Mac异常轮及既有Badger恢复FAIL全部保留，不宣称全面性能验收。升级、回退与NOT_RUN见[发布说明](docs/codex/archive/RELEASE_V1_6_4_2026-10-31.md)。
 
 ## [v1.6.3] - 2026-10-31
 
 ### Fixed
 
-- 修复有界 write-behind 前台 Ready 版本替换中的重复空组核验：比较旧新实际组身份，同组补新跳过临时空组核验；跨组在每个实际 Badger 事务最终写集上去重，并用底层 IteratorOptions.Prefix 限定目标组。回滚及过大事务拆分不共享收集集合，保留原件、历史、版本与顺序保护。详见[修复与证据](docs/codex/WRITE_BEHIND_DISPOSITION_GROUP_FIX_2026-10-31.md)。
+- 修复有界 write-behind 前台 Ready 版本替换中的重复空组核验：比较旧新实际组身份，同组补新跳过临时空组核验；跨组在每个实际 Badger 事务最终写集上去重，并用底层 IteratorOptions.Prefix 限定目标组。回滚及过大事务拆分不共享收集集合，保留原件、历史、版本与顺序保护。详见[修复与证据](docs/codex/archive/WRITE_BEHIND_DISPOSITION_GROUP_FIX_2026-10-31.md)。
 
 ### Changed
 
-- 更新权威 skill、Badger 参数验证边界及07可选2P资源配置；不改变生产默认、公共API、policy或卷格式，无需应用新增配置。历史场景P99改善不代表所有负载提速；分散跨组负载的取舍、既有偶发恢复失败及消费方升级边界见[发布说明](docs/codex/RELEASE_V1_6_3_2026-10-31.md)。
+- 更新权威 skill、Badger 参数验证边界及07可选2P资源配置；不改变生产默认、公共API、policy或卷格式，无需应用新增配置。历史场景P99改善不代表所有负载提速；分散跨组负载的取舍、既有偶发恢复失败及消费方升级边界见[发布说明](docs/codex/archive/RELEASE_V1_6_3_2026-10-31.md)。
 
 ## [v1.6.2] - 2026-10-31
 
 ### Fixed
 
-- 修复有界write-behind后台逐条确认放大可靠本地提交并争用前台的路径：按条数/编码预算分块、实际过大二分，真实提交后才计数/清理；有界ReliableWriteStore复用既有FIFO，确认量子固定8项（直接PrefixedBadgerDB最多32项），瞬时空闲不放大块，组索引维护复用无value预取迭代器；满队列Close唤醒未接收前台，已接受请求继续等待真实提交。保留原版本/指纹、未知结果、有限预算、组屏障、回收及原卷恢复。详见[实施与证据](docs/codex/WRITE_BEHIND_BATCH_CONFIRMATION_2026-10-31.md)。
+- 修复有界write-behind后台逐条确认放大可靠本地提交并争用前台的路径：按条数/编码预算分块、实际过大二分，真实提交后才计数/清理；有界ReliableWriteStore复用既有FIFO，确认量子固定8项（直接PrefixedBadgerDB最多32项），瞬时空闲不放大块，组索引维护复用无value预取迭代器；满队列Close唤醒未接收前台，已接受请求继续等待真实提交。保留原版本/指纹、未知结果、有限预算、组屏障、回收及原卷恢复。详见[实施与证据](docs/codex/archive/WRITE_BEHIND_BATCH_CONFIRMATION_2026-10-31.md)。
 
 ### Changed
 
-- 有界store自动复用既有FIFO本地提交面，并增加只读事务/等待观测；无需新增配置，不改持久格式。持续P99仍72–76ms，性能未完全验收；升级、回退及NOT_RUN见[发布说明](docs/codex/RELEASE_V1_6_2_2026-10-31.md)。
+- 有界store自动复用既有FIFO本地提交面，并增加只读事务/等待观测；无需新增配置，不改持久格式。持续P99仍72–76ms，性能未完全验收；升级、回退及NOT_RUN见[发布说明](docs/codex/archive/RELEASE_V1_6_2_2026-10-31.md)。
 
 ## [v1.6.1] - 2026-10-30
 
 ### Fixed
 
-- 修复有界 write-behind 的 target 成功及应用显式 Confirm 在本地确认提交后遗漏 `IsSyncAfterDelete` 异步清理；复用原版本保护，保留 false、新版本 pending、非成功处置及完整失败历史。内存清理队列的关闭/重启边界不变，旧版已确认残留不会因升级自动回收。详见[修复与验收](docs/codex/WRITE_BEHIND_LOCAL_CLEANUP_2026-10-30.md)。
+- 修复有界 write-behind 的 target 成功及应用显式 Confirm 在本地确认提交后遗漏 `IsSyncAfterDelete` 异步清理；复用原版本保护，保留 false、新版本 pending、非成功处置及完整失败历史。内存清理队列的关闭/重启边界不变，旧版已确认残留不会因升级自动回收。详见[修复与验收](docs/codex/archive/WRITE_BEHIND_LOCAL_CLEANUP_2026-10-30.md)。
 
 ### Changed
 
-- 有界模式现在与普通模式一致，在真实本地成功确认后调用既有删除 hook；返回 true 才回收原版本。无需新 API 或配置，存量残留与关闭/重启边界见[发布说明](docs/codex/RELEASE_V1_6_1_2026-10-30.md)。
+- 有界模式现在与普通模式一致，在真实本地成功确认后调用既有删除 hook；返回 true 才回收原版本。无需新 API 或配置，存量残留与关闭/重启边界见[发布说明](docs/codex/archive/RELEASE_V1_6_1_2026-10-30.md)。
 
 ## [v1.6.0] - 2026-10-26
 
 ### Added
 
-- EventBridge显式可选`Subscription.BrokerOnly`：仅经正式外部可靠MQ入站消费，包括同服务Source；默认false保留旧本地与外部交付。新增可靠入站/同Stream接线校验，更新skill、示例10及[接入与验收](docs/codex/EVENT_BROKER_ONLY_DELIVERY_2026-10-26.md)。
+- EventBridge显式可选`Subscription.BrokerOnly`：仅经正式外部可靠MQ入站消费，包括同服务Source；默认false保留旧本地与外部交付。新增可靠入站/同Stream接线校验，更新skill、示例10及[接入与验收](docs/codex/archive/EVENT_BROKER_ONLY_DELIVERY_2026-10-26.md)。
 
 ### Fixed
 
@@ -469,13 +438,13 @@
 
 ### Changed
 
-- BrokerOnly须显式启用并验证可靠外部接线；零值及旧订阅保持原交付。取消后迟到成功不ACK，Close等待在途可靠handler；迁移及NOT_RUN见[发布说明](docs/codex/RELEASE_V1_6_0_2026-10-26.md)。
+- BrokerOnly须显式启用并验证可靠外部接线；零值及旧订阅保持原交付。取消后迟到成功不ACK，Close等待在途可靠handler；迁移及NOT_RUN见[发布说明](docs/codex/archive/RELEASE_V1_6_0_2026-10-26.md)。
 
 ## [v1.5.0] - 2026-10-23
 
 ### Added
 
-- 显式write-behind有界失败处置：有限target/handler预算、稳定原版本快照与批次范围、应用结果确认/暂停/独立持久接管、组首有界轮转和原身份Release。原UseWriteBehind/零配置不变；新增07应用接管示例与真实ServiceContext资源链、独立进程硬杀/回执丢失/race验收。详见[正式合同](docs/codex/WRITE_BEHIND_FAILURE_DISPOSITION_GUIDE.md)和[发布验收](docs/codex/RELEASE_V1_5_0_2026-10-23.md)。
+- 显式write-behind有界失败处置：有限target/handler预算、稳定原版本快照与批次范围、应用结果确认/暂停/独立持久接管、组首有界轮转和原身份Release。原UseWriteBehind/零配置不变；新增07应用接管示例与真实ServiceContext资源链、独立进程硬杀/回执丢失/race验收。详见[正式合同](docs/codex/WRITE_BEHIND_FAILURE_DISPOSITION_GUIDE.md)和[发布验收](docs/codex/archive/RELEASE_V1_5_0_2026-10-23.md)。
 
 ### Changed
 
@@ -489,13 +458,13 @@
 
 ### Fixed
 
-- 修复自适应 write-behind 部分成功仍触发全 store 失败退避：按真实本地确认进展继续 drain，零确认仍指数退避；保留原错误与失败 pending。同轮 `Failures` 与 `SyncedItems` 可同时增长，`LastSuccessAt` 保持无错误且有确认的语义；轮次日志区分进展和零进展。未更改配置、确认事务或存储格式，失败占满索引前缀窗口的队头边界仍保留。详见[修复与验收](docs/codex/WRITE_BEHIND_PARTIAL_PROGRESS_2026-10-23.md)。
+- 修复自适应 write-behind 部分成功仍触发全 store 失败退避：按真实本地确认进展继续 drain，零确认仍指数退避；保留原错误与失败 pending。同轮 `Failures` 与 `SyncedItems` 可同时增长，`LastSuccessAt` 保持无错误且有确认的语义；轮次日志区分进展和零进展。未更改配置、确认事务或存储格式，失败占满索引前缀窗口的队头边界仍保留。详见[修复与验收](docs/codex/archive/WRITE_BEHIND_PARTIAL_PROGRESS_2026-10-23.md)。
 
 ## [v1.4.7] - 2026-10-22
 
 ### Fixed
 
-- 修复v1.4.6普通Public/Private WS被可选归属处理器截断：同服务可信mTLS、SourceService及节点检查后回到已注册正式中继，实际更新对等索引和投递。归属WS保持Ready owner与引用恢复；新增真实双Gateway/mTLS/WS共存回归。详见[升级与验收](docs/codex/RELEASE_V1_4_7_2026-10-22.md)。
+- 修复v1.4.6普通Public/Private WS被可选归属处理器截断：同服务可信mTLS、SourceService及节点检查后回到已注册正式中继，实际更新对等索引和投递。归属WS保持Ready owner与引用恢复；新增真实双Gateway/mTLS/WS共存回归。详见[升级与验收](docs/codex/archive/RELEASE_V1_4_7_2026-10-22.md)。
 
 ### Security
 
@@ -505,7 +474,7 @@
 
 ### Added
 
-- 显式跨主题持续归属：OwnedSubscription、正epoch/实例会话凭据、应用SQL事务fence、真实多输入批次、有限待办与确认进度、Ready owner精确查询/控制及现有WS会话引用恢复。增加示例11的两处理进程、两Gateway、MySQL/mTLS/真实WS验收，更新权威skill和能力矩阵。详见[发布验收](docs/codex/RELEASE_V1_4_6_2026-10-21.md)。
+- 显式跨主题持续归属：OwnedSubscription、正epoch/实例会话凭据、应用SQL事务fence、真实多输入批次、有限待办与确认进度、Ready owner精确查询/控制及现有WS会话引用恢复。增加示例11的两处理进程、两Gateway、MySQL/mTLS/真实WS验收，更新权威skill和能力矩阵。详见[发布验收](docs/codex/archive/RELEASE_V1_4_6_2026-10-21.md)。
 
 ### Changed
 
@@ -523,7 +492,7 @@
 
 ### Added
 
-- Redis Streams 加性连接预算 CommandPoolSize/BlockingReadPoolSize 与 WithConfig 构造器，默认command8/blocking16；真实双池低基数观测及CPU1/2、正式EventBridge链回归。详见[发布与验收](docs/codex/RELEASE_V1_4_5_2026-10-20.md)。
+- Redis Streams 加性连接预算 CommandPoolSize/BlockingReadPoolSize 与 WithConfig 构造器，默认command8/blocking16；真实双池低基数观测及CPU1/2、正式EventBridge链回归。详见[发布与验收](docs/codex/archive/RELEASE_V1_4_5_2026-10-20.md)。
 
 ### Changed
 
@@ -554,7 +523,7 @@
 
 ### Changed
 
-- 显式共享模式和有效预取预算按组持久冻结；激活前需维护窗口停旧消费者并确认实际 handler 退出，禁止旧新混跑或在线 Provider 切换；不删历史、PEL、组或重置游标。迁移说明见 [v1.4.4 发布说明](docs/codex/RELEASE_V1_4_4_2026-10-20.md)。
+- 显式共享模式和有效预取预算按组持久冻结；激活前需维护窗口停旧消费者并确认实际 handler 退出，禁止旧新混跑或在线 Provider 切换；不删历史、PEL、组或重置游标。迁移说明见 [v1.4.4 发布说明](docs/codex/archive/RELEASE_V1_4_4_2026-10-20.md)。
 - 独立记录 capacity reached 的 retained 容量判定及真实两组回收验证；现场根因证据不足仍未确认，不扩大容量或削弱安全回收。同步能力矩阵及权威 skill。
 
 ### Fixed
@@ -565,7 +534,7 @@
 
 ### Security
 
-- `kin-openapi v0.144.0 → v0.149.0`，间接依赖 `jsonschema/v6 v6.0.2 → v6.0.3`。覆盖响应头 content 空指针、OAS 3.1 非有限 YAML 数值、递归组合 schema、缺失 array items 和编码路径鉴权错配五项上游公告；新增实际 RED→GREEN 回归并纳入 `security` 门禁。Core 标准运行链不接入该依赖的请求/响应过滤中间件，本次不改变 Core 的认证域、公开 API 或 Redis 行为。升级及验证边界见 [v1.4.3 发布说明](docs/codex/RELEASE_V1_4_3_2026-10-20.md)。
+- `kin-openapi v0.144.0 → v0.149.0`，间接依赖 `jsonschema/v6 v6.0.2 → v6.0.3`。覆盖响应头 content 空指针、OAS 3.1 非有限 YAML 数值、递归组合 schema、缺失 array items 和编码路径鉴权错配五项上游公告；新增实际 RED→GREEN 回归并纳入 `security` 门禁。Core 标准运行链不接入该依赖的请求/响应过滤中间件，本次不改变 Core 的认证域、公开 API 或 Redis 行为。升级及验证边界见 [v1.4.3 发布说明](docs/codex/archive/RELEASE_V1_4_3_2026-10-20.md)。
 
 ## [v1.4.2] - 2026-10-20
 
@@ -580,19 +549,19 @@
 
 ### Security
 
-- owner 校验与 Redis 分 key 读取/认领、可靠 ACK/DLQ 分别原子执行；旧 handler 不得重新抢占已丢失租约后 ACK。可靠 handler 必须返回成功后由 provider 确认，原来手动提前调用 `Message.Ack` 的代码需移除该调用。升级边界与未验证项见 [v1.4.2 发布说明](docs/codex/RELEASE_V1_4_2_2026-10-20.md)及[完整修复验收](docs/codex/REDIS_RELIABLE_CROSS_WINDOW_FIX_2026-10-20.md)。
+- owner 校验与 Redis 分 key 读取/认领、可靠 ACK/DLQ 分别原子执行；旧 handler 不得重新抢占已丢失租约后 ACK。可靠 handler 必须返回成功后由 provider 确认，原来手动提前调用 `Message.Ack` 的代码需移除该调用。升级边界与未验证项见 [v1.4.2 发布说明](docs/codex/archive/RELEASE_V1_4_2_2026-10-20.md)及[完整修复验收](docs/codex/archive/REDIS_RELIABLE_CROSS_WINDOW_FIX_2026-10-20.md)。
 
 ## [v1.4.1] - 2026-10-20
 
 ### Fixed
 
-- 补齐 v1.4.0 因全局 `*.json` 忽略规则漏提交的内嵌前端 mock 数据文件，使发布包内容与 `build-info.json` 的产物指纹一致；增加 dist JSON 的忽略例外。未修改前端源码、Go 源码、依赖或业务行为。推荐消费方使用 v1.4.1，说明见[补丁记录](docs/codex/RELEASE_V1_4_1_2026-10-20.md)。
+- 补齐 v1.4.0 因全局 `*.json` 忽略规则漏提交的内嵌前端 mock 数据文件，使发布包内容与 `build-info.json` 的产物指纹一致；增加 dist JSON 的忽略例外。未修改前端源码、Go 源码、依赖或业务行为。推荐消费方使用 v1.4.1，说明见[补丁记录](docs/codex/archive/RELEASE_V1_4_1_2026-10-20.md)。
 
 ## [v1.4.0] - 2026-10-20
 
 本节仅列相对 `v1.3.0` 的改动。消费方必须先阅读[从 v1.3.0 升级](docs/codex/UPGRADE_FROM_V1_3.md)，尤其是 MQ 缺省、Badger 数据与错误身份、MySQL 池和可选 stable 迁移。
 
-07 启动窗口首单 500 已在 `7b5795b` 修复；固定源码全仓回归与变更范围 race 通过，结果和保留限制见[发布记录](docs/codex/RELEASE_V1_4_0_2026-10-20.md)。Core 使用已提交的内嵌前端产物，普通 Go 构建和运行无需获取前端子模块源码。
+07 启动窗口首单 500 已在 `7b5795b` 修复；固定源码全仓回归与变更范围 race 通过，结果和保留限制见[发布记录](docs/codex/archive/RELEASE_V1_4_0_2026-10-20.md)。Core 使用已提交的内嵌前端产物，普通 Go 构建和运行无需获取前端子模块源码。
 
 ### Added
 
@@ -773,7 +742,7 @@
 - 可选 Outbox 批量确认：同 key 逐条发布，成功前缀一次事务确认；旧 store 继续逐条确认。缺失/无效记录 fail closed，确认失败允许 EventID 幂等重试。
 - Write-behind 显式自适应 Group Commit：数量门槛或收集期限触发，成功积压连续排空，失败有界退避；新增配置全零兼容旧行为，无需清空 pending。
 - 同步更新权威 AI skill、兼容矩阵、设计与验证文档。未改业务 MQ 生命周期及后台产物。
-- 迁移和测试边界见 `docs/codex/OUTBOX_BATCH_CONFIRMATION_REVIEW.md`；低流量缩短等待可能增加事务数，不承诺 fsync 普遍下降。
+- 迁移和测试边界见 `docs/codex/archive/OUTBOX_BATCH_CONFIRMATION_REVIEW.md`；低流量缩短等待可能增加事务数，不承诺 fsync 普遍下降。
 
 [Unreleased]: https://github.com/digitalwayhk/core/compare/v1.4.7...HEAD
 [v1.4.5]: https://github.com/digitalwayhk/core/compare/v1.4.4...v1.4.5

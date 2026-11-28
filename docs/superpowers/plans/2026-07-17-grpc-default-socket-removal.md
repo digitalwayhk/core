@@ -67,7 +67,7 @@
 - `examples/integration/grpc_tls.go`：通用测试 CA 与服务证书生成器。
 - `examples/06-shop-microservices/deploy/certs/README.md`：生产证书/服务网格注入说明，不存放私钥。
 - `docs/codex/GRPC_TRANSPORT_MIGRATION.md`：消费方迁移表与运维指南。
-- `docs/codex/GRPC_SOCKET_REMOVAL_REVIEW_PROMPT.md`：最终外部只读审查提示词。
+- `docs/codex/archive/GRPC_SOCKET_REMOVAL_REVIEW_PROMPT.md`：最终外部只读审查提示词。
 
 ### 重点修改
 
@@ -758,7 +758,7 @@ rtk git commit -m "refactor: remove custom socket transport"
 
 **Files:**
 - Create: `docs/codex/GRPC_TRANSPORT_MIGRATION.md`
-- Modify: `docs/codex/GO_ZERO_REUSE_AUDIT.md`
+- Modify: `docs/codex/archive/GO_ZERO_REUSE_AUDIT.md`
 - Modify: `docs/codex/CONFIG_RUNTIME_CAPABILITY_MATRIX.md`
 - Modify: `docs/codex/API_COMPATIBILITY_SURFACE.md`
 - Modify: `docs/codex/DEPRECATION_REGISTER.md`
@@ -814,7 +814,7 @@ rtk git commit -m "docs: publish grpc transport migration"
 ### Task 10: 全量验收、消费方只读核验和外部审查交接
 
 **Files:**
-- Create: `docs/codex/GRPC_SOCKET_REMOVAL_REVIEW_PROMPT.md`
+- Create: `docs/codex/archive/GRPC_SOCKET_REMOVAL_REVIEW_PROMPT.md`
 - Modify only if evidence requires: `docs/codex/CONSUMER_COMPATIBILITY_MATRIX.md`
 
 - [x] **Step 1: 运行 Core 全量门禁**
@@ -858,7 +858,7 @@ rtk go test ./... -run 'Config|Service' -count=1
 - [x] **Step 5: 最终提交**
 
 ```bash
-rtk git add docs/codex/GRPC_SOCKET_REMOVAL_REVIEW_PROMPT.md docs/codex/CONSUMER_COMPATIBILITY_MATRIX.md
+rtk git add docs/codex/archive/GRPC_SOCKET_REMOVAL_REVIEW_PROMPT.md docs/codex/CONSUMER_COMPATIBILITY_MATRIX.md
 rtk git commit -m "test: record grpc transport acceptance"
 ```
 

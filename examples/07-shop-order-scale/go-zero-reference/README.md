@@ -54,18 +54,18 @@ go list -deps ./examples/07-shop-order-scale/go-zero-reference/main
 
 真实事务回滚测试还需显式 `CORE_REFERENCE_TEST_MYSQL=1` 和 `SHOP_ORDER_REMOTE_MYSQL_*` 指向已准备的独占 schema。测试会插入自己的记录，不清理或删除其他记录。
 
-首次烟测7,000个确认请求全部逐键匹配，仅作为闭环证据。正式对照结果见 [对照报告](../../../docs/codex/GO_ZERO_ORDER_COMPARISON_2026-10-18.md)。
+首次烟测7,000个确认请求全部逐键匹配，仅作为闭环证据。正式对照结果见 [对照报告](../../../docs/codex/archive/GO_ZERO_ORDER_COMPARISON_2026-10-18.md)。
 
 修正恢复逻辑后的原生600秒复验中，680649个确认请求全部匹配，停载约128.05秒后各层排空；失败率、发送器丢弃和排空时长仍未达到容量门槛。完整运行与恢复通过不代表2000/s容量通过，版本和原始失败记录均在报告中单列。
 
-后续[v1.10.2与v1.10.3版本对照](../../../docs/codex/GO_ZERO_VERSION_COMPARISON_2026-10-18.md)中，两版长窗都未达容量目标，并出现负数pending；新版还有已在远端汇合的无索引本地残留。当时使用独立modfile，未改变仓库默认依赖。异常产生的现场因果仍为NOT_REPRODUCED，不能把一次成功排空当成稳定性保证。
+后续[v1.10.2与v1.10.3版本对照](../../../docs/codex/archive/GO_ZERO_VERSION_COMPARISON_2026-10-18.md)中，两版长窗都未达容量目标，并出现负数pending；新版还有已在远端汇合的无索引本地残留。当时使用独立modfile，未改变仓库默认依赖。异常产生的现场因果仍为NOT_REPRODUCED，不能把一次成功排空当成稳定性保证。
 
-当前修复分支已独立适配Badger v4.9.6、升级go-zero v1.10.3，并增加负数准入拒绝、有界本地列表及历史无索引事实的安全恢复：只有匹配的远端完整订单和持久Outbox意图均存在，才允许按原字节CAS清理本地残留；无证明或内容冲突时保留并报错。真实SQL提交/本地确认前、发布/标记前的SIGKILL恢复及最终全框架回归通过，见[执行记录](../../../docs/codex/ORDER_QUEUE_EXECUTION_2026-10-19.md)。这些结果不能代替现场异常归因或长窗容量。
+当前修复分支已独立适配Badger v4.9.6、升级go-zero v1.10.3，并增加负数准入拒绝、有界本地列表及历史无索引事实的安全恢复：只有匹配的远端完整订单和持久Outbox意图均存在，才允许按原字节CAS清理本地残留；无证明或内容冲突时保留并报错。真实SQL提交/本地确认前、发布/标记前的SIGKILL恢复及最终全框架回归通过，见[执行记录](../../../docs/codex/archive/ORDER_QUEUE_EXECUTION_2026-10-19.md)。这些结果不能代替现场异常归因或长窗容量。
 
-原生对照与Core示例都显式使用utf8mb4驱动插值，GORM PrepareStmt仍false，不通过Core封装访问SQL。参数引号、反斜线、Unicode、NUL、二进制、NULL、精确金额及真实写事务回滚另有专项；协议减少与容量通过分别记录，见[本轮性能结果](../../../docs/codex/ORDER_QUEUE_PERFORMANCE_2026-10-19.md)。
+原生对照与Core示例都显式使用utf8mb4驱动插值，GORM PrepareStmt仍false，不通过Core封装访问SQL。参数引号、反斜线、Unicode、NUL、二进制、NULL、精确金额及真实写事务回滚另有专项；协议减少与容量通过分别记录，见[本轮性能结果](../../../docs/codex/archive/ORDER_QUEUE_PERFORMANCE_2026-10-19.md)。
 
 原生订单MySQL池与Core示例保持最大20、空闲20，同样接受原有环境变量覆盖；这是减少已观测连接反复开关的应用配置，不修改Core全局默认，也不宣称通用最优池大小。
 
-前文open20/idle5为历史初始对照基线。当前组合的8个独立60秒阶梯及600秒验收另见[最终容量记录](../../../docs/codex/ORDER_QUEUE_FINAL_CAPACITY_2026-10-19.md)；保留所有失败、未知结果和空间守护，不将原生单轮通过写成三轮容量通过。
+前文open20/idle5为历史初始对照基线。当前组合的8个独立60秒阶梯及600秒验收另见[最终容量记录](../../../docs/codex/archive/ORDER_QUEUE_FINAL_CAPACITY_2026-10-19.md)；保留所有失败、未知结果和空间守护，不将原生单轮通过写成三轮容量通过。
 
 最终Core和原生各三轮2000/s×600秒目标测试现已全部执行，容量各0/3通过。原生r1/r2因SQL积压探测连续超时停发，r3因本地pending达到40000停发，排空均超5秒；不能据此认定go-zero补丁或Core封装是单一原因。用户facade请求/事件去重集合仍无回收，需要业务明确持久权威与保留期后设计有界方案。

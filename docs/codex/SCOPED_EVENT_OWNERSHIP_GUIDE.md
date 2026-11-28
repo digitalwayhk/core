@@ -1,6 +1,6 @@
 # 跨主题持续归属、批次与恢复指南
 
-适用版本：v1.4.6及以后；普通WS与归属WS共存应使用[v1.4.7补丁](RELEASE_V1_4_7_2026-10-22.md)。权威接入示例与时限见 [skill分片](../ai/core-skill/scoped-ownership.md)。本指南登记通用层/Provider职责、保全迁移、运维边界及验收入口。
+适用版本：v1.4.6及以后；普通WS与归属WS共存应使用[v1.4.7补丁](archive/RELEASE_V1_4_7_2026-10-22.md)。权威接入示例与时限见 [skill分片](../ai/core-skill/scoped-ownership.md)。本指南登记通用层/Provider职责、保全迁移、运维边界及验收入口。
 
 ## 根因与实际调用链
 
@@ -82,4 +82,4 @@ go test -race ./examples/integration/11-scoped-event-ownership -count=1 -timeout
 
 ## v1.8.1退出竞态补丁
 
-Gateway引用刷新不再从后台读取ServiceContext会被停止流程清空的CrossNodeBroker/MQManager；复用既有按服务同步注册表及启动句柄，并取消/等待在途刷新后再关闭引用租约。RegisterOwnedKey、CallServiceOwned和内部Resolver查询采用生命周期锁快照，锁不跨外部操作。应用无需修改接线、配置、原组/PEL/sequence/SQL fence或卷格式；从v1.8.0直接升级补丁。停止中的新正式调用明确失败，不将结果未知的在途副作用自动重试。参见[修复验收](OWNERSHIP_WS_SHUTDOWN_RACE_2026-11-02.md)。
+Gateway引用刷新不再从后台读取ServiceContext会被停止流程清空的CrossNodeBroker/MQManager；复用既有按服务同步注册表及启动句柄，并取消/等待在途刷新后再关闭引用租约。RegisterOwnedKey、CallServiceOwned和内部Resolver查询采用生命周期锁快照，锁不跨外部操作。应用无需修改接线、配置、原组/PEL/sequence/SQL fence或卷格式；从v1.8.0直接升级补丁。停止中的新正式调用明确失败，不将结果未知的在途副作用自动重试。参见[修复验收](archive/OWNERSHIP_WS_SHUTDOWN_RACE_2026-11-02.md)。

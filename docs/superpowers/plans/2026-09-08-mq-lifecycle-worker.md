@@ -36,4 +36,4 @@ go vet ./pkg/server/mq ./pkg/server/observability
 ./scripts/check-logging.sh
 ```
 
-`CORE_TEST_LIFECYCLE_PAUSE_REDIS=1` 仅允许对专用测试 Redis 开启：测试会执行一次 200 ms CLIENT PAUSE，以验证实际网络 deadline；不能指向应用 Redis。完整输出与未运行边界记录在 `docs/codex/MQ_LIFECYCLE_WORKER_VERIFICATION.md`。
+`CORE_TEST_LIFECYCLE_PAUSE_REDIS=1` 仅允许对专用测试 Redis 开启：测试会执行一次 200 ms CLIENT PAUSE，以验证实际网络 deadline；不能指向应用 Redis。完整输出与未运行边界记录在 `docs/codex/archive/MQ_LIFECYCLE_WORKER_VERIFICATION.md`。

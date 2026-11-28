@@ -659,7 +659,7 @@ rtk git commit -m "fix(manage): synchronize menus atomically"
 ### Task 5: 更新分支审计并运行补漏门禁
 
 **Files:**
-- Modify: `docs/codex/BRANCH_CONSOLIDATION_AUDIT.md`
+- Modify: `docs/codex/archive/BRANCH_CONSOLIDATION_AUDIT.md`
 
 - [ ] **Step 1: 将三个提交组更新为已合入**
 
@@ -704,7 +704,7 @@ Expected: exit 0，且未创建 tag、未 push、未发布。
 - [ ] **Step 6: 提交审计更新**
 
 ```bash
-rtk git add docs/codex/BRANCH_CONSOLIDATION_AUDIT.md
+rtk git add docs/codex/archive/BRANCH_CONSOLIDATION_AUDIT.md
 rtk git commit -m "docs: record manage correctness recovery"
 ```
 
@@ -713,7 +713,7 @@ rtk git commit -m "docs: record manage correctness recovery"
 Run:
 
 ```bash
-rtk rg -n "\\| 需要补入 \\|" docs/codex/BRANCH_CONSOLIDATION_AUDIT.md
+rtk rg -n "\\| 需要补入 \\|" docs/codex/archive/BRANCH_CONSOLIDATION_AUDIT.md
 ```
 
 Expected: 仍存在 runtime auth/HTML、启动/UAT 和 Web 构建链条目；保持

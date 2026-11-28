@@ -1,6 +1,6 @@
 # 从 v1.3.0 升级 Core
 
-适用基线为 `v1.3.0`（`7cdf8d998d9ac54a9e880736284536d27380838b`），推荐升级目标为 `v1.4.1`。功能与 Go 源码验证见 [v1.4.0 记录](RELEASE_V1_4_0_2026-10-20.md)，编译产物补齐见 [v1.4.1 记录](RELEASE_V1_4_1_2026-10-20.md)。本文不把历史版本的 Socket、Casdoor、内部通知协议迁移重复列成本次新增要求；从更早版本升级须同时阅读对应版本说明。
+适用基线为 `v1.3.0`（`7cdf8d998d9ac54a9e880736284536d27380838b`），推荐升级目标为 `v1.4.1`。功能与 Go 源码验证见 [v1.4.0 记录](archive/RELEASE_V1_4_0_2026-10-20.md)，编译产物补齐见 [v1.4.1 记录](archive/RELEASE_V1_4_1_2026-10-20.md)。本文不把历史版本的 Socket、Casdoor、内部通知协议迁移重复列成本次新增要求；从更早版本升级须同时阅读对应版本说明。
 
 07 的启动窗口首单 500 已在 `7b5795b` 修复，固定提交全仓回归及变更范围 race 通过，消费方仍须执行自己的升级验证。Core 通过 `go:embed` 使用已提交的 `pkg/server/run/dist`，普通 Go 构建和运行不需要获取 `web/admin` 源码。该子模块的精确提交远端获取失败仅影响源码维护和重建，不作为 Core 内嵌产物发布阻断。
 
@@ -36,7 +36,7 @@ Go 最低工具链仍为 `1.26.6`，不是本轮新增要求。直接依赖变�
 
 `auto` 允许 Broker 不可用时降级；不能把进程启动成功当作跨进程可靠消息已启用。共享撤销、跨节点事件等有外部能力要求的路径仍按自身校验拒绝不可用配置。
 
-**不使用 MQ 时，进程内 EventStream 和 ServiceEventBridge 仍会创建，可正常注册、订阅和发布。** 外部 MQBridge/Provider 未启用，不等于内存事件中心被关闭。仍用 `SubscribeEvent`、`NewEventPublisher(subject).Publish` 和框架 Outbox 组合入口；不要为无 MQ 场景另写事件总线。当前本地投递以服务自己的 Stream 为边界，不能据此宣称多个 ServiceContext 已无 MQ 自动互通；该历史缺口见[示例审查 P1-05](EXAMPLES_IMPLEMENTATION_REVIEW_2026-10-05.md)。进程内投递也不承诺进程崩溃后重放。
+**不使用 MQ 时，进程内 EventStream 和 ServiceEventBridge 仍会创建，可正常注册、订阅和发布。** 外部 MQBridge/Provider 未启用，不等于内存事件中心被关闭。仍用 `SubscribeEvent`、`NewEventPublisher(subject).Publish` 和框架 Outbox 组合入口；不要为无 MQ 场景另写事件总线。当前本地投递以服务自己的 Stream 为边界，不能据此宣称多个 ServiceContext 已无 MQ 自动互通；该历史缺口见[示例审查 P1-05](archive/EXAMPLES_IMPLEMENTATION_REVIEW_2026-10-05.md)。进程内投递也不承诺进程崩溃后重放。
 
 ## Badger 数据与错误兼容
 
@@ -47,7 +47,7 @@ Core 的公开 Badger 适配方法没有新增原生 `*badger.DB/Txn` 参数或�
 迁移顺序：
 
 1. 停准入、停止写入与后台同步，确认没有进程继续打开目录；记录每个物理库、pending/Outbox 计数、关键事实摘要、有效 Options 和版本。
-2. 保留完整原件，只在隔离副本尝试 v4 打开、查询、关闭及重开；核对最新值、删除记录、TTL、pending 和 authstate。人工普通/加密夹具的固定版本兼容实验已有[证据](BADGER_QUEUE_REPRO_2026-10-19.md)，不代替项目自己的存量卷验证。
+2. 保留完整原件，只在隔离副本尝试 v4 打开、查询、关闭及重开；核对最新值、删除记录、TTL、pending 和 authstate。人工普通/加密夹具的固定版本兼容实验已有[证据](archive/BADGER_QUEUE_REPRO_2026-10-19.md)，不代替项目自己的存量卷验证。
 3. 在隔离环境验证业务确认、远端写入/发布、重复确认及重启恢复，再切换正式流量。可靠写继续要求 `SyncWrites=true`、冲突检测和损坏 `fail`；不要顺便采用缓存配置。
 4. 新版本尚未接收新事实时，可停新进程后恢复原件与旧版本；新版本已接单后，必须同时保全新增事实。先停止写入，由新版本做 Backup，在新目录用旧版本 Load 并核对后再回退；不能直接恢复旧快照，也不能默认让 v3 打开 v4 已写过的目录。
 
@@ -88,9 +88,9 @@ Core 没有自动清库或生产卷迁移工具。没有通过副本恢复验证
 
 07 规则修复增加逐次权威 SQL 读取，旧缓存版本的性能成绩不能代表新代码。用户 facade 的幂等/去重集合长期增长尚未定义持久权威与保留期；原生负数 pending 的历史产生根因仍未复现。不要通过自动 TTL、截零或清 pending 掩盖这些边界。08 清空种子明细后搜索自动重建是保留的演示行为，不是需要升级修复的框架缺陷。
 
-2026-10-20 增加可选 `types.IInitializeService.Initialize() error`：标准 WebServer 在任何 HTTP/gRPC 监听器构造前同步调用，07 的订单存储建表/绑定和用户必要订阅已接入。已复制旧 07 的项目须将必要资源从异步 `Start()` 移至此钩子；其中调用 models 组合根的 `EnsureStorage()`，无需 main 处理具体模型。钩子不能等待本进程监听或尚未启动的下游服务；返回错误会拒绝启动并回滚，`Stop()` 须允许部分初始化和重复调用，持久资源通过 `sc.UseResource` 托管。已有同签名 `Initialize() error` 方法的消费方需核对其语义，因为标准 WebServer 会识别并调用。原 `IService` 必选方法、异步 `IStartService` 和未接入的服务时序保持不变。
+2026-10-20 增加可选 `types.IInitializeService.Initialize() error`：标准 WebServer 在任何 HTTP/gRPC 监听器构造前同步调用，当前 `01`～`07` 及 `11` 示例均已完成 `EnsureStorage()` 或必要资源的监听前接线（参见[原示例审查](archive/EXAMPLES_IMPLEMENTATION_REVIEW_2026-10-05.md)的历史基线记录）。已复制旧模板的消费项目须将建表与必要资源初始化从异步 `Start()` 移至 `Initialize()` 并调用 models 组合根 `EnsureStorage()`，无需 main 处理具体模型。钩子不能等待本进程监听或尚未启动的下游服务；返回错误会拒绝启动并回滚，`Stop()` 须允许部分初始化和重复调用，持久资源通过 `sc.UseResource` 托管。已有同签名 `Initialize() error` 方法的消费方需核对其语义，因为标准 WebServer 会识别并调用。原 `IService` 必选方法、异步 `IStartService` 和未接入的服务时序保持不变。
 
-01～05 的监听前存储初始化、04 资源绑定时序、Manage Add Hook 错误传播，以及 08 父子事务/子行归属与复制问题仍在[原示例审查](EXAMPLES_IMPLEMENTATION_REVIEW_2026-10-05.md)中开放，不因新钩子存在而自动关闭。消费方不得原样复制有上述缺口的示例作为生产实现。07 支付状态与支付幂等属于应用业务规则，生产项目须自行定义和验收，不由 Core 内置订单状态机。不要只增加服务同名 `EnsureStorage()` 方法并假定框架会调用。
+07 支付状态与支付幂等属于应用业务规则，生产项目须自行定义和验收，不由 Core 内置订单状态机。不要只增加服务同名 `EnsureStorage()` 方法并假定框架会调用。
 
 ## 消费方升级验收
 

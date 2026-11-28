@@ -8,7 +8,7 @@
 
 **技术栈：** 当前 Go/GORM、`gorm.io/driver/postgres` 及其 pgx 驱动、现有 `IDataAction`、ModelList、可靠写和真实进程集成测试。
 
-**分析基线：** 分支 `feat/postgres-support`，HEAD `9f5d7d0372c985aac3b1b7abfd11cda60e3a85f4`；分析开始时工作区干净。实施与测试结果见 [验收记录](../../codex/POSTGRESQL_ACCEPTANCE_2026-10-18.md)。
+**分析基线：** 分支 `feat/postgres-support`，HEAD `9f5d7d0372c985aac3b1b7abfd11cda60e3a85f4`；分析开始时工作区干净。实施与测试结果见 [验收记录](../../codex/archive/POSTGRESQL_ACCEPTANCE_2026-10-18.md)。
 
 ---
 

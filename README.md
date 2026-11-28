@@ -6,7 +6,7 @@
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/digitalwayhk/core.svg)](https://pkg.go.dev/github.com/digitalwayhk/core)
 [![Go](https://img.shields.io/badge/Go-1.26.6-00ADD8?logo=go&logoColor=white)](./go.mod)
-[![Examples](https://img.shields.io/badge/examples-9%20个完整应用-brightgreen)](./examples)
+[![Examples](https://img.shields.io/badge/examples-11%20个完整应用-brightgreen)](./examples)
 [![Skill](https://img.shields.io/badge/AI%20skill-单一权威源-8A2BE2)](./docs/ai/core-skill/SKILL.md)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 
@@ -19,10 +19,10 @@ Digitalway Core 不做通用技术框架，而是把商业服务的开发方式*
 一个含商品与订单模型、管理后台、公开查询、用户鉴权、持久化和 WebSocket 通知的**完整商城，是 789 行 / 16 个文件**。对 Agent，固定的约定意味着可预测的生成路径；对人类，这个体量可以逐行审计。
 
 ```bash
-go get github.com/digitalwayhk/core@latest
+go get github.com/digitalwayhk/core@v1.18.1
 ```
 
-推荐使用 `v1.4.7`（[普通WS中继兼容与compress安全补丁](./docs/codex/RELEASE_V1_4_7_2026-10-22.md)），保留 [v1.4.6跨主题持续归属与恢复](./docs/codex/RELEASE_V1_4_6_2026-10-21.md)，保留 [v1.4.5连接池隔离](./docs/codex/RELEASE_V1_4_5_2026-10-20.md)，另含 [v1.4.4 可靠事件能力](./docs/codex/RELEASE_V1_4_4_2026-10-20.md)、 [v1.4.2 的 Redis 可靠订阅跨窗口修复](./docs/codex/RELEASE_V1_4_2_2026-10-20.md)及 v1.4.1 的内嵌编译产物补齐；此前功能与 Go 源码验证见 [v1.4.0 记录](./docs/codex/RELEASE_V1_4_0_2026-10-20.md)。从 `v1.3.0` 升级前先阅读[消费方升级指南](./docs/codex/UPGRADE_FROM_V1_3.md)：本轮调整 MQ 缺省、升级 Badger，并增加可选稳定实例身份和监听前初始化钩子，数据卷及配置需要按使用场景验证。
+推荐使用最新稳定版 **`v1.18.1`**（变更详情见 [CHANGELOG.md](./CHANGELOG.md) 与 [消费方兼容性矩阵](./docs/codex/CONSUMER_COMPATIBILITY_MATRIX.md)）。若从早期 `v1.3.0` 及以前版本升级，请先阅读 [消费方升级指南](./docs/codex/UPGRADE_FROM_V1_3.md)，逐项核对 MQ 缺省模式、Badger v4 数据目录、监听前 `IInitializeService.Initialize()` 存储预热及可选稳定实例身份等边界。
 
 ## 目录
 
@@ -41,7 +41,7 @@ go get github.com/digitalwayhk/core@latest
 首次运行会在可执行文件目录自动生成 `etc/server.json` 和 `etc/shop.json`。
 
 > [!NOTE]
-> 不需要手工执行建库建表脚本。业务服务应在接受请求前调用 models 组合根 `EnsureStorage()`，由框架完成建库、建表和补列；不要把初始化留在请求或业务事务中。01～05 的既有初始化接线差距见[升级指南](./docs/codex/UPGRADE_FROM_V1_3.md#管理端与示例)，不能直接当作启动阶段已验收的模板。
+> 不需要手工执行建库建表脚本。业务服务应在接受请求前通过 `types.IInitializeService.Initialize()` 调用 models 组合根 `EnsureStorage()`（内部推荐使用 `oltp.EnsureModels(action, models...)`），由框架完成建库、建表和加性补列，禁止把首次初始化推迟到请求或业务事务中。`01`～`11` 示例均已完成监听前 `EnsureStorage()` 接线。
 
 ```bash
 cd examples/01-simple-shop/main
@@ -184,7 +184,7 @@ func (own *Ping) RouterInfo() *types.RouterInfo { return router.DefaultRouterInf
 
 ## 能力阶梯
 
-十个示例组成能力阶梯；01–07 覆盖商城业务域，08–09 演示管理界面与角色授权，10 用三个独立服务进程验证可靠事件跨实例分键消费。
+十一个示例组成渐进式能力阶梯；01–07 覆盖商城业务域，08–09 演示管理界面与角色授权，10–11 演示多实例可靠事件消费与跨主题持续归属。
 
 | 示例 | 在前一级之上新增 | 业务代码 |
 | :--- | :--- | ---: |
@@ -198,6 +198,7 @@ func (own *Ping) RouterInfo() *types.RouterInfo { return router.DefaultRouterInf
 | [08-admin-manage-ui](./examples/08-admin-manage-ui) | Manage View schema、外键、子表、控件、导入导出和自定义命令 | 以示例源码为准 |
 | [09-admin-manage-rbac](./examples/09-admin-manage-rbac) | 复用 08 的分类/条目业务页面与 Manage API，演示管理员/RoleCode 绑定、只读与精确写权限、真实 HTTP 403 | 以示例源码为准 |
 | [10-reliable-multi-instance](./examples/10-reliable-multi-instance) | 一个发布服务、两个消费副本；真实 PID 分担、慢 key、同 key 顺序、失败重投与用户隔离 | 显式 Redis/实例参数，见示例 README |
+| [11-scoped-event-ownership](./examples/11-scoped-event-ownership) | 跨主题持续事件归属、动态 key 目录、Gateway 引用免重订恢复、SQL 任务归属与共享 fence | 显式 Redis/MySQL 参数，见示例 README |
 
 <sub>行数只统计业务代码，不含测试。</sub>
 
@@ -367,10 +368,11 @@ CI 门禁由 `scripts/ci.sh` 按名称执行：
 | 想了解 | 看这里 |
 | :--- | :--- |
 | 完整开发规范（唯一权威源） | [docs/ai/core-skill/SKILL.md](./docs/ai/core-skill/SKILL.md) |
+| 设计专题、兼容矩阵与历史归档总览 | [docs/codex/README.md](./docs/codex/README.md) |
 | 场景矩阵、成熟度、必需配置 | [FRAMEWORK_USAGE_GUIDE.md](./docs/codex/FRAMEWORK_USAGE_GUIDE.md) |
 | 配置字段到运行时能力的对应 | [CONFIG_RUNTIME_CAPABILITY_MATRIX.md](./docs/codex/CONFIG_RUNTIME_CAPABILITY_MATRIX.md) |
 | MQ 消息生命周期、安全回收与 Provider 扩展 | [MQ_MESSAGE_LIFECYCLE_GUIDE.md](./docs/codex/MQ_MESSAGE_LIFECYCLE_GUIDE.md) |
-| Redis 阻塞读取连接饥饿、池预算与验证 | [REDIS_STREAM_POOL_ISOLATION_2026-10-20.md](./docs/codex/REDIS_STREAM_POOL_ISOLATION_2026-10-20.md) |
+| Redis 阻塞读取连接饥饿、池预算与验证 | [REDIS_STREAM_POOL_ISOLATION_2026-10-20.md](./docs/codex/archive/REDIS_STREAM_POOL_ISOLATION_2026-10-20.md) |
 | 消费方安装 skill | [CONSUMER_AI_SKILL_SETUP.md](./docs/codex/CONSUMER_AI_SKILL_SETUP.md) |
 | 废弃 API 与迁移 | [DEPRECATION_REGISTER.md](./docs/codex/DEPRECATION_REGISTER.md) |
 | 日志规范 | [LOGGING_AUDIT_AND_STANDARD.md](./docs/codex/LOGGING_AUDIT_AND_STANDARD.md) |

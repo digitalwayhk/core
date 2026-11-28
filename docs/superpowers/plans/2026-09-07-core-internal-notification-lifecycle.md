@@ -81,5 +81,5 @@ type Transport interface {
 
 - 设计已确认：`7d29e84`。
 - 发现流修复：`ffff565`，既有真实 Redis 证据另见发现流验证文档。
-- 实现和逐项证据已归档 `docs/codex/CORE_INTERNAL_NOTIFICATION_VERIFICATION.md`；缓存改用逻辑版本失效，长连接保护集中到 Melody 登录会话层而非每个 Hub 订阅。
+- 实现和逐项证据已归档 `docs/codex/archive/CORE_INTERNAL_NOTIFICATION_VERIFICATION.md`；缓存改用逻辑版本失效，长连接保护集中到 Melody 登录会话层而非每个 Hub 订阅。
 - 真实验证与 NOT RUN 边界以验证记录为准。合并/tag/push 必须等待最终发布门禁，不能以本计划替代发布结果。

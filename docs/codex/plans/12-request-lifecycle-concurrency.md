@@ -285,7 +285,7 @@ git commit -m "fix: reconcile cluster provider migration"
 
 **文件：**
 - 修改：`scripts/test.sh`
-- 修改：`docs/codex/PROJECT_REVIEW_ACTION_PLAN.md`
+- 修改：`docs/codex/archive/PROJECT_REVIEW_ACTION_PLAN.md`
 - 修改：本文件
 
 **已解决测试债务：** `pkg/server/api/manage` 的 BeginLocal 测试通过 `t.Cleanup` 显式 Rollback 自己的迁移，`go test ./pkg/server/api/manage -count=10` 和 `go test ./pkg/server/... -count=10` 均通过。

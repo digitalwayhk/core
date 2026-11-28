@@ -3,6 +3,7 @@ package models
 import (
 	"sync"
 
+	"github.com/digitalwayhk/core/pkg/persistence/database/oltp"
 	"github.com/digitalwayhk/core/pkg/persistence/entity"
 	persistencetypes "github.com/digitalwayhk/core/pkg/persistence/types"
 )
@@ -28,4 +29,9 @@ func getDataAction() persistencetypes.IDataAction {
 // 数据库位置和路由策略全部由当前服务的 models 持久化组合根集中选择。
 func NewManageModelList[T persistencetypes.IModel]() *entity.ModelList[T] {
 	return entity.NewModelList[T](getDataAction())
+}
+
+// EnsureStorage 在服务接受请求前预热本示例使用的全部模型表。
+func EnsureStorage() error {
+	return oltp.EnsureModels(getDataAction(), NewProduct(), NewOrder())
 }

@@ -8,6 +8,7 @@ import (
 	publicapi "github.com/digitalwayhk/core/examples/05-shop-casdoor-rbac/api/public"
 	"github.com/digitalwayhk/core/examples/05-shop-casdoor-rbac/business"
 	"github.com/digitalwayhk/core/examples/05-shop-casdoor-rbac/contract"
+	"github.com/digitalwayhk/core/examples/05-shop-casdoor-rbac/models"
 	"github.com/digitalwayhk/core/pkg/server/types"
 )
 
@@ -15,6 +16,13 @@ import (
 type ShopService struct {
 	identityEventsOnce sync.Once
 	identityEvents     *business.IdentityEventService
+}
+
+var _ types.IInitializeService = (*ShopService)(nil)
+
+// Initialize 在服务接受请求前预热全部持久化模型表。
+func (*ShopService) Initialize() error {
+	return models.EnsureStorage()
 }
 
 // ServiceName 返回继承商城的稳定服务名。

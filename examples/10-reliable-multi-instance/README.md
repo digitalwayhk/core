@@ -19,7 +19,7 @@ stop, err := sc.SubscribeEvent(event.Subscription{
 
 仅Broker模式要求可靠订阅、有效Subject、逻辑服务组以及接回同一Stream的可靠外部适配器；缺失时Initialize直接返回错误，不能在MQ关闭时悄悄成为本地订阅。同主题新旧模式共用一个实际组订阅，匹配handler全部成功后才允许ACK。取消/关闭时在途handler须实际退出；超时不等于业务已停止。
 
-有持久业务事实的应用仍须在handler内完成原Inbox/业务事务后成功返回。Outbox发布标记只表示Broker接受，不等于投影完成；Broker已接受而Outbox确认前崩溃可能以原身份重发。本例内存进度仍不是持久Inbox。完整边界及Core真实独立进程证据见[接入与验收](../../docs/codex/EVENT_BROKER_ONLY_DELIVERY_2026-10-26.md)。本轮未替任何消费方接入或验证业务容量。
+有持久业务事实的应用仍须在handler内完成原Inbox/业务事务后成功返回。Outbox发布标记只表示Broker接受，不等于投影完成；Broker已接受而Outbox确认前崩溃可能以原身份重发。本例内存进度仍不是持久Inbox。完整边界及Core真实独立进程证据见[接入与验收](../../docs/codex/archive/EVENT_BROKER_ONLY_DELIVERY_2026-10-26.md)。本轮未替任何消费方接入或验证业务容量。
 
 ## 运行
 
@@ -82,7 +82,7 @@ Core 保证同 subject/group/key 的 **Broker 接收顺序**，不会根据本�
 
 生命周期策略由本例明确选择：一个必需组 `event-worker`、至少保留 1 秒、硬上限 10000 条、有限回收预算。它不是 Core 通用默认值；容量满会返回背压，不能改 observe、清消息或删组绕过。单 key 的阻塞消息充满整个预取预算时，后方新 key 仍会受容量背压。
 
-停掉一个消费进程，另一个可以处理其他空闲 key。硬杀后的未完成 key 要等待原生租约过期才能接管（默认约两分钟）；租约过期不证明旧业务代码已停止。完整恢复、连接故障和旧 owner ACK fencing 的独立进程证据见 [修复验收](../../docs/codex/SHARED_KEY_RELIABLE_CONSUMPTION_2026-10-20.md)。
+停掉一个消费进程，另一个可以处理其他空闲 key。硬杀后的未完成 key 要等待原生租约过期才能接管（默认约两分钟）；租约过期不证明旧业务代码已停止。完整恢复、连接故障和旧 owner ACK fencing 的独立进程证据见 [修复验收](../../docs/codex/archive/SHARED_KEY_RELIABLE_CONSUMPTION_2026-10-20.md)。
 
 ## 自动验收
 
@@ -96,17 +96,17 @@ CORE_TEST_REDIS_ADDR=127.0.0.1:16379 go test -p 1 -race ./examples/10-reliable-m
 
 ## v1.12.1 轮询成本与升级
 
-本例普通Reliable+SharedKeys消费会话仅复用仍被本地task屏障挡住的已知PEL ID，提示合计≤原W，不确认或跳过消息。前序完成或原项已被ACK后释放提示、按原cursor回绕；缺正文仍在重新取原件时拒绝。原N/W、group、SharedKeys标记和消息保持，不需清理或调参。发生容量stale拒绝的发布进程需要分别升级，不能只靠消费者升级刷新其内存快照；Owned专用reader并不由本例证明性能改善。真实微基准和组件/消费方边界见[专项](../../docs/codex/REDIS_PENDING_CAPACITY_BUDGET_2026-11-14.md)。
+本例普通Reliable+SharedKeys消费会话仅复用仍被本地task屏障挡住的已知PEL ID，提示合计≤原W，不确认或跳过消息。前序完成或原项已被ACK后释放提示、按原cursor回绕；缺正文仍在重新取原件时拒绝。原N/W、group、SharedKeys标记和消息保持，不需清理或调参。发生容量stale拒绝的发布进程需要分别升级，不能只靠消费者升级刷新其内存快照；Owned专用reader并不由本例证明性能改善。真实微基准和组件/消费方边界见[专项](../../docs/codex/archive/REDIS_PENDING_CAPACITY_BUDGET_2026-11-14.md)。
 
 ## 同key后继间隙排查
 
-普通SharedKeys已知候选正文在原PEL窗口内使用有界pipeline，减少串行往返，无需更改本示例接线或W/N。handler返回到后继开始仍包括owner校验/成功ACK/release、PEL/调度和网络，不能把50ms重试常量直接认定为业务间隙原因。真实三进程、受控网络对照与原生租约恢复见[专项验收](../../docs/codex/REDIS_SHARED_KEY_SUCCESSOR_GAP_2026-11-17.md)，不代表业务UAT或容量通过。
+普通SharedKeys已知候选正文在原PEL窗口内使用有界pipeline，减少串行往返，无需更改本示例接线或W/N。handler返回到后继开始仍包括owner校验/成功ACK/release、PEL/调度和网络，不能把50ms重试常量直接认定为业务间隙原因。真实三进程、受控网络对照与原生租约恢复见[专项验收](../../docs/codex/archive/REDIS_SHARED_KEY_SUCCESSOR_GAP_2026-11-17.md)，不代表业务UAT或容量通过。
 
 ## 可选：原组同键最多4条
 
 消费进程显式设置 `CORE_DEMO10_MAX_BATCH=4` 后使用正式 `SubscribeSharedKeyBatchEvent`；不设置/0仍走上文原单条入口。两个副本仍使用原subject/group/OrderingKey和W8/N1，已有一条立即执行，不等凑满；不转Owned、不建立应用worker。可对上文三个真实进程采用同样运行方式，仅给worker加该环境变量。
 
-`business.Progress.HandleBatch` 仅顺序更新内存演示进度，**不是数据库原子事务或持久Inbox**；前项成功后后项失败，重投可能重新经过前项。生产须把批内业务事实和每个原EventID幂等放进自己的原SQL事务，不根据批次边界生成新身份。真实SQL第三项回滚、旧正式模块混跑与原生租约恢复由[Core专项](../../docs/codex/SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)验证，不能由演示内存进度推导。
+`business.Progress.HandleBatch` 仅顺序更新内存演示进度，**不是数据库原子事务或持久Inbox**；前项成功后后项失败，重投可能重新经过前项。生产须把批内业务事实和每个原EventID幂等放进自己的原SQL事务，不根据批次边界生成新身份。真实SQL第三项回滚、旧正式模块混跑与原生租约恢复由[Core专项](../../docs/codex/archive/SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)验证，不能由演示内存进度推导。
 
 本例原生命周期未配置自动DLQ；新批量接口明确拒绝MaxDeliveries>0，不得通过改生命周期来绕过。批量/单条不可在同一进程同subject混用，不同进程滚动可共用原组；停稳实际handler后可退回单条，保留原W和标记。
 

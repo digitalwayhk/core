@@ -16,7 +16,7 @@
 新增可选 `types.ITokenUIDMutator.SetTokenUID(string) error`，由 `safe.Claims` 实现。
 普通用户显式设置后 JWT `uid` 可用于展示，保留字段 `auth_identity_uid` 维持认证身份。
 未设置时格式不变，旧令牌仍可验证；刷新/撤销/请求用户身份和秘密 Claim 使用原始 UID。
-所有验证端必须先升级，再启用新格式签发；详见 [展示 UID 升级边界](TOKEN_DISPLAY_UID_2026-11-04.md)。
+所有验证端必须先升级，再启用新格式签发；详见 [展示 UID 升级边界](archive/TOKEN_DISPLAY_UID_2026-11-04.md)。
 
 | 包或入口 | 级别 | Owner | 消费场景 | 当前证据 |
 | --- | --- | --- | --- | --- |
@@ -31,8 +31,8 @@
 | `types.ITransactionDB`、`message.Run` / `ConsumeInboxWith` / `ConfirmPublishedWith` | Experimental（加性） | persistence/types、database/oltp、persistence/message | 不增加 `IDataAction` 必选方法，不改变 `GetRunDB`；显式当前 SQL 事务，应用提供记录及字段，不自动建表/推断业务状态；批量确认仅支持不可变事件行 | message SQLite/MySQL 事务、并发幂等、业务行复用及 outbox 回滚测试 |
 | `persistence/types.SearchItem.Context` | 加性 | persistence/types、database/oltp | 可选MySQL/SQLite查询执行上下文，覆盖COUNT、免COUNT读取和统计；nil保持旧行为，JSON忽略；不增加`IDataAction`必选方法，不承诺其他适配器或初始建连可中断 | `TestSQLQueryContext`、07真实MySQL锁等待取消、关闭池恢复及分页/确认回归 |
 | `mq.ReliableSubscribeOptions.KeyConcurrency`、`KeyedReliableMQProvider`、`VerifyKeyedReliableConcurrency` | Stable（加性） | server/mq | provider 必须显式声明能力；SharedKeys=false 时 Redis 保持单 owner，在 owner 内按 OrderingKey 调度 | provider-neutral + 真 Redis conformance |
-| `event.Subscription.BrokerOnly`、`BrokerOnlyReliableExternalSubscriber`、`MQBridge.EnsureBrokerOnlyReliable(ctx, stream)`、`ErrBrokerOnlyReliableUnsupported` | Stable（v1.6.0加性） | server/event | 显式仅外部可靠入站；零值保留旧路径，可靠/有效Subject/逻辑组/同Stream能力校验失败不降级；不新增Provider必选方法或业务来源字段 | 默认兼容、混合handler/类型/组过滤、真实Redis/ServiceContext/独立进程恢复与race；[接入与验收](EVENT_BROKER_ONLY_DELIVERY_2026-10-26.md) |
-| `event.Subscription.SharedKeys/Prefetch`、`ReliableSubscribeOptions.SharedKeys`、`SharedKeyReliableMQProvider`、`MQManager.RequireSharedKeyReliable`、`MQBridge.EnsureSharedKeyReliable` | Stable（v1.4.4 加性） | server/event、mq | 显式跨实例分键；N=每实例并发、W=组级预取；作用域 subject/group/key；旧零值行为保留；共享模式持久冻结，不支持在线 Provider 切换或原地回退 | 真 Redis 双进程、崩溃/断网/旧 ACK fence、例10三进程与 race；[升级边界](SHARED_KEY_RELIABLE_CONSUMPTION_2026-10-20.md) |
+| `event.Subscription.BrokerOnly`、`BrokerOnlyReliableExternalSubscriber`、`MQBridge.EnsureBrokerOnlyReliable(ctx, stream)`、`ErrBrokerOnlyReliableUnsupported` | Stable（v1.6.0加性） | server/event | 显式仅外部可靠入站；零值保留旧路径，可靠/有效Subject/逻辑组/同Stream能力校验失败不降级；不新增Provider必选方法或业务来源字段 | 默认兼容、混合handler/类型/组过滤、真实Redis/ServiceContext/独立进程恢复与race；[接入与验收](archive/EVENT_BROKER_ONLY_DELIVERY_2026-10-26.md) |
+| `event.Subscription.SharedKeys/Prefetch`、`ReliableSubscribeOptions.SharedKeys`、`SharedKeyReliableMQProvider`、`MQManager.RequireSharedKeyReliable`、`MQBridge.EnsureSharedKeyReliable` | Stable（v1.4.4 加性） | server/event、mq | 显式跨实例分键；N=每实例并发、W=组级预取；作用域 subject/group/key；旧零值行为保留；共享模式持久冻结，不支持在线 Provider 切换或原地回退 | 真 Redis 双进程、崩溃/断网/旧 ACK fence、例10三进程与 race；[升级边界](archive/SHARED_KEY_RELIABLE_CONSUMPTION_2026-10-20.md) |
 | `ownership.Credential/Manifest/Runtime/FenceTransaction`、`event.OwnedSubscription`、`OwnedReliableMQProvider`、`ServiceContext.SubscribeOwnedEvents`、`IRequestOwnedServiceCaller`、`IWebSocketOwnedReference` | Stable（v1.4.6加性，显式启用） | server/event、mq、router、ownership、melody | 跨主题持续scope/key、有界批次、SQL fence、Ready精确调用、现有WS引用恢复；原组和零值保留，不支持者拒绝 | 真实独立PID/Redis/MySQL/mTLS/WS及race；[边界和迁移](SCOPED_EVENT_OWNERSHIP_GUIDE.md) |
 | `mq.VerifySharedKeyReliableDistribution` | Stable（测试辅助） | server/mq | 双连接通用 conformance；不能替代独立 PID 与真实故障验收 | Redis helper + event 双进程测试分别登记 |
 | `mq.LifecyclePolicy`、`LifecycleMQProvider`、`MQManager.RequireMessageLifecycle`、`ServiceContext.RequireMessageLifecycle` | Stable（加性） | server/mq、router | 应用声明必需组、发布确认、保留、重试/DLQ、容量和有界回收；Provider 能力不足或状态不确定时 fail closed | 共享 lifecycle conformance + Redis/NATS 真 Broker 测试 |
@@ -100,7 +100,7 @@
 
 ## 配置
 
-Redis连接池隔离新增 `mq.NewRedisStreamProviderWithConfig(config.RedisStreamMQConfig)`，旧三参构造器保留；零预算采用有限command8/blocking16。字段闭集在配置矩阵维护。Connect校验实际预算；Close幂等且终态，重启需新Provider；同consumer重复登记明确拒绝。消息/group/PEL/ACK与跨窗口调度不变，无需清历史；取消不保证已发socket读取立即返回，Close仍等待真实handler退出。详见[升级与验证](REDIS_STREAM_POOL_ISOLATION_2026-10-20.md)。
+Redis连接池隔离新增 `mq.NewRedisStreamProviderWithConfig(config.RedisStreamMQConfig)`，旧三参构造器保留；零预算采用有限command8/blocking16。字段闭集在配置矩阵维护。Connect校验实际预算；Close幂等且终态，重启需新Provider；同consumer重复登记明确拒绝。消息/group/PEL/ACK与跨窗口调度不变，无需清历史；取消不保证已发socket读取立即返回，Close仍等待真实handler退出。详见[升级与验证](archive/REDIS_STREAM_POOL_ISOLATION_2026-10-20.md)。
 
 - 项目自有 Server/Auth、Cluster、Transport、MQ 字段、默认值、owner、支持状态和运行时证据仅维护在 `docs/codex/CONFIG_RUNTIME_CAPABILITY_MATRIX.md`。
 - `supported` 值属于兼容表面；`rejected` 值只承诺在启动前返回可操作错误；`upstream` 字段遵循 go-zero 对应版本的契约。
@@ -149,7 +149,7 @@ Redis连接池隔离新增 `mq.NewRedisStreamProviderWithConfig(config.RedisStre
 
 ## Badger v4.9.6 存储适配
 
-Core后端由v3.2103.5适配至v4.9.6，外部存储接口及配置默认值保持；Badger对象仍为内部实现，不新增面向业务的原生DB/Txn接口。固定版本的普通/加密人工夹具已验证物理副本直接打开、Backup/Load及升级后新增事实经备份回退，见[验证记录](BADGER_QUEUE_REPRO_2026-10-19.md)。此结果不扩大为任意旧目录和未来版本的双向兼容保证。
+Core后端由v3.2103.5适配至v4.9.6，外部存储接口及配置默认值保持；Badger对象仍为内部实现，不新增面向业务的原生DB/Txn接口。固定版本的普通/加密人工夹具已验证物理副本直接打开、Backup/Load及升级后新增事实经备份回退，见[验证记录](archive/BADGER_QUEUE_REPRO_2026-10-19.md)。此结果不扩大为任意旧目录和未来版本的双向兼容保证。
 
 公开方法签名保持不代表底层错误身份保持：直接比较 `badger/v3.ErrKeyNotFound` 等 sentinel 的消费方须调整到 v4 并回归。Go 官方 apidiff 不覆盖此运行时行为；存量卷、错误比较及完整升级检查见[从 v1.3.0 升级](UPGRADE_FROM_V1_3.md)。
 
@@ -196,7 +196,7 @@ stable 模式下 ServiceInstanceID 跨重启稳定，BootID/BootEpoch 仅为新�
 
 ## v1.4.7普通WS中继兼容修复
 
-`IWebSocketOwnedReference`可选，不改变普通Public/Private WS、EventBridge、MQ组/PEL/游标或业务payload。两个精确WS中继共同校验同服务可信mTLS/SourceService、有效摘要节点及目标路由，普通路由回到已注册的正式中继，归属路由保留既有Ready owner/引用恢复。两个旧中继的HTTP入口收紧为403，用户/管理Token和自报头不能替代内部服务身份；依赖匿名HTTP/仅网络ACL转发的消费方须改用已支持的可信mTLS gRPC。内部gRPC对其它ServerManage路径明确拒绝，同服务证书不替代管理域认证；管理HTTP入口和认证域不变。Go签名、路由路径和JSON字段不变。参见[v1.4.7](RELEASE_V1_4_7_2026-10-22.md)。
+`IWebSocketOwnedReference`可选，不改变普通Public/Private WS、EventBridge、MQ组/PEL/游标或业务payload。两个精确WS中继共同校验同服务可信mTLS/SourceService、有效摘要节点及目标路由，普通路由回到已注册的正式中继，归属路由保留既有Ready owner/引用恢复。两个旧中继的HTTP入口收紧为403，用户/管理Token和自报头不能替代内部服务身份；依赖匿名HTTP/仅网络ACL转发的消费方须改用已支持的可信mTLS gRPC。内部gRPC对其它ServerManage路径明确拒绝，同服务证书不替代管理域认证；管理HTTP入口和认证域不变。Go签名、路由路径和JSON字段不变。参见[v1.4.7](archive/RELEASE_V1_4_7_2026-10-22.md)。
 
 
 ## v1.5.0 可选write-behind失败处置
@@ -211,7 +211,7 @@ PrefixedBadgerDB和ReliableWriteStore增加`UseWriteBehindWithFailureHandler`、
 
 `Subscription.BrokerOnly`为加性布尔选项，false不要求旧消费者修改。true必须同时Reliable、有效Subject和实际可靠外部订阅；正式MQBridge验证入站Stream与注册Stream相同，旧自定义适配器未声明新入站能力时返回`ErrBrokerOnlyReliableUnsupported`。新增可选接口签名为`EnsureBrokerOnlyReliable(context.Context, *Stream) error`，没有增加任何MQProvider必选方法。Broker入站仍须全部匹配handler成功，Source相同不跳过。原Envelope/ID/ShardKey/幂等、组名、SharedKeys、Prefetch、Broadcast互斥、持久pending与生命周期算法均不变。
 
-本轮同时将可靠控制订阅的取消身份从函数代码地址改为独立注册对象，防止同一闭包代码的多个handler被一次取消误删；外部订阅创建串行化，防止并发注册临时创建重复同组消费者。SubscribeEvent在途可靠handler纳入Bridge关闭等待，取消后迟到成功返回错误，不能ACK；Close超时仍不证明在途代码停止。旧公开SubscribeControl/PublishControl签名保持，只在Core内部引入可靠Broker分发入口，不从业务Source或payload识别来源。完整调用链及升级说明见[验收](EVENT_BROKER_ONLY_DELIVERY_2026-10-26.md)。
+本轮同时将可靠控制订阅的取消身份从函数代码地址改为独立注册对象，防止同一闭包代码的多个handler被一次取消误删；外部订阅创建串行化，防止并发注册临时创建重复同组消费者。SubscribeEvent在途可靠handler纳入Bridge关闭等待，取消后迟到成功返回错误，不能ACK；Close超时仍不证明在途代码停止。旧公开SubscribeControl/PublishControl签名保持，只在Core内部引入可靠Broker分发入口，不从业务Source或payload识别来源。完整调用链及升级说明见[验收](archive/EVENT_BROKER_ONLY_DELIVERY_2026-10-26.md)。
 
 
 ## v1.6.2 本地提交诊断
@@ -233,26 +233,26 @@ SyncMetrics加性增加ForegroundLocal、ConfirmationLocal、MetadataLocal（Loc
 显式有界模式的成功历史泄漏修复改变终态保留语义：Snapshot.Item可空、历史在安全窗口后可不存在。StoreID/policy指纹保留；存量绑定单向转换`terminal-history-v1:`并建立引用索引，旧v1.8.1真实绑定拒绝。不能新旧混开或删标记回退，正式迁移见[指南](WRITE_BEHIND_TERMINAL_RETENTION_GUIDE.md)。这是用户已授权的终态回收合同变更，不删除旧公开方法或削弱未解决恢复/顺序/版本保护。
 
 
-v1.9.1空组迁移补丁不新增/删除公开API、配置或持久字段；沿用v1.9.0的mode及记录/批次检查点，原卷直接续跑。只省掉不存在组标记的冗余Seek和删除墓碑；有标记的队列可见性、冲突/回滚和顺序核验不变。v1.9.0同代格式复开与更早版本拒绝分别由真实进程验证，见[记录](WRITE_BEHIND_EMPTY_GROUP_MIGRATION_2026-11-03.md)。
+v1.9.1空组迁移补丁不新增/删除公开API、配置或持久字段；沿用v1.9.0的mode及记录/批次检查点，原卷直接续跑。只省掉不存在组标记的冗余Seek和删除墓碑；有标记的队列可见性、冲突/回滚和顺序核验不变。v1.9.0同代格式复开与更早版本拒绝分别由真实进程验证，见[记录](archive/WRITE_BEHIND_EMPTY_GROUP_MIGRATION_2026-11-03.md)。
 
 
 ## v1.10.0 同进程延后处置原错误链
 
 加性扩展现有 `WriteBehindDispositionMetrics`：`CauseRetained int`、`CauseCapacity int`、`CauseOverflow uint64`。查询入口和未启用错误契约不变，不新增 HTTP/方法/配置。`Cause` 在本进程成功保留时按 ID/Version/Fingerprint/Attempts/BatchID 精确交付；保留引用上限复用 ScanLimit，固定 worker/队列和全部持久预算保持。满容量、重启、无原 error 或本地 Unknown 提交失败只保留原件和说明，不假装有 typed 证明。
 
-无 policy 指纹、StoreID、卷格式、业务状态或 MQ 变化，v1.9.1 同代卷可停稳后回开，但旧版仍可能在队满时丢原链。v1.7.1 旧卷的 v1.9.0 单向格式升级边界不变。公开 API/配置/发布门禁与真实原件恢复分别验收，见[专项记录](WRITE_BEHIND_DEFERRED_CAUSE_2026-11-04.md)。
+无 policy 指纹、StoreID、卷格式、业务状态或 MQ 变化，v1.9.1 同代卷可停稳后回开，但旧版仍可能在队满时丢原链。v1.7.1 旧卷的 v1.9.0 单向格式升级边界不变。公开 API/配置/发布门禁与真实原件恢复分别验收，见[专项记录](archive/WRITE_BEHIND_DEFERRED_CAUSE_2026-11-04.md)。
 
 ### v1.11.1 事务内新快照复用
 
-仅内部路径优化，无公开Go/HTTP/JSON/配置或卷格式变化。当前事务新版本只有在独立快照的规范JSON与实际写入字节一致时免回读；自定义codec等继续旧路径。原指纹/ID、同代卷及既有单向迁移边界保持。详见[验证](WRITE_BEHIND_TRANSACTION_SNAPSHOT_REUSE_2026-11-11.md)。
+仅内部路径优化，无公开Go/HTTP/JSON/配置或卷格式变化。当前事务新版本只有在独立快照的规范JSON与实际写入字节一致时免回读；自定义codec等继续旧路径。原指纹/ID、同代卷及既有单向迁移边界保持。详见[验证](archive/WRITE_BEHIND_TRANSACTION_SNAPSHOT_REUSE_2026-11-11.md)。
 
 ### v1.11.2 Outbox 失败重试窗口
 
-无新增公开 API、配置、依赖或持久格式。失败 key 的重试资格不再依赖健康 drain 退出，沿既有 Interval 共享窗口恢复；Notify 在同一窗口最多提前恢复一次，防止持续通知忙重试。earliest-first、同 key 前序屏障、发布后确认及 at-least-once 保持；批量确认失败仍可重放。取批前两批 key 屏障预算及最多 `3*BatchSize-1` 峰值形成明确背压；未实现 SkipBlocked 的满前缀、任意多失败 key、同批未退出 handler 不保证健康 key 穿透。版本不要求搬迁消息、PEL/游标或业务表；回退会恢复旧重试饥饿行为。[完整边界与验证](OUTBOX_RETRY_FAIRNESS_2026-11-12.md)。
+无新增公开 API、配置、依赖或持久格式。失败 key 的重试资格不再依赖健康 drain 退出，沿既有 Interval 共享窗口恢复；Notify 在同一窗口最多提前恢复一次，防止持续通知忙重试。earliest-first、同 key 前序屏障、发布后确认及 at-least-once 保持；批量确认失败仍可重放。取批前两批 key 屏障预算及最多 `3*BatchSize-1` 峰值形成明确背压；未实现 SkipBlocked 的满前缀、任意多失败 key、同批未退出 handler 不保证健康 key 穿透。版本不要求搬迁消息、PEL/游标或业务表；回退会恢复旧重试饥饿行为。[完整边界与验证](archive/OUTBOX_RETRY_FAIRNESS_2026-11-12.md)。
 
 ## v1.11.3 owner 容量刷新
 
-兼容修复不新增公开API、配置、Provider公共接口、policy指纹或持久格式。内置owner完整检查可恢复超时后，在同一整轮剩余预算内补一次容量，原完整错误继续返回/计数；不回收、不假刷新完整证据。补读失败/取消/缺证据仍unknown，语义/fence错误不降级，真实hard reached保持Backpressure。未实现内置协调的legacy Provider不额外读取，保留原检查及phase错误处理；同时含语义错误/取消和deadline的内部失败分类按安全优先级记录。加性9项固定Runtime counter及限频诊断不新增动态标签。无需清消息、PEL/游标、换组、迁移卷或改应用开关，消费方应重新链接精确权威skill。真实验证、原始RED和未运行项见[交付记录](LIFECYCLE_OWNER_CAPACITY_REFRESH_2026-11-13.md)；不把组件结果作为消费方部署/UAT/容量通过。
+兼容修复不新增公开API、配置、Provider公共接口、policy指纹或持久格式。内置owner完整检查可恢复超时后，在同一整轮剩余预算内补一次容量，原完整错误继续返回/计数；不回收、不假刷新完整证据。补读失败/取消/缺证据仍unknown，语义/fence错误不降级，真实hard reached保持Backpressure。未实现内置协调的legacy Provider不额外读取，保留原检查及phase错误处理；同时含语义错误/取消和deadline的内部失败分类按安全优先级记录。加性9项固定Runtime counter及限频诊断不新增动态标签。无需清消息、PEL/游标、换组、迁移卷或改应用开关，消费方应重新链接精确权威skill。真实验证、原始RED和未运行项见[交付记录](archive/LIFECYCLE_OWNER_CAPACITY_REFRESH_2026-11-13.md)；不把组件结果作为消费方部署/UAT/容量通过。
 
 ## v1.12.0 有界本地读取（加性）
 
@@ -260,7 +260,7 @@ v1.9.1空组迁移补丁不新增/删除公开API、配置或持久字段；沿�
 
 ## v1.12.1 内部Redis轮询与容量补读
 
-无公开签名/接口/配置或持久字段变化。普通SharedKeys会话有限ID提示只减少已知正文传输，仍按原PEL页/游标、共享W和fenced执行/成功后ACK。原有reclaim_read指标继续计实际返回的正文，不把少读正文当业务完成。新进程无提示按原PEL恢复，Owned专用reader不传提示。生命周期新增acquire/standby可恢复超时的原runCtx余量补读，原错误及fail-closed门禁保持。详见[验证及角色升级](REDIS_PENDING_CAPACITY_BUDGET_2026-11-14.md)。
+无公开签名/接口/配置或持久字段变化。普通SharedKeys会话有限ID提示只减少已知正文传输，仍按原PEL页/游标、共享W和fenced执行/成功后ACK。原有reclaim_read指标继续计实际返回的正文，不把少读正文当业务完成。新进程无提示按原PEL恢复，Owned专用reader不传提示。生命周期新增acquire/standby可恢复超时的原runCtx余量补读，原错误及fail-closed门禁保持。详见[验证及角色升级](archive/REDIS_PENDING_CAPACITY_BUDGET_2026-11-14.md)。
 
 ### 同store独立组执行（加性）
 
@@ -268,23 +268,23 @@ v1.9.1空组迁移补丁不新增/删除公开API、配置或持久字段；沿�
 
 ## 普通write-behind确认内部优化
 
-原UseWriteBehind、WriteBehindTarget.SyncBatch、ForceSync与零配置签名不变；SyncQueueItem仅新增不持久化的私有读证明，原公开JSON/卷格式不变。真实选批仍完整解码T，技术复核/确认在身份、版本及实际字节未变时免除重复业务codec调用；首次和回退继续原codec。自定义codec不能依赖重复确认执行副作用。原pending、CAS、失败、tombstone、hook与新PID恢复保护保持。无需新开关或格式迁移，既有更早卷门禁不放宽。[实际验收与升级](PLAIN_WRITE_BEHIND_CONFIRMATION_2026-11-16.md)。
+原UseWriteBehind、WriteBehindTarget.SyncBatch、ForceSync与零配置签名不变；SyncQueueItem仅新增不持久化的私有读证明，原公开JSON/卷格式不变。真实选批仍完整解码T，技术复核/确认在身份、版本及实际字节未变时免除重复业务codec调用；首次和回退继续原codec。自定义codec不能依赖重复确认执行副作用。原pending、CAS、失败、tombstone、hook与新PID恢复保护保持。无需新开关或格式迁移，既有更早卷门禁不放宽。[实际验收与升级](archive/PLAIN_WRITE_BEHIND_CONFIRMATION_2026-11-16.md)。
 
 ## 显式独立组确认控制区内部补丁
 
-不增加公开API、配置、worker/队列、StoreID/policy或持久格式。旧普通UseWriteBehind及IndependentGroups=0保持；已显式启用的ReliableWriteStore自动沿同一FIFO有界合并相邻独立确认，不跨前台保存、元数据、store或原8项/约1MiB量子。实际事务重核原身份/状态/attempt/BatchID及取消/关闭，真实提交后由原worker计数/hook；直接PrefixedBadgerDB不增加提交器。原槽只在原回调实际退出且结果已提交或保留未知后归还。原卷与同代版本的停稳回退边界不变，性能差轮与兼容验证见[正式报告](WRITE_BEHIND_CONFIRMATION_CONVOY_2026-11-16.md)。
+不增加公开API、配置、worker/队列、StoreID/policy或持久格式。旧普通UseWriteBehind及IndependentGroups=0保持；已显式启用的ReliableWriteStore自动沿同一FIFO有界合并相邻独立确认，不跨前台保存、元数据、store或原8项/约1MiB量子。实际事务重核原身份/状态/attempt/BatchID及取消/关闭，真实提交后由原worker计数/hook；直接PrefixedBadgerDB不增加提交器。原槽只在原回调实际退出且结果已提交或保留未知后归还。原卷与同代版本的停稳回退边界不变，性能差轮与兼容验证见[正式报告](archive/WRITE_BEHIND_CONFIRMATION_CONVOY_2026-11-16.md)。
 
 ### SharedKeys已知候选正文读取
 
-普通Redis SharedKeys只将原PEL页内的已知候选正文命令合入一个有限pipeline，不增加公开选项/API/持久格式。原Group/W冻结标记、原Stream/PEL/消息ID、最早key候选、fence与成功ACK保持；Owned reader原单项方法保持。升级消费者可减少其串行往返，混合旧副本仍有旧成本；无需变更发布者或清除/重建组。回退须正常停止订阅并等待实际handler退出，保持原数据和预算。受控实验与现场性能分开，见[验收](REDIS_SHARED_KEY_SUCCESSOR_GAP_2026-11-17.md)。
+普通Redis SharedKeys只将原PEL页内的已知候选正文命令合入一个有限pipeline，不增加公开选项/API/持久格式。原Group/W冻结标记、原Stream/PEL/消息ID、最早key候选、fence与成功ACK保持；Owned reader原单项方法保持。升级消费者可减少其串行往返，混合旧副本仍有旧成本；无需变更发布者或清除/重建组。回退须正常停止订阅并等待实际handler退出，保持原数据和预算。受控实验与现场性能分开，见[验收](archive/REDIS_SHARED_KEY_SUCCESSOR_GAP_2026-11-17.md)。
 
 ### ownership.Observation.BlockedDue（v1.14.0）
 
-加性非负Due子集，零值+omitempty保留旧Check语义/默认JSON；正值仅显式全阻挡且观察完整、无技术错误时免于可执行stall。真实HasWork/LastConfirmed与旧执行/未知/续约保护不改。公开方法签名、Manifest/Fingerprint、Store/SQL/消息格式均不变。回退应用新增字段接线后旧版继续旧停滞行为，不能认证混跑的新能力。详见[SQL任务归属](OWNERSHIP_SQL_TASKS_GUIDE.md)与[验收](OWNERSHIP_BLOCKED_DUE_2026-11-17.md)。
+加性非负Due子集，零值+omitempty保留旧Check语义/默认JSON；正值仅显式全阻挡且观察完整、无技术错误时免于可执行stall。真实HasWork/LastConfirmed与旧执行/未知/续约保护不改。公开方法签名、Manifest/Fingerprint、Store/SQL/消息格式均不变。回退应用新增字段接线后旧版继续旧停滞行为，不能认证混跑的新能力。详见[SQL任务归属](OWNERSHIP_SQL_TASKS_GUIDE.md)与[验收](archive/OWNERSHIP_BLOCKED_DUE_2026-11-17.md)。
 
 ### 归属固定指标导出白名单（v1.14.1）
 
-补齐Runtime已提供的1个目录gauge及8个counter，并初始化固定Keys的真实目录长度，沿原core_component_gauge/core_component_counter的固定name标签输出；不改变Go API、DTO、配置、持久格式或归属算法。新增固定样本有界，不放行动态名称；旧版缺失不能解释为0。单Runtime目录量不可跨副本直接求和，恢复耗时为累计秒。见[验收与升级](OWNERSHIP_METRICS_EXPORT_GAP_2026-11-17.md)。
+补齐Runtime已提供的1个目录gauge及8个counter，并初始化固定Keys的真实目录长度，沿原core_component_gauge/core_component_counter的固定name标签输出；不改变Go API、DTO、配置、持久格式或归属算法。新增固定样本有界，不放行动态名称；旧版缺失不能解释为0。单Runtime目录量不可跨副本直接求和，恢复耗时为累计秒。见[验收与升级](archive/OWNERSHIP_METRICS_EXPORT_GAP_2026-11-17.md)。
 
 
 ## 显式SQL独立组与共享fence（加性MINOR）
@@ -293,6 +293,6 @@ Stable新增ownership.GroupWorkBudgetOptions、NewGroupWorkBudget、GroupWorkBud
 
 ### 原SharedKeys组同键批量（加性）
 
-新增 `event.SharedKeyBatchSubscription`、`ServiceContext/ServiceEventBridge.SubscribeSharedKeyBatchEvent`、`MQBridge/MQManager.SubscribeSharedKeyBatchReliable` 及可选 `SharedKeyBatchExternalSubscriber` / `SharedKeyBatchReliableMQProvider`。MaxBatch显式1..64；原订阅、必选Provider接口、配置/消息/PEL/游标/原W标记不变。Broker-only入口与同进程单条形状互斥；旧/新独立进程同原SharedKeys组可混跑，批边界不作幂等身份。Redis支持，NATS/Provider切换拒绝；首版自动DLQ策略MaxDeliveries>0明确返回ErrSharedKeyBatchRetryUnsupported，禁止猜测批内归责或静默关闭原策略。完整升级/退回原单条及预算边界见[指南](SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)。
+新增 `event.SharedKeyBatchSubscription`、`ServiceContext/ServiceEventBridge.SubscribeSharedKeyBatchEvent`、`MQBridge/MQManager.SubscribeSharedKeyBatchReliable` 及可选 `SharedKeyBatchExternalSubscriber` / `SharedKeyBatchReliableMQProvider`。MaxBatch显式1..64；原订阅、必选Provider接口、配置/消息/PEL/游标/原W标记不变。Broker-only入口与同进程单条形状互斥；旧/新独立进程同原SharedKeys组可混跑，批边界不作幂等身份。Redis支持，NATS/Provider切换拒绝；首版自动DLQ策略MaxDeliveries>0明确返回ErrSharedKeyBatchRetryUnsupported，禁止猜测批内归责或静默关闭原策略。完整升级/退回原单条及预算边界见[指南](archive/SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)。
 
 批量MaxBatch仅为上界：连续同类型且唯一匹配handler可合并；类型切换分段，重叠handler或原Stream控制处理器参与时沿原事件顺序逐条执行，避免跨类型或处理器副作用越序。原Provider批的全部分段真实成功才ACK；已提交分段重投仍依原EventID幂等。

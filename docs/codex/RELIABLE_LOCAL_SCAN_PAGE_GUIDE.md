@@ -68,4 +68,4 @@ for {
 
 ## 验证边界
 
-Core 使用真实临时 Badger、SyncWrites=true、DetectConflicts=true，覆盖分页/跨范围/预算/删除/损坏/取消/关闭及新 PID 原目录恢复；具体命令、RED、差轮和测量见[本轮验收](RELIABLE_LOCAL_SCAN_PAGE_2026-11-13.md)。没有连接 Bitzoom、Full-E4、业务 SQL 或 Broker，不宣称消费方 OOM、业务功能或容量已通过。
+Core 使用真实临时 Badger、SyncWrites=true、DetectConflicts=true，覆盖分页/跨范围/预算/删除/损坏/取消/关闭及新 PID 原目录恢复；具体命令、RED、差轮和测量见[本轮验收](archive/RELIABLE_LOCAL_SCAN_PAGE_2026-11-13.md)。没有连接 Bitzoom、Full-E4、业务 SQL 或 Broker，不宣称消费方 OOM、业务功能或容量已通过。

@@ -708,7 +708,7 @@ rtk git commit -m "fix(examples): configure manage auth authority explicitly"
 ### Task 8: 运行移植门禁并更新分支审计
 
 **Files:**
-- Modify: `docs/codex/BRANCH_CONSOLIDATION_AUDIT.md`
+- Modify: `docs/codex/archive/BRANCH_CONSOLIDATION_AUDIT.md`
 - Modify: `pkg/server/README.md`
 
 - [ ] **Step 1: 格式和删除能力扫描**
@@ -782,14 +782,14 @@ Expected: 两项 PASS；未创建 tag、未 push、未发布。
 - [ ] **Step 8: 提交审计和现行文档更新**
 
 ```bash
-rtk git add docs/codex/BRANCH_CONSOLIDATION_AUDIT.md pkg/server/README.md
+rtk git add docs/codex/archive/BRANCH_CONSOLIDATION_AUDIT.md pkg/server/README.md
 rtk git commit -m "docs: record web runtime auth main port"
 ```
 
 - [ ] **Step 9: 证明仍未满足删除门禁**
 
 ```bash
-rtk rg -n "\\| 需要补入 \\|" docs/codex/BRANCH_CONSOLIDATION_AUDIT.md
+rtk rg -n "\\| 需要补入 \\|" docs/codex/archive/BRANCH_CONSOLIDATION_AUDIT.md
 ```
 
 Expected: Web Admin 构建链、启动 admission/UAT 等条目仍存在；不得创建 archive tag、删除
