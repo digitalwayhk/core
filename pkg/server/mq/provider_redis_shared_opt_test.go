@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/digitalwayhk/core/pkg/server/ownership"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
@@ -158,4 +159,82 @@ func TestRedisOutboxLeaderArbitrationAndFailover(t *testing.T) {
 		ok, e := p.TryHoldOutboxLeader(ctx, "users", "holder-b", 150*time.Millisecond)
 		return e == nil && ok
 	}, time.Second, 20*time.Millisecond)
+}
+
+type sharedBatchClaimAuditHook struct {
+	fullWindowClaims atomic.Int64
+	targetedClaims   atomic.Int64
+}
+
+func (*sharedBatchClaimAuditHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (*sharedBatchClaimAuditHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (h *sharedBatchClaimAuditHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		a := cmd.Args()
+		if len(a) > 1 && (cmd.Name() == "eval" || cmd.Name() == "evalsha") {
+			code := fmt.Sprint(a[1])
+			switch code {
+			case redisSharedBatchClaimScript, redisScriptSHA1(redisSharedBatchClaimScript):
+				h.fullWindowClaims.Add(1)
+			case redisSharedBatchTargetedClaimScript, redisScriptSHA1(redisSharedBatchTargetedClaimScript):
+				h.targetedClaims.Add(1)
+			}
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func TestRedisSharedBatchZeroRangeOnSingleAndDirectAdmit(t *testing.T) {
+	t.Setenv("CORE_MQ_KEYED_MIN_POLL_MS", "5")
+	p := newWindowRedisProvider(t)
+	ctx := context.Background()
+	hook := &sharedBatchClaimAuditHook{}
+	p.client.AddHook(hook)
+
+	var mu sync.Mutex
+	seenByKey := map[string][]string{}
+	var handled atomic.Int32
+	stop, err := p.SubscribeSharedKeyBatchReliable(ctx, "shared-batch-zero-range", ReliableSubscribeOptions{
+		Group:          "g",
+		Consumer:       "c1",
+		SharedKeys:     true,
+		KeyConcurrency: 8,
+		Count:          32,
+	}, 2, func(_ context.Context, key string, rows []*Message) error {
+		mu.Lock()
+		for _, row := range rows {
+			seenByKey[key] = append(seenByKey[key], string(row.Data))
+		}
+		mu.Unlock()
+		handled.Add(int32(len(rows)))
+		return nil
+	})
+	require.NoError(t, err)
+	defer stop()
+
+	// Phase 1: distinct keys -> zero full-window/targeted claim scripts.
+	for i := 0; i < 6; i++ {
+		key := fmt.Sprintf("u-%d", i)
+		require.NoError(t, p.Publish(ctx, "shared-batch-zero-range", []byte("m0"), &PublishOptions{OrderingKey: key}))
+	}
+	require.Eventually(t, func() bool {
+		return handled.Load() == 6 && p.client.XPending(ctx, p.streamKey("shared-batch-zero-range"), "g").Val().Count == 0
+	}, 3*time.Second, 5*time.Millisecond)
+	require.Zero(t, hook.fullWindowClaims.Load())
+	require.Zero(t, hook.targetedClaims.Load())
+
+	// Phase 2: same-key burst exceeding MaxBatch=2 -> direct admit takes [0,1] and PEL targeted/single takes tail [2,3] in FIFO order.
+	for i := 0; i < 4; i++ {
+		require.NoError(t, p.Publish(ctx, "shared-batch-zero-range", []byte(fmt.Sprintf("p%d", i)), &PublishOptions{OrderingKey: "hot"}))
+	}
+	require.Eventually(t, func() bool {
+		return handled.Load() == 10 && p.client.XPending(ctx, p.streamKey("shared-batch-zero-range"), "g").Val().Count == 0
+	}, 3*time.Second, 5*time.Millisecond)
+	require.Zero(t, hook.fullWindowClaims.Load(), "must never fall back to full-window O(W) XRANGE scan")
+	require.EqualValues(t, 2, p.deliveryMetrics.batchPeak.Load())
+	mu.Lock()
+	require.Equal(t, []string{"p0", "p1", "p2", "p3"}, seenByKey["hot"])
+	mu.Unlock()
 }

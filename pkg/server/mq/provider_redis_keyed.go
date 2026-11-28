@@ -121,6 +121,33 @@ func canDirectAdmitDistinctRows(rows []redis.XMessage, window int64) bool {
 	return true
 }
 
+func groupDirectBatchRows(rows []redis.XMessage, window int64, batchLimit int) (heads []redis.XMessage, tailsByKey map[string]*reliableKeyedBatchTails, overflow []redis.XMessage, ok bool) {
+	if len(rows) == 0 || int64(len(rows)) > window || batchLimit <= 1 {
+		return nil, nil, nil, false
+	}
+	tailsByKey = make(map[string]*reliableKeyedBatchTails)
+	heads = make([]redis.XMessage, 0, len(rows))
+	for _, row := range rows {
+		k := string(redisMessageData(row.Values["ordering_key"]))
+		if k == "" {
+			return nil, nil, nil, false
+		}
+		entry, exists := tailsByKey[k]
+		if !exists {
+			tailsByKey[k] = &reliableKeyedBatchTails{}
+			heads = append(heads, row)
+			continue
+		}
+		if 1+len(entry.ids) < batchLimit {
+			entry.ids = append(entry.ids, row.ID)
+			entry.data = append(entry.data, redisMessageData(row.Values["data"]))
+		} else {
+			overflow = append(overflow, row)
+		}
+	}
+	return heads, tailsByKey, overflow, true
+}
+
 func (r *RedisStreamProvider) readReliableKeyedWithPending(ctx context.Context, key, subject string, options ReliableSubscribeOptions, window int64) (rows []redis.XMessage, pendingBefore int64, wasEmpty bool, requested int64, err error) {
 	if options.scopeMarker != "" {
 		pending, err := r.client.XPending(ctx, key, options.Group).Result()
@@ -295,6 +322,10 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 		metrics.queuedWork.Store(0)
 	}()
 	minPoll := redisKeyedMinPollInterval()
+	knownCap := window
+	if options.SharedKeys && options.batchLimit > 1 {
+		knownCap = 2 * window
+	}
 	var lastPollAt, lastRenewAt time.Time
 	dirtyForPoll := true
 	forceImmediatePoll := true
@@ -308,11 +339,15 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 	forget := func(key string) {
 		if task := tasks[key]; task != nil {
 			delete(known, task.work.id)
+			for _, tid := range task.work.tailIDs {
+				delete(known, tid)
+				delete(readTimes, tid)
+			}
 			delete(tasks, key)
 		}
 	}
 	remember := func(task *redisKeyedTask, id string) {
-		if options.SharedKeys && int64(len(known)) < window && len(task.work.key) <= redisPendingHintMaxKeyBytes {
+		if options.SharedKeys && int64(len(known)) < knownCap && len(task.work.key) <= redisPendingHintMaxKeyBytes {
 			known[id] = task.work.key
 		}
 	}
@@ -447,6 +482,7 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 					bodies++
 				}
 			}
+			var candidateTails map[string]*reliableKeyedBatchTails
 			if options.SharedKeys {
 				seen := make(map[string]bool, len(pending))
 				for _, row := range pending {
@@ -464,8 +500,12 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 							delete(readTimes, id)
 						}
 					}
+					if options.batchLimit > 1 {
+						candidateTails = make(map[string]*reliableKeyedBatchTails)
+					}
 				}
 				candidate := make(map[string]bool)
+				tailHasHint := make(map[string]bool)
 				readyRows := make([]redis.XMessage, 0, len(pending))
 				var hintIDs []string
 				var hintPositions []int
@@ -478,10 +518,29 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 						err = errors.New("redis-stream: pending hint identity missing")
 						break
 					}
-					if int64(len(known)) < window && len(ordering) <= redisPendingHintMaxKeyBytes {
+					if int64(len(known)) < knownCap && len(ordering) <= redisPendingHintMaxKeyBytes {
 						known[row.ID] = ordering
 					}
-					if tasks[ordering] != nil || candidate[ordering] {
+					if tasks[ordering] != nil {
+						continue
+					}
+					if candidate[ordering] {
+						if candidateTails != nil {
+							entry := candidateTails[ordering]
+							if entry == nil {
+								entry = &reliableKeyedBatchTails{}
+								candidateTails[ordering] = entry
+							}
+							if 1+len(entry.ids) < options.batchLimit {
+								entry.ids = append(entry.ids, row.ID)
+								if redisPendingHint(row) {
+									tailHasHint[ordering] = true
+									entry.data = nil
+								} else if !tailHasHint[ordering] {
+									entry.data = append(entry.data, redisMessageData(row.Values["data"]))
+								}
+							}
+						}
 						continue
 					}
 					if redisPendingHint(row) {
@@ -516,7 +575,7 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 				continue
 			}
 			observeRedisKeyedRead(ctx, startedAt, readAt, "reclaim", key, options.Group, pending)
-			for _, work := range r.reliableKeyedWorks(ctx, key, subject, options, pending, handler) {
+			for _, work := range r.reliableKeyedWorksWithBatch(ctx, key, subject, options, pending, candidateTails, handler) {
 				if task, exists := tasks[work.key]; exists {
 					remember(task, work.id)
 					continue
@@ -553,27 +612,65 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 					metrics.newRead.Add(1)
 					metrics.publishToReadNanos.Add(redisMessageAge(message.ID, readAt).Nanoseconds())
 				}
-				if wasEmpty && len(tasks) == 0 && cursor == "0-0" && canDirectAdmitDistinctRows(rows, window) {
-					for _, work := range r.reliableKeyedWorks(ctx, key, subject, options, rows, handler) {
-						if task, exists := tasks[work.key]; exists {
-							remember(task, work.id)
-							continue
+				directAdmitted := false
+				if wasEmpty && len(tasks) == 0 && cursor == "0-0" {
+					if options.SharedKeys && options.batchLimit > 1 {
+						if heads, tailsByKey, overflow, ok := groupDirectBatchRows(rows, window, options.batchLimit); ok {
+							directAdmitted = true
+							for _, work := range r.reliableKeyedWorksWithBatch(ctx, key, subject, options, heads, tailsByKey, handler) {
+								if task, exists := tasks[work.key]; exists {
+									remember(task, work.id)
+									continue
+								}
+								if int64(len(tasks)) == window {
+									break
+								}
+								work = r.observeRedisKeyedWork(ctx, work, key, options.Group, readAt, readAt, true, metrics)
+								sequence++
+								tasks[work.key] = &redisKeyedTask{work: work, sequence: sequence}
+								remember(tasks[work.key], work.id)
+								for _, tid := range work.tailIDs {
+									remember(tasks[work.key], tid)
+								}
+								admitted = true
+							}
+							for _, extra := range overflow {
+								k := string(redisMessageData(extra.Values["ordering_key"]))
+								if int64(len(known)) < knownCap && len(k) <= redisPendingHintMaxKeyBytes {
+									known[extra.ID] = k
+								}
+								if int64(len(readTimes)) < knownCap {
+									readTimes[extra.ID] = readAt
+								}
+							}
+							if len(overflow) > 0 || (int64(len(tasks)) < window && requested > 0 && int64(len(rows)) == requested) {
+								dirtyForPoll = true
+							}
 						}
-						if int64(len(tasks)) == window {
-							break
+					} else if canDirectAdmitDistinctRows(rows, window) {
+						directAdmitted = true
+						for _, work := range r.reliableKeyedWorks(ctx, key, subject, options, rows, handler) {
+							if task, exists := tasks[work.key]; exists {
+								remember(task, work.id)
+								continue
+							}
+							if int64(len(tasks)) == window {
+								break
+							}
+							work = r.observeRedisKeyedWork(ctx, work, key, options.Group, readAt, readAt, true, metrics)
+							sequence++
+							tasks[work.key] = &redisKeyedTask{work: work, sequence: sequence}
+							remember(tasks[work.key], work.id)
+							admitted = true
 						}
-						work = r.observeRedisKeyedWork(ctx, work, key, options.Group, readAt, readAt, true, metrics)
-						sequence++
-						tasks[work.key] = &redisKeyedTask{work: work, sequence: sequence}
-						remember(tasks[work.key], work.id)
-						admitted = true
+						if int64(len(tasks)) < window && requested > 0 && int64(len(rows)) == requested {
+							dirtyForPoll = true
+						}
 					}
-					if int64(len(tasks)) < window && requested > 0 && int64(len(rows)) == requested {
-						dirtyForPoll = true
-					}
-				} else {
+				}
+				if !directAdmitted {
 					for _, message := range rows {
-						if int64(len(readTimes)) < window {
+						if int64(len(readTimes)) < knownCap {
 							readTimes[message.ID] = readAt
 						}
 					}

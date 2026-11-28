@@ -123,9 +123,16 @@ type ReliableSubscribeOptions struct {
 	// lifecycle 仅由 MQManager 从已冻结的 Subject manifest 注入。
 	// 应用必须通过 RequireMessageLifecycle 声明策略，不能绕过 Manager 设置。
 	lifecycle *LifecyclePolicy
-	// batch仅由显式原组批量入口装配；旧单条接口零值保持。
+	// batch仅由显式原组批量入口装配；旧单条接口零值保持（指针字段保持结构可比较）。
 	batchLimit   int
 	batchHandler *sharedKeyBatchCallback
+	batchPlan    *reliableKeyedBatchPlan
+}
+
+type reliableKeyedBatchPlan struct {
+	known    bool
+	tailIDs  []string
+	tailData [][]byte
 }
 
 // ReliableMQProvider 是 MQProvider 的可选可靠消费能力。

@@ -81,31 +81,14 @@ func (r *redisOwnedReader) dynamicSubjectMessages(ctx context.Context, subject s
 		return rows, nil
 	}
 	observeRedisKeyedRead(ctx, started, time.Now(), "pending_scan", stream, m.Group, rows)
-	pending, err := p.client.XPending(ctx, stream, m.Group).Result()
+	last, _, candidates, skipUnread, err := r.inspectSubject(ctx, subject, int64(len(rows)), m.PendingWindow())
 	if err != nil {
 		return nil, err
 	}
 	// 旧卷超出新预算时只恢复，不扩大；无法看全前序时不能准入后页。
-	if pending.Count != int64(len(rows)) || pending.Count >= m.PendingWindow() {
+	if skipUnread {
 		r.metrics.dynamicBackpressure.Add(1)
 		return rows, nil
-	}
-	groups, err := p.client.XInfoGroups(ctx, stream).Result()
-	if err != nil {
-		return nil, err
-	}
-	last := ""
-	for _, group := range groups {
-		if group.Name == m.Group {
-			last = group.LastDeliveredID
-		}
-	}
-	if last == "" {
-		return nil, ownership.ErrUnknown
-	}
-	candidates, err := r.unread(ctx, subject, last)
-	if err != nil {
-		return nil, err
 	}
 	if len(candidates) == 0 {
 		return rows, nil
@@ -143,6 +126,40 @@ func (r *redisOwnedReader) dynamicSubjectMessages(ctx context.Context, subject s
 			r.metrics.publishToReadNanos.Add(redisMessageAge(row.ID, time.Now()).Nanoseconds())
 		}
 		observeRedisKeyedRead(ctx, started, time.Now(), "new", stream, m.Group, entry.Messages)
+	}
+	if len(rows) == 0 && len(entries) > 0 {
+		var directRows []redis.XMessage
+		for _, entry := range entries {
+			directRows = append(directRows, entry.Messages...)
+		}
+		if len(directRows) > 0 && len(directRows) <= len(next) {
+			if int64(len(directRows)) > m.PendingWindow() {
+				return nil, fmt.Errorf("%w: dynamic PEL budget", ownership.ErrCapacity)
+			}
+			matched := true
+			hints := make(map[string]redisOwnedPendingHint, len(directRows))
+			for i := range directRows {
+				if directRows[i].ID != next[i].ID {
+					matched = false
+					break
+				}
+				ordering := string(redisMessageData(directRows[i].Values["ordering_key"]))
+				hint := redisOwnedPendingHint{ordering: ordering, scope: next[i].Key}
+				if len(ordering) <= redisPendingHintMaxKeyBytes {
+					hints[directRows[i].ID] = hint
+				}
+				if directRows[i].Values == nil {
+					directRows[i].Values = map[string]interface{}{}
+				}
+				directRows[i].Values["__core_owned_classification"] = hint
+			}
+			if matched {
+				r.pendingMu.Lock()
+				r.pending[subject] = hints
+				r.pendingMu.Unlock()
+				return directRows, nil
+			}
+		}
 	}
 	rows, _, err = r.pendingRows(ctx, subject, read)
 	if err != nil {

@@ -222,11 +222,11 @@ func (r *redisOwnedReader) observe(ctx context.Context, c ownership.Credential) 
 		if len(selected) > 0 {
 			o.WorkVisible = true
 		}
-		pending, err := r.provider.client.XPending(ctx, r.provider.streamKey(subject), m.Group).Result()
+		last, pendingCount, unread, _, err := r.inspectSubject(ctx, subject, -1, 0)
 		if err != nil {
 			return o, err
 		}
-		if pending.Count > int64(len(rows)) {
+		if pendingCount > int64(len(rows)) {
 			o.Delivered = -1
 			if m.DynamicKeys != nil {
 				o.CapacityBlocked = true
@@ -234,23 +234,7 @@ func (r *redisOwnedReader) observe(ctx context.Context, c ownership.Credential) 
 		} else if o.Delivered >= 0 {
 			o.Delivered += int64(len(selected))
 		}
-		groups, err := r.provider.client.XInfoGroups(ctx, r.provider.streamKey(subject)).Result()
-		if err != nil {
-			return o, err
-		}
-		last := ""
-		for _, group := range groups {
-			if group.Name == m.Group {
-				last = group.LastDeliveredID
-			}
-		}
-		if last == "" {
-			return o, ownership.ErrUnknown
-		}
-		unread, err := r.unread(ctx, subject, last)
-		if err != nil {
-			return o, err
-		}
+		_ = last
 		if int64(len(unread)) > m.PendingWindow() {
 			visible, err := r.mapMessages(subject, c.Key, unread[:m.PendingWindow()], false)
 			if err != nil {

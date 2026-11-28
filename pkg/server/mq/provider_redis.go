@@ -657,6 +657,11 @@ func (r *RedisStreamProvider) RuntimeMetricSnapshot(context.Context) observabili
 	}
 }
 
+type reliableKeyedBatchTails struct {
+	ids  []string
+	data [][]byte
+}
+
 func (r *RedisStreamProvider) reliableKeyedWorks(
 	ctx context.Context,
 	streamKey, subject string,
@@ -664,25 +669,48 @@ func (r *RedisStreamProvider) reliableKeyedWorks(
 	messages []redis.XMessage,
 	handler func(*Message) error,
 ) []reliableKeyedWork {
+	return r.reliableKeyedWorksWithBatch(ctx, streamKey, subject, options, messages, nil, handler)
+}
+
+func (r *RedisStreamProvider) reliableKeyedWorksWithBatch(
+	ctx context.Context,
+	streamKey, subject string,
+	options ReliableSubscribeOptions,
+	messages []redis.XMessage,
+	tailsByKey map[string]*reliableKeyedBatchTails,
+	handler func(*Message) error,
+) []reliableKeyedWork {
 	works := make([]reliableKeyedWork, 0, len(messages))
 	for _, item := range messages {
 		item := item
+		itemOpts := options
 		orderingKey := string(redisMessageData(item.Values["ordering_key"]))
 		workKey := orderingKey
 		if workKey == "" {
 			workKey = "__missing_ordering_key__"
 		}
+		var tailIDs []string
+		if itemOpts.batchLimit > 0 && itemOpts.SharedKeys {
+			plan := &reliableKeyedBatchPlan{known: true}
+			if tails := tailsByKey[orderingKey]; tails != nil && len(tails.ids) > 0 {
+				tailIDs = tails.ids
+				plan.tailIDs = tails.ids
+				plan.tailData = tails.data
+			}
+			itemOpts.batchPlan = plan
+		}
 		works = append(works, reliableKeyedWork{
-			key: workKey,
-			id:  item.ID,
+			key:     workKey,
+			id:      item.ID,
+			tailIDs: tailIDs,
 			run: func() error {
 				if orderingKey == "" {
 					return ErrOrderingKeyRequired
 				}
-				if options.SharedKeys {
-					return r.processSharedReliableMessage(ctx, streamKey, subject, options, item, handler)
+				if itemOpts.SharedKeys {
+					return r.processSharedReliableMessage(ctx, streamKey, subject, itemOpts, item, handler)
 				}
-				return r.processReliableMessage(ctx, streamKey, subject, options, item, handler)
+				return r.processReliableMessage(ctx, streamKey, subject, itemOpts, item, handler)
 			},
 		})
 	}
