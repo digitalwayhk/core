@@ -71,21 +71,69 @@ func (b *MQBridge) RequiresOrderedReliable() bool {
 // Publish serialises env to JSON and delivers it to the MQ provider on subject.
 // IdempotencyKey 与 ShardKey 透传为 PublishOptions，供 provider 做 dedup 与分区。
 func (b *MQBridge) Publish(ctx context.Context, subject string, env *Envelope) error {
-	if env == nil {
-		return ErrInvalidPublishRequest
-	}
-	if b.requireOrderedReliable.Load() && env.ShardKey == "" {
-		return ErrOrderingKeyRequired
-	}
-	data, err := json.Marshal(env)
+	item, err := b.buildMQItem(subject, env)
 	if err != nil {
 		return err
 	}
-	opts := &mq.PublishOptions{
-		IdempotencyKey: env.IdempotencyKey,
-		OrderingKey:    env.ShardKey,
+	return b.manager.Publish(ctx, subject, item.Data, item.Options)
+}
+
+// PublishBatch 使用一次批量发布提交通过基础校验的消息，按 input 顺序返回独立错误。
+func (b *MQBridge) PublishBatch(ctx context.Context, requests []PublishRequest) []error {
+	errs := make([]error, len(requests))
+	if len(requests) == 0 {
+		return errs
 	}
-	return b.manager.Publish(ctx, subject, data, opts)
+	if b == nil || b.manager == nil {
+		for i := range errs {
+			errs[i] = ErrExternalProviderUnavailable
+		}
+		return errs
+	}
+	indices := make([]int, 0, len(requests))
+	items := make([]mq.BatchPublishItem, 0, len(requests))
+	for i, req := range requests {
+		item, err := b.buildMQItem(req.Subject, req.Envelope)
+		if err != nil {
+			errs[i] = err
+			continue
+		}
+		indices = append(indices, i)
+		items = append(items, item)
+	}
+	if len(items) == 0 {
+		return errs
+	}
+	batchErrs := b.manager.PublishBatch(ctx, items)
+	for k, origIdx := range indices {
+		if k < len(batchErrs) {
+			errs[origIdx] = batchErrs[k]
+		} else {
+			errs[origIdx] = ErrExternalProviderUnavailable
+		}
+	}
+	return errs
+}
+
+func (b *MQBridge) buildMQItem(subject string, env *Envelope) (mq.BatchPublishItem, error) {
+	if env == nil {
+		return mq.BatchPublishItem{}, ErrInvalidPublishRequest
+	}
+	if b.requireOrderedReliable.Load() && env.ShardKey == "" {
+		return mq.BatchPublishItem{}, ErrOrderingKeyRequired
+	}
+	data, err := json.Marshal(env)
+	if err != nil {
+		return mq.BatchPublishItem{}, err
+	}
+	return mq.BatchPublishItem{
+		Subject: subject,
+		Data:    data,
+		Options: &mq.PublishOptions{
+			IdempotencyKey: env.IdempotencyKey,
+			OrderingKey:    env.ShardKey,
+		},
+	}, nil
 }
 
 // Subscribe registers an MQ subscription on subject. Each incoming MQ message

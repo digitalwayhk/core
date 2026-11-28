@@ -82,12 +82,12 @@ func (h *sharedGapRecorder) ProcessHook(next redis.ProcessHook) redis.ProcessHoo
 			case redisReliablePlainAckScript.Hash():
 				kind = "ack"
 				id = fmt.Sprint(args[6])
-			case redisSharedReadScript:
+			case redisSharedReadScript, redisScriptSHA1(redisSharedReadScript):
 				kind = "new_read"
-			case redisSharedPendingHintScript:
+			case redisSharedPendingHintScript, redisScriptSHA1(redisSharedPendingHintScript):
 				kind = "pel_read"
 			default:
-				if strings.Contains(script, "SHARED_PENDING_BODY_MISSING") && len(args) == 5 {
+				if (strings.Contains(script, "SHARED_PENDING_BODY_MISSING") || script == redisScriptSHA1(redisPendingBodyScript)) && len(args) == 5 {
 					kind = "body"
 					id = fmt.Sprint(args[4])
 				} else {

@@ -30,6 +30,43 @@ func (r *redisOwnedReader) classify(rows []redis.XMessage, subject string) ([]re
 	return result, nil
 }
 
+const redisOwnershipDynamicReadScript = `
+if redis.call("GET",KEYS[2])~=ARGV[3] then return redis.error_reply("OWNER_MODE_CONFLICT") end
+if redis.call("HGET",KEYS[3],"fingerprint")~=ARGV[10] then return redis.error_reply("OWNER_UNKNOWN") end
+local seq=redis.call("GET",KEYS[4]);if not seq or not string.match(seq,"^[1-9][0-9]*$") then return redis.error_reply("OWNER_UNKNOWN") end
+local count=redis.call("HGET",KEYS[3],"directory_count");local capacity=redis.call("HGET",KEYS[3],"directory_capacity")
+local base=string.sub(KEYS[3],1,-6)
+if redis.call("HGET",KEYS[3],"directory_mode")~="dynamic-v1" or not count or not capacity or not tonumber(count) or not tonumber(capacity) or tonumber(count)>tonumber(capacity) or redis.call("LLEN",base..":directory")~=tonumber(count) then return redis.error_reply("OWNER_UNKNOWN") end
+local last=nil
+for _,group in ipairs(redis.call("XINFO","GROUPS",KEYS[1])) do
+ local name=nil;local delivered=nil
+ for i=1,#group,2 do if group[i]=="name" then name=group[i+1] elseif group[i]=="last-delivered-id" then delivered=group[i+1] end end
+ if name==ARGV[1] then last=delivered end
+end
+if not last then return redis.error_reply("OWNER_UNKNOWN") end
+if last~=ARGV[4] then return nil end
+local old=cjson.decode(ARGV[5]);local incoming=cjson.decode(ARGV[6]);local w=tonumber(ARGV[7]);local u=tonumber(ARGV[8])
+local pending=redis.call("XPENDING",KEYS[1],ARGV[1],"-","+",w+u+1)
+if #pending~=#old then return nil end
+local registered=0;local unknown=0
+local function known(item) return redis.call("HGET",KEYS[3],item.Field)==item.Key end
+for i,item in ipairs(old) do
+ if pending[i][1]~=item.ID then return nil end
+ if known(item) then registered=registered+1 else unknown=unknown+1 end
+end
+local source=redis.call("XRANGE",KEYS[1],"("..last,"+","COUNT",#incoming)
+if #source~=#incoming then return nil end
+local allowed=0
+for i,item in ipairs(incoming) do
+ if source[i][1]~=item.ID then return nil end
+ for j=1,#source[i][2],2 do if source[i][2][j]=="data" and string.len(source[i][2][j+1])>tonumber(ARGV[9]) then return redis.error_reply("OWNER_CAPACITY") end end
+ if known(item) then if registered>=w then break end;registered=registered+1 else if unknown>=u then break end;unknown=unknown+1 end
+ if registered+unknown>w+u then break end
+ allowed=allowed+1
+end
+if allowed==0 then return nil end
+return redis.call("XREADGROUP","GROUP",ARGV[1],ARGV[2],"COUNT",allowed,"STREAMS",KEYS[1],">")`
+
 func (r *redisOwnedReader) dynamicSubjectMessages(ctx context.Context, subject string, read bool) ([]redis.XMessage, error) {
 	m := r.options.Manifest
 	p := r.provider
@@ -93,46 +130,7 @@ func (r *redisOwnedReader) dynamicSubjectMessages(ctx context.Context, subject s
 		return nil, err
 	}
 	base := p.ownershipBase(m.Scope)
-	const script = `
-if redis.call("GET",KEYS[2])~=ARGV[3] then return redis.error_reply("OWNER_MODE_CONFLICT") end
-if redis.call("HGET",KEYS[3],"fingerprint")~=ARGV[10] then return redis.error_reply("OWNER_UNKNOWN") end
-local seq=redis.call("GET",KEYS[4]);if not seq or not string.match(seq,"^[1-9][0-9]*$") then return redis.error_reply("OWNER_UNKNOWN") end
-local count=redis.call("HGET",KEYS[3],"directory_count");local capacity=redis.call("HGET",KEYS[3],"directory_capacity")
-local base=string.sub(KEYS[3],1,-6)
-if redis.call("HGET",KEYS[3],"directory_mode")~="dynamic-v1" or not count or not capacity or not tonumber(count) or not tonumber(capacity) or tonumber(count)>tonumber(capacity) or redis.call("LLEN",base..":directory")~=tonumber(count) then return redis.error_reply("OWNER_UNKNOWN") end
-local last=nil
-for _,group in ipairs(redis.call("XINFO","GROUPS",KEYS[1])) do
- local name=nil;local delivered=nil
- for i=1,#group,2 do if group[i]=="name" then name=group[i+1] elseif group[i]=="last-delivered-id" then delivered=group[i+1] end end
- if name==ARGV[1] then last=delivered end
-end
-if not last then return redis.error_reply("OWNER_UNKNOWN") end
-if last~=ARGV[4] then return nil end
-local old=cjson.decode(ARGV[5]);local incoming=cjson.decode(ARGV[6]);local w=tonumber(ARGV[7]);local u=tonumber(ARGV[8])
-local pending=redis.call("XPENDING",KEYS[1],ARGV[1],"-","+",w+u+1)
-if #pending~=#old then return nil end
-local registered=0;local unknown=0
-local function known(item) return redis.call("HGET",KEYS[3],item.Field)==item.Key end
-for i,item in ipairs(old) do
- if pending[i][1]~=item.ID then return nil end
- if known(item) then registered=registered+1 else unknown=unknown+1 end
-end
-local source=redis.call("XRANGE",KEYS[1],"("..last,"+","COUNT",#incoming)
-if #source~=#incoming then return nil end
-local allowed=0
-for i,item in ipairs(incoming) do
- if source[i][1]~=item.ID then return nil end
- for j=1,#source[i][2],2 do if source[i][2][j]=="data" and string.len(source[i][2][j+1])>tonumber(ARGV[9]) then return redis.error_reply("OWNER_CAPACITY") end end
- if known(item) then if registered>=w then break end;registered=registered+1 else if unknown>=u then break end;unknown=unknown+1 end
- if registered+unknown>w+u then break end
- allowed=allowed+1
-end
-if allowed==0 then return nil end
-return redis.call("XREADGROUP","GROUP",ARGV[1],ARGV[2],"COUNT",allowed,"STREAMS",KEYS[1],">")`
-	args := []any{"eval", script, 4, stream, p.ownerLockKey(subject, m.Group), base + ":meta", base + ":sequence", m.Group, options.Consumer, ownedRedisMarker(m), last, string(oldJSON), string(nextJSON), m.Window, m.DynamicKeys.UnregisteredWindow, m.MaxMessageBytes, m.Fingerprint()}
-	cmd := redis.NewXStreamSliceCmd(ctx, args...)
-	_ = p.client.Process(ctx, cmd)
-	entries, err := cmd.Result()
+	entries, err := p.evalXStreamSliceScript(ctx, redisOwnershipDynamicReadScript, 4, stream, p.ownerLockKey(subject, m.Group), base+":meta", base+":sequence", m.Group, options.Consumer, ownedRedisMarker(m), last, string(oldJSON), string(nextJSON), m.Window, m.DynamicKeys.UnregisteredWindow, m.MaxMessageBytes, m.Fingerprint())
 	if err != nil && err != redis.Nil {
 		return nil, ownershipRedisError(err)
 	}

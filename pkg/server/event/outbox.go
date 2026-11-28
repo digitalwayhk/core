@@ -4,6 +4,9 @@ package event
 import (
 	"context"
 	"errors"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -116,7 +119,13 @@ func newOutboxPublisher(bridge *ServiceEventBridge, options OutboxOptions) (*out
 		options.Interval = 100 * time.Millisecond
 	}
 	if options.BatchSize <= 0 {
-		options.BatchSize = 100
+		batch := 100
+		if raw := strings.TrimSpace(os.Getenv("CORE_OUTBOX_BATCH_SIZE")); raw != "" {
+			if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 1 && parsed <= 2000 {
+				batch = parsed
+			}
+		}
+		options.BatchSize = batch
 	}
 	if options.KeyConcurrency <= 0 {
 		options.KeyConcurrency = 1
@@ -364,6 +373,9 @@ func (p *outboxPublisher) publishKeyedThenMarkBatch(
 	blocked map[string]struct{},
 	marker OutboxBatchMarker,
 ) bool {
+	if p.external && p.bridge != nil && p.bridge.hasBatchExternal() {
+		return p.publishKeyedWaveThenMarkBatch(ctx, items, blocked, marker)
+	}
 	lanes, keys := p.splitUnblockedLanes(items, blocked)
 	if len(keys) == 0 {
 		return false
@@ -375,6 +387,115 @@ func (p *outboxPublisher) publishKeyedThenMarkBatch(
 			blocked[result.key] = struct{}{}
 		}
 		published = append(published, result.published...)
+	}
+	return p.confirmPublishedBatch(ctx, published, blocked, marker)
+}
+
+func (p *outboxPublisher) publishKeyedWaveThenMarkBatch(
+	ctx context.Context,
+	items []OutboxMessage,
+	blocked map[string]struct{},
+	marker OutboxBatchMarker,
+) bool {
+	lanes, keys := p.splitUnblockedLanes(items, blocked)
+	if len(keys) == 0 {
+		return false
+	}
+	p.activeLanes.Store(int64(len(keys)))
+	defer p.activeLanes.Store(0)
+
+	pos := make([]int, len(keys))
+	failed := make([]bool, len(keys))
+	published := make([]OutboxMessage, 0, len(items))
+
+	for {
+		if ctx.Err() != nil {
+			for i, key := range keys {
+				if !failed[i] && pos[i] < len(lanes[key]) {
+					blocked[key] = struct{}{}
+				}
+			}
+			break
+		}
+		waveLaneIndices := make([]int, 0, len(keys))
+		waveItems := make([]OutboxMessage, 0, len(keys))
+		for i, key := range keys {
+			if failed[i] || pos[i] >= len(lanes[key]) {
+				continue
+			}
+			waveLaneIndices = append(waveLaneIndices, i)
+			waveItems = append(waveItems, lanes[key][pos[i]])
+		}
+		if len(waveItems) == 0 {
+			break
+		}
+
+		p.beginOutboxWorker()
+		start := time.Now()
+		p.publishAttempts.Add(uint64(len(waveItems)))
+
+		var admissionErr error
+		if p.admission != nil {
+			admissionErr = p.admission()
+		}
+		reqIndices := make([]int, 0, len(waveItems))
+		requests := make([]PublishRequest, 0, len(waveItems))
+		envelopes := make([]*Envelope, len(waveItems))
+		waveErrs := make([]error, len(waveItems))
+
+		for j, item := range waveItems {
+			if admissionErr != nil {
+				waveErrs[j] = admissionErr
+				continue
+			}
+			env, err := p.buildEnvelope(item)
+			if err != nil {
+				waveErrs[j] = err
+				continue
+			}
+			envelopes[j] = env
+			reqIndices = append(reqIndices, j)
+			requests = append(requests, PublishRequest{
+				Class:    ControlDelivery,
+				External: p.external,
+				Subject:  item.Subject,
+				Envelope: env,
+			})
+		}
+		if len(requests) > 0 {
+			extErrs := p.bridge.publishOutboxWave(ctx, requests)
+			for k, origIdx := range reqIndices {
+				if k < len(extErrs) {
+					waveErrs[origIdx] = extErrs[k]
+				} else {
+					waveErrs[origIdx] = ErrExternalProviderUnavailable
+				}
+			}
+		}
+		p.publishNanos.Add(uint64(time.Since(start)))
+		p.endOutboxWorker()
+
+		for j, item := range waveItems {
+			laneIdx := waveLaneIndices[j]
+			key := keys[laneIdx]
+			err := waveErrs[j]
+			p.recordPublishOutcome(item, envelopes[j], err)
+			if err != nil {
+				p.failures.Add(1)
+				logx.Errorw("event_outbox_publish_failed",
+					logx.Field("service", p.source),
+					logx.Field("event_type", item.EventType),
+					logx.Field("event_id", item.EventID),
+					logx.Field("ordering_key", key),
+					logx.Field("error", err),
+				)
+				failed[laneIdx] = true
+				blocked[key] = struct{}{}
+				continue
+			}
+			pos[laneIdx]++
+			published = append(published, item)
+		}
 	}
 	return p.confirmPublishedBatch(ctx, published, blocked, marker)
 }
@@ -506,15 +627,7 @@ func outboxOrderingKey(item OutboxMessage) string {
 	return item.EventType + ":unknown"
 }
 
-func (p *outboxPublisher) publish(ctx context.Context, item OutboxMessage) error {
-	start := time.Now()
-	p.publishAttempts.Add(1)
-	defer func() { p.publishNanos.Add(uint64(time.Since(start))) }()
-	if p.admission != nil {
-		if err := p.admission(); err != nil {
-			return err
-		}
-	}
+func (p *outboxPublisher) buildEnvelope(item OutboxMessage) (*Envelope, error) {
 	env := NewEnvelope(p.source, item.EventType, item.Payload)
 	if item.EventID != "" {
 		env.ID = item.EventID
@@ -528,12 +641,14 @@ func (p *outboxPublisher) publish(ctx context.Context, item OutboxMessage) error
 	env.ShardKey = item.ShardKey
 	if env.ShardKey == "" {
 		if p.bridge != nil && p.bridge.RequiresOrderedReliable() {
-			return ErrOrderingKeyRequired
+			return nil, ErrOrderingKeyRequired
 		}
 		env.ShardKey = item.EventType + ":" + env.ID
 	}
-	err := p.bridge.Publish(ctx, PublishRequest{Class: ControlDelivery, External: p.external, Subject: item.Subject, Envelope: env})
-	// Outbox 是示例 07 的真实发布路径；必须在此记录发布指标，才能拼出异步边。
+	return env, nil
+}
+
+func (p *outboxPublisher) recordPublishOutcome(item OutboxMessage, env *Envelope, err error) {
 	result := observability.ResultSuccess
 	if err != nil {
 		result = observability.ClassifyError(err)
@@ -543,6 +658,23 @@ func (p *outboxPublisher) publish(ctx context.Context, item OutboxMessage) error
 		subject = env.Subject
 	}
 	observability.RecordEventPublish(p.source, subject, item.EventType, result)
+}
+
+func (p *outboxPublisher) publish(ctx context.Context, item OutboxMessage) error {
+	start := time.Now()
+	p.publishAttempts.Add(1)
+	defer func() { p.publishNanos.Add(uint64(time.Since(start))) }()
+	if p.admission != nil {
+		if err := p.admission(); err != nil {
+			return err
+		}
+	}
+	env, err := p.buildEnvelope(item)
+	if err != nil {
+		return err
+	}
+	err = p.bridge.Publish(ctx, PublishRequest{Class: ControlDelivery, External: p.external, Subject: item.Subject, Envelope: env})
+	p.recordPublishOutcome(item, env, err)
 	return err
 }
 

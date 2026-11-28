@@ -62,10 +62,7 @@ func (r *RedisStreamProvider) SubscribeSharedKeyBatchReliable(ctx context.Contex
 
 func (r *RedisStreamProvider) processSharedReliableBatch(ctx context.Context, stream, subject string, o ReliableSubscribeOptions, head redis.XMessage) (result error) {
 	ordering := string(redisMessageData(head.Values["ordering_key"]))
-	args := []any{"eval", redisSharedBatchClaimScript, 3, stream, o.ownerKey, r.ownerLockKey(subject, o.Group), o.Group, head.ID, o.ownerToken, redisSharedMarker(o), ordering, sharedRedisWindow(o), o.batchLimit, o.Consumer}
-	cmd := redis.NewXMessageSliceCmd(ctx, args...)
-	_ = r.client.Process(ctx, cmd)
-	rows, err := cmd.Result()
+	rows, err := r.evalXMessageSliceScript(ctx, redisSharedBatchClaimScript, 3, stream, o.ownerKey, r.ownerLockKey(subject, o.Group), o.Group, head.ID, o.ownerToken, redisSharedMarker(o), ordering, sharedRedisWindow(o), o.batchLimit, o.Consumer)
 	if err != nil {
 		return err
 	}

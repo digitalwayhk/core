@@ -208,6 +208,31 @@ func (s *Stream) SubscriberCount(eventType string) int {
 	return count
 }
 
+func (s *Stream) hasDeliverableLocalSubscribers(envType string, isControl bool) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.handlers[envType]) > 0 || len(s.anyHandlers) > 0 {
+		return true
+	}
+	if !isControl {
+		return false
+	}
+	for _, entry := range s.controls[envType] {
+		if !entry.brokerOnly {
+			return true
+		}
+	}
+	for _, entry := range s.anyControls {
+		if !entry.brokerOnly {
+			return true
+		}
+	}
+	return false
+}
+
 // hasBrokerControlHandlers在同一订阅快照中判断原控制处理器是否参与本批，避免聚合越过其前序。
 func (s *Stream) hasBrokerControlHandlers(rows []*Envelope, subject, group string) bool {
 	s.mu.RLock()

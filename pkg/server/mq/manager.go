@@ -162,12 +162,73 @@ func (m *MQManager) Health(ctx context.Context) error {
 	return m.current.Health(ctx)
 }
 
-// Publish 将消息交给当前 Provider；迁移双写阶段会透明地改由 Switcher 发布。
-func (m *MQManager) Publish(ctx context.Context, subject string, data []byte, opts *PublishOptions) error {
-	if err := m.lifecycle.allowPublish(subject); err != nil {
-		m.lifecycle.recordPublishRejected(subject)
-		return err
+// PublishBatch 逐条执行生命周期发布准入，并在未处于双写切换期且当前 Provider
+// 实现 BatchMQProvider 时通过单次批量接口提交；否则透明回退逐条 Publish。
+func (m *MQManager) PublishBatch(ctx context.Context, items []BatchPublishItem) []error {
+	if len(items) == 0 {
+		return nil
 	}
+	errs := make([]error, len(items))
+	if len(items) == 1 {
+		errs[0] = m.Publish(ctx, items[0].Subject, items[0].Data, items[0].Options)
+		return errs
+	}
+	allowedIndices := make([]int, 0, len(items))
+	allowedItems := make([]BatchPublishItem, 0, len(items))
+	for i, item := range items {
+		if err := m.lifecycle.allowPublish(item.Subject); err != nil {
+			m.lifecycle.recordPublishRejected(item.Subject)
+			errs[i] = err
+			continue
+		}
+		allowedIndices = append(allowedIndices, i)
+		allowedItems = append(allowedItems, item)
+	}
+	if len(allowedItems) == 0 {
+		return errs
+	}
+
+	m.mu.RLock()
+	if m.closed || m.current == nil {
+		m.mu.RUnlock()
+		for _, idx := range allowedIndices {
+			errs[idx] = ErrNotConnected
+		}
+		return errs
+	}
+	switcher := m.switcher
+	if switcher == nil {
+		if batchProvider, ok := m.current.(BatchMQProvider); ok {
+			batchErrs := batchProvider.PublishBatch(ctx, allowedItems)
+			m.mu.RUnlock()
+			for k, origIdx := range allowedIndices {
+				var err error
+				if k < len(batchErrs) {
+					err = batchErrs[k]
+				} else {
+					err = ErrNotConnected
+				}
+				if err != nil {
+					m.lifecycle.recordPublishRejected(items[origIdx].Subject)
+				}
+				errs[origIdx] = err
+			}
+			return errs
+		}
+	}
+	m.mu.RUnlock()
+
+	for k, origIdx := range allowedIndices {
+		item := allowedItems[k]
+		if err := m.publishAdmitted(ctx, item.Subject, item.Data, item.Options); err != nil {
+			m.lifecycle.recordPublishRejected(item.Subject)
+			errs[origIdx] = err
+		}
+	}
+	return errs
+}
+
+func (m *MQManager) publishAdmitted(ctx context.Context, subject string, data []byte, opts *PublishOptions) error {
 	m.mu.RLock()
 	if m.closed || m.current == nil {
 		m.mu.RUnlock()
@@ -177,19 +238,12 @@ func (m *MQManager) Publish(ctx context.Context, subject string, data []byte, op
 	if switcher == nil {
 		err := m.current.Publish(ctx, subject, data, opts)
 		m.mu.RUnlock()
-		if err != nil {
-			m.lifecycle.recordPublishRejected(subject)
-		}
 		return err
 	}
 	m.mu.RUnlock()
 
 	if switcher.Stage() == SwitchStageDoubleWrite {
-		err := switcher.DoubleWritePublish(ctx, subject, data, opts)
-		if err != nil {
-			m.lifecycle.recordPublishRejected(subject)
-		}
-		return err
+		return switcher.DoubleWritePublish(ctx, subject, data, opts)
 	}
 
 	m.mu.RLock()
@@ -197,7 +251,16 @@ func (m *MQManager) Publish(ctx context.Context, subject string, data []byte, op
 	if m.closed || m.current == nil {
 		return ErrNotConnected
 	}
-	err := m.current.Publish(ctx, subject, data, opts)
+	return m.current.Publish(ctx, subject, data, opts)
+}
+
+// Publish 将消息交给当前 Provider；迁移双写阶段会透明地改由 Switcher 发布。
+func (m *MQManager) Publish(ctx context.Context, subject string, data []byte, opts *PublishOptions) error {
+	if err := m.lifecycle.allowPublish(subject); err != nil {
+		m.lifecycle.recordPublishRejected(subject)
+		return err
+	}
+	err := m.publishAdmitted(ctx, subject, data, opts)
 	if err != nil {
 		m.lifecycle.recordPublishRejected(subject)
 	}

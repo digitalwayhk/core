@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"hash/fnv"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,6 +48,12 @@ type PublishRequest struct {
 
 type ExternalPublisher interface {
 	Publish(ctx context.Context, subject string, env *Envelope) error
+}
+
+// BatchExternalPublisher 是 ExternalPublisher 的可选批量外发扩展。
+// 按 requests 位置返回等长错误切片，未实现时由 ServiceEventBridge 回退逐条 Publish。
+type BatchExternalPublisher interface {
+	PublishBatch(ctx context.Context, requests []PublishRequest) []error
 }
 
 type ExternalSubscriber interface {
@@ -159,7 +168,13 @@ func NewServiceEventBridge(stream *Stream, options ServiceEventBridgeOptions) *S
 		options.ControlQueueSize = 256
 	}
 	if options.ControlShards <= 0 {
-		options.ControlShards = 8
+		shards := 8
+		if raw := strings.TrimSpace(os.Getenv("CORE_EVENT_CONTROL_SHARDS")); raw != "" {
+			if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 1 && parsed <= 128 {
+				shards = parsed
+			}
+		}
+		options.ControlShards = shards
 	}
 	if options.ControlEnqueueTimeout <= 0 {
 		options.ControlEnqueueTimeout = defaultControlEnqueueTimeout
@@ -711,6 +726,114 @@ func (b *ServiceEventBridge) externalPublisher() ExternalPublisher {
 	publisher := b.external
 	b.externalMu.RUnlock()
 	return publisher
+}
+
+func (b *ServiceEventBridge) hasBatchExternal() bool {
+	if b == nil {
+		return false
+	}
+	_, ok := b.externalPublisher().(BatchExternalPublisher)
+	return ok
+}
+
+func (b *ServiceEventBridge) publishOutboxWave(ctx context.Context, requests []PublishRequest) []error {
+	errs := make([]error, len(requests))
+	if len(requests) == 0 {
+		return errs
+	}
+	if b == nil || b.closed.Load() {
+		for i := range errs {
+			errs[i] = ErrServiceEventBridgeClosed
+		}
+		return errs
+	}
+	extPub := b.externalPublisher()
+	if err := b.orderedReliableRequiredButUnavailable(); err != nil {
+		for i, req := range requests {
+			if req.External {
+				errs[i] = err
+			}
+		}
+	}
+	extIndices := make([]int, 0, len(requests))
+	extReqs := make([]PublishRequest, 0, len(requests))
+	for i, req := range requests {
+		if errs[i] != nil {
+			continue
+		}
+		if req.Envelope == nil || req.Envelope.Type == "" {
+			errs[i] = ErrInvalidPublishRequest
+			continue
+		}
+		if req.Class != ControlDelivery && req.Class != ObserverDelivery {
+			errs[i] = ErrInvalidPublishRequest
+			continue
+		}
+		if req.External && extPub == nil {
+			errs[i] = ErrExternalProviderUnavailable
+			continue
+		}
+		isControl := req.Class == ControlDelivery
+		hasLocal := b.stream != nil && b.stream.hasDeliverableLocalSubscribers(req.Envelope.Type, isControl)
+		env := req.Envelope
+		if hasLocal || req.BuildData != nil {
+			env = cloneEnvelope(req.Envelope)
+			if req.BuildData != nil {
+				data, err := req.BuildData()
+				if err != nil {
+					errs[i] = err
+					continue
+				}
+				env.Data = data
+				if len(data) > 0 && env.DataContentType == "" {
+					env.DataContentType = "application/json"
+				}
+			}
+		}
+		if hasLocal {
+			_ = b.stream.Publish(ctx, env)
+			if isControl {
+				if err := b.stream.PublishControl(ctx, env); err != nil {
+					b.publishFailures.Add(1)
+					errs[i] = err
+					continue
+				}
+			}
+		}
+		if req.External {
+			reqCopy := req
+			reqCopy.Envelope = env
+			extIndices = append(extIndices, i)
+			extReqs = append(extReqs, reqCopy)
+		}
+	}
+	if len(extReqs) == 0 {
+		return errs
+	}
+	if batchExt, ok := extPub.(BatchExternalPublisher); ok {
+		batchErrs := batchExt.PublishBatch(ctx, extReqs)
+		for k, origIdx := range extIndices {
+			var err error
+			if k < len(batchErrs) {
+				err = batchErrs[k]
+			} else {
+				err = ErrExternalProviderUnavailable
+			}
+			if err != nil {
+				b.publishFailures.Add(1)
+				errs[origIdx] = err
+			}
+		}
+		return errs
+	}
+	for k, origIdx := range extIndices {
+		req := extReqs[k]
+		if err := extPub.Publish(ctx, req.Subject, req.Envelope); err != nil {
+			b.publishFailures.Add(1)
+			errs[origIdx] = err
+		}
+	}
+	return errs
 }
 
 func (b *ServiceEventBridge) controlShard(env *Envelope) int {

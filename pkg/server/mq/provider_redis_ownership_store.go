@@ -60,6 +60,22 @@ func (r *RedisStreamProvider) OwnershipStore(context.Context) (ownership.Store, 
 	return &redisOwnershipStore{r}, nil
 }
 
+var (
+	redisOwnershipProvisionScript = redis.NewScript(`
+local meta=redis.call("EXISTS",KEYS[1]);local seq=redis.call("EXISTS",KEYS[2])
+if meta~=0 or seq~=0 then
+ if meta~=1 or seq~=1 or redis.call("HGET",KEYS[1],"fingerprint")~=ARGV[1] then return redis.error_reply("OWNER_UNKNOWN") end
+ local value=redis.call("GET",KEYS[2]);if not value or not string.match(value,"^[1-9][0-9]*$") then return redis.error_reply("OWNER_UNKNOWN") end
+ return 1
+end
+redis.call("SET",KEYS[2],ARGV[3])
+redis.call("HSET",KEYS[1],"fingerprint",ARGV[1],"manifest",ARGV[2],"service",ARGV[4],"lease",ARGV[5],"references",ARGV[6],"enabled","1")
+for i=7,#ARGV,2 do redis.call("HSET",KEYS[1],ARGV[i],ARGV[i+1]) end
+return 1`)
+
+	redisOwnershipManifestScript = redis.NewScript(`local sequence=redis.call("GET",KEYS[2]);if not sequence or not string.match(sequence,"^[1-9][0-9]*$") then return redis.error_reply("OWNER_UNKNOWN") end;local manifest=redis.call("HGET",KEYS[1],"manifest");if not manifest then return redis.error_reply("OWNER_UNKNOWN") end;return manifest`)
+)
+
 // ProvisionOwnership 是显式维护初始化；现有元数据不匹配或序列丢失时拒绝重建。
 func (r *RedisStreamProvider) ProvisionOwnership(ctx context.Context, manifest ownership.Manifest, epochFloor int64) error {
 	manifest = manifest.Normalize()
@@ -87,23 +103,13 @@ func (r *RedisStreamProvider) ProvisionOwnership(ctx context.Context, manifest o
 	for _, key := range manifest.Keys {
 		args = append(args, "key:"+ownershipDigest(key), key)
 	}
-	return ownershipRedisError(redis.NewScript(`
-local meta=redis.call("EXISTS",KEYS[1]);local seq=redis.call("EXISTS",KEYS[2])
-if meta~=0 or seq~=0 then
- if meta~=1 or seq~=1 or redis.call("HGET",KEYS[1],"fingerprint")~=ARGV[1] then return redis.error_reply("OWNER_UNKNOWN") end
- local value=redis.call("GET",KEYS[2]);if not value or not string.match(value,"^[1-9][0-9]*$") then return redis.error_reply("OWNER_UNKNOWN") end
- return 1
-end
-redis.call("SET",KEYS[2],ARGV[3])
-redis.call("HSET",KEYS[1],"fingerprint",ARGV[1],"manifest",ARGV[2],"service",ARGV[4],"lease",ARGV[5],"references",ARGV[6],"enabled","1")
-for i=7,#ARGV,2 do redis.call("HSET",KEYS[1],ARGV[i],ARGV[i+1]) end
-return 1`).Run(ctx, r.client, []string{base + ":meta", base + ":sequence"}, args...).Err())
+	return ownershipRedisError(redisOwnershipProvisionScript.Run(ctx, r.client, []string{base + ":meta", base + ":sequence"}, args...).Err())
 }
 
 func (s *redisOwnershipStore) manifest(ctx context.Context, scope string) (ownership.Manifest, error) {
 	var m ownership.Manifest
 	base := s.provider.ownershipBase(scope)
-	raw, err := redis.NewScript(`local sequence=redis.call("GET",KEYS[2]);if not sequence or not string.match(sequence,"^[1-9][0-9]*$") then return redis.error_reply("OWNER_UNKNOWN") end;local manifest=redis.call("HGET",KEYS[1],"manifest");if not manifest then return redis.error_reply("OWNER_UNKNOWN") end;return manifest`).Run(ctx, s.provider.client, []string{base + ":meta", base + ":sequence"}).Text()
+	raw, err := redisOwnershipManifestScript.Run(ctx, s.provider.client, []string{base + ":meta", base + ":sequence"}).Text()
 	if errors.Is(err, redis.Nil) {
 		return m, ownership.ErrUnknown
 	}
@@ -141,6 +147,32 @@ func ownershipCredentialArgs(c ownership.Credential) []any {
 	return []any{"key:" + ownershipDigest(c.Key), c.Key, c.Token, strconv.FormatInt(c.Epoch, 10), c.InstanceID, c.SessionID, c.Service}
 }
 
+var (
+	redisOwnershipAcquireScript = redis.NewScript(redisOwnershipMetadataGuard + `
+if redis.call("HGET",KEYS[1],"service")~=ARGV[6] or redis.call("HGET",KEYS[1],"lease")~=ARGV[4] then return redis.error_reply("OWNER_UNKNOWN") end
+if redis.call("HGET",KEYS[1],"enabled")~="1" then return redis.error_reply("OWNER_NOT_READY") end
+if redis.call("EXISTS",KEYS[3])~=0 then return redis.error_reply("OWNER_BUSY") end
+redis.call("INCR",KEYS[2]);local epoch=redis.call("GET",KEYS[2])
+redis.call("HSET",KEYS[3],"scope",ARGV[5],"key",ARGV[2],"token",ARGV[3],"epoch",epoch,"service",ARGV[6],"instance",ARGV[7],"session",ARGV[8],"ready","0")
+redis.call("PEXPIRE",KEYS[3],ARGV[4]);return epoch`)
+
+	redisOwnershipRenewScript = redis.NewScript(redisOwnershipCredentialGuard + `
+if redis.call("HGET",KEYS[1],"lease")~=ARGV[8] then return redis.error_reply("OWNER_UNKNOWN") end
+return redis.call("PEXPIRE",KEYS[3],ARGV[8])`)
+
+	redisOwnershipReadyScript = redis.NewScript(redisOwnershipCredentialGuard + `return redis.call("HSET",KEYS[3],"ready","1")`)
+
+	redisOwnershipValidateScript = redis.NewScript(redisOwnershipCredentialGuard + `
+if ARGV[8]=="1" and redis.call("HGET",KEYS[3],"ready")~="1" then return redis.error_reply("OWNER_NOT_READY") end
+return 1`)
+
+	redisOwnershipReleaseScript = redis.NewScript(redisOwnershipCredentialGuard + `return redis.call("DEL",KEYS[3])`)
+
+	redisOwnershipResolveScript = redis.NewScript(redisOwnershipMetadataGuard + `
+if redis.call("HGET",KEYS[3],"ready")~="1" then return redis.error_reply("OWNER_NOT_READY") end
+return redis.call("HMGET",KEYS[3],"service","instance","session","epoch","token")`)
+)
+
 // Acquire 原子取得声明键并生成正序列凭据，不自动恢复未知序列。
 func (s *redisOwnershipStore) Acquire(ctx context.Context, c ownership.Credential, ttl time.Duration) (ownership.Credential, error) {
 	if c.Epoch != 0 || c.Token != "" {
@@ -158,13 +190,7 @@ func (s *redisOwnershipStore) Acquire(ctx context.Context, c ownership.Credentia
 	c.Token = hex.EncodeToString(token[:])
 	c.Epoch = 0
 	args := []any{"key:" + ownershipDigest(c.Key), c.Key, c.Token, ttl.Milliseconds(), c.Scope, c.Service, c.InstanceID, c.SessionID}
-	epoch, err := redis.NewScript(redisOwnershipMetadataGuard+`
-if redis.call("HGET",KEYS[1],"service")~=ARGV[6] or redis.call("HGET",KEYS[1],"lease")~=ARGV[4] then return redis.error_reply("OWNER_UNKNOWN") end
-if redis.call("HGET",KEYS[1],"enabled")~="1" then return redis.error_reply("OWNER_NOT_READY") end
-if redis.call("EXISTS",KEYS[3])~=0 then return redis.error_reply("OWNER_BUSY") end
-redis.call("INCR",KEYS[2]);local epoch=redis.call("GET",KEYS[2])
-redis.call("HSET",KEYS[3],"scope",ARGV[5],"key",ARGV[2],"token",ARGV[3],"epoch",epoch,"service",ARGV[6],"instance",ARGV[7],"session",ARGV[8],"ready","0")
-redis.call("PEXPIRE",KEYS[3],ARGV[4]);return epoch`).Run(ctx, s.provider.client, s.keys(c), args...).Text()
+	epoch, err := redisOwnershipAcquireScript.Run(ctx, s.provider.client, s.keys(c), args...).Text()
 	if err != nil {
 		return ownership.Credential{}, ownershipRedisError(err)
 	}
@@ -181,9 +207,7 @@ func (s *redisOwnershipStore) Renew(ctx context.Context, c ownership.Credential,
 		return ownership.ErrUnknown
 	}
 	args := append(ownershipCredentialArgs(c), ttl.Milliseconds())
-	return ownershipRedisError(redis.NewScript(redisOwnershipCredentialGuard+`
-if redis.call("HGET",KEYS[1],"lease")~=ARGV[8] then return redis.error_reply("OWNER_UNKNOWN") end
-return redis.call("PEXPIRE",KEYS[3],ARGV[8])`).Run(ctx, s.provider.client, s.keys(c), args...).Err())
+	return ownershipRedisError(redisOwnershipRenewScript.Run(ctx, s.provider.client, s.keys(c), args...).Err())
 }
 
 // Ready 在恢复完成后公布当前凭据。
@@ -191,7 +215,7 @@ func (s *redisOwnershipStore) Ready(ctx context.Context, c ownership.Credential)
 	if c.Validate() != nil {
 		return ownership.ErrUnknown
 	}
-	return ownershipRedisError(redis.NewScript(redisOwnershipCredentialGuard+`return redis.call("HSET",KEYS[3],"ready","1")`).Run(ctx, s.provider.client, s.keys(c), ownershipCredentialArgs(c)...).Err())
+	return ownershipRedisError(redisOwnershipReadyScript.Run(ctx, s.provider.client, s.keys(c), ownershipCredentialArgs(c)...).Err())
 }
 
 // Validate 校验当前凭据，按调用方要求同时校验Ready。
@@ -204,9 +228,7 @@ func (s *redisOwnershipStore) Validate(ctx context.Context, c ownership.Credenti
 		want = 1
 	}
 	args := append(ownershipCredentialArgs(c), want)
-	return ownershipRedisError(redis.NewScript(redisOwnershipCredentialGuard+`
-if ARGV[8]=="1" and redis.call("HGET",KEYS[3],"ready")~="1" then return redis.error_reply("OWNER_NOT_READY") end
-return 1`).Run(ctx, s.provider.client, s.keys(c), args...).Err())
+	return ownershipRedisError(redisOwnershipValidateScript.Run(ctx, s.provider.client, s.keys(c), args...).Err())
 }
 
 // Release 只删除当前完整凭据匹配的租约。
@@ -214,15 +236,13 @@ func (s *redisOwnershipStore) Release(ctx context.Context, c ownership.Credentia
 	if c.Validate() != nil {
 		return ownership.ErrUnknown
 	}
-	return ownershipRedisError(redis.NewScript(redisOwnershipCredentialGuard+`return redis.call("DEL",KEYS[3])`).Run(ctx, s.provider.client, s.keys(c), ownershipCredentialArgs(c)...).Err())
+	return ownershipRedisError(redisOwnershipReleaseScript.Run(ctx, s.provider.client, s.keys(c), ownershipCredentialArgs(c)...).Err())
 }
 
 // Resolve 解析并复核Ready凭据，未知状态明确失败。
 func (s *redisOwnershipStore) Resolve(ctx context.Context, scope, key string) (ownership.Credential, error) {
 	c := ownership.Credential{Scope: scope, Key: key}
-	values, err := redis.NewScript(redisOwnershipMetadataGuard+`
-if redis.call("HGET",KEYS[3],"ready")~="1" then return redis.error_reply("OWNER_NOT_READY") end
-return redis.call("HMGET",KEYS[3],"service","instance","session","epoch","token")`).Run(ctx, s.provider.client, s.keys(c), "key:"+ownershipDigest(key), key).Slice()
+	values, err := redisOwnershipResolveScript.Run(ctx, s.provider.client, s.keys(c), "key:"+ownershipDigest(key), key).Slice()
 	if err != nil {
 		return c, ownershipRedisError(err)
 	}

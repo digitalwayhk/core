@@ -53,6 +53,19 @@ type PublishOptions struct {
 	OrderingKey string
 }
 
+// BatchPublishItem 表示一次批量发布中的单条消息及其主题和选项。
+type BatchPublishItem struct {
+	Subject string
+	Data    []byte
+	Options *PublishOptions
+}
+
+// BatchMQProvider 是 MQProvider 的可选批量发布扩展（如 Redis Pipeline XADD）。
+// 返回值与 items 长度一致，按位置返回每条消息的独立错误。
+type BatchMQProvider interface {
+	PublishBatch(ctx context.Context, items []BatchPublishItem) []error
+}
+
 // OrderedReliableCapability 描述 provider 的 ordered-reliable 行为声明。
 // 仅声明不够，必须通过 conformance suite 证明实际行为。
 type OrderedReliableCapability struct {

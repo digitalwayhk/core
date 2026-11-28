@@ -41,9 +41,7 @@ const redisPendingBodyScript = `local rows=redis.call("XRANGE",KEYS[1],ARGV[1],A
 
 // pendingBody保留归属reader原单项读取和错误，不改变PEL。
 func (r *RedisStreamProvider) pendingBody(ctx context.Context, stream, id string) (redis.XMessage, error) {
-	cmd := redis.NewXAutoClaimCmd(ctx, "eval", redisPendingBodyScript, 1, stream, id)
-	_ = r.client.Process(ctx, cmd)
-	rows, _, err := cmd.Result()
+	rows, _, err := r.evalXAutoClaimScript(ctx, redisPendingBodyScript, 1, stream, id)
 	if err != nil {
 		return redis.XMessage{}, err
 	}
@@ -53,22 +51,51 @@ func (r *RedisStreamProvider) pendingBody(ctx context.Context, stream, id string
 	return rows[0], nil
 }
 
+func pipelineHasNoScript(commands []*redis.XAutoClaimCmd, pipelineErr error) bool {
+	if isRedisNoScriptError(pipelineErr) {
+		return true
+	}
+	for _, cmd := range commands {
+		if isRedisNoScriptError(cmd.Err()) {
+			return true
+		}
+	}
+	return false
+}
+
 // pendingBodies仅合并当前原PEL页已选候选的正文读取；数量不超过原window，无第二队列或缓存。
 func (r *RedisStreamProvider) pendingBodies(ctx context.Context, stream string, ids []string) ([]redis.XMessage, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	commands := make([]*redis.XAutoClaimCmd, 0, len(ids))
-	_, pipelineErr := r.client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
-		for _, id := range ids {
-			cmd := redis.NewXAutoClaimCmd(ctx, "eval", redisPendingBodyScript, 1, stream, id)
-			commands = append(commands, cmd)
-			if err := pipe.Process(ctx, cmd); err != nil {
-				return err
+	runPipeline := func(verb, code string) ([]*redis.XAutoClaimCmd, error) {
+		commands := make([]*redis.XAutoClaimCmd, 0, len(ids))
+		_, pipelineErr := r.client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+			for _, id := range ids {
+				cmd := redis.NewXAutoClaimCmd(ctx, verb, code, 1, stream, id)
+				commands = append(commands, cmd)
+				if err := pipe.Process(ctx, cmd); err != nil {
+					return err
+				}
 			}
-		}
-		return nil
-	})
+			return nil
+		})
+		return commands, pipelineErr
+	}
+	verb, code := "eval", redisPendingBodyScript
+	usedSHA := r.isScriptCached(redisPendingBodyScript)
+	if usedSHA {
+		verb, code = "evalsha", redisScriptSHA1(redisPendingBodyScript)
+	}
+	commands, pipelineErr := runPipeline(verb, code)
+	if usedSHA && pipelineHasNoScript(commands, pipelineErr) {
+		r.forgetCachedScript(redisPendingBodyScript)
+		commands, pipelineErr = runPipeline("eval", redisPendingBodyScript)
+		usedSHA = false
+	}
+	if !usedSHA {
+		r.markScriptCached(redisPendingBodyScript, pipelineErr)
+	}
 	rows := make([]redis.XMessage, 0, len(ids))
 	for i, cmd := range commands {
 		result, _, err := cmd.Result()

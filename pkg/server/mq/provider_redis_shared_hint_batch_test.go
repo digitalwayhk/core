@@ -26,7 +26,8 @@ type sharedHintRoundTripHook struct {
 func (*sharedHintRoundTripHook) DialHook(n redis.DialHook) redis.DialHook { return n }
 func sharedHintBodyCommand(cmd redis.Cmder) bool {
 	a := cmd.Args()
-	return len(a) == 5 && cmd.Name() == "eval" && strings.Contains(fmt.Sprint(a[1]), "SHARED_PENDING_BODY_MISSING")
+	return len(a) == 5 && (cmd.Name() == "eval" || cmd.Name() == "evalsha") &&
+		(strings.Contains(fmt.Sprint(a[1]), "SHARED_PENDING_BODY_MISSING") || fmt.Sprint(a[1]) == redisScriptSHA1(redisPendingBodyScript))
 }
 func (h *sharedHintRoundTripHook) body(n int) {
 	if n == 0 {
@@ -48,7 +49,7 @@ func (h *sharedHintRoundTripHook) body(n int) {
 func (h *sharedHintRoundTripHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
 		a := cmd.Args()
-		if len(a) > 1 && a[1] == redisSharedPendingHintScript {
+		if len(a) > 1 && (a[1] == redisSharedPendingHintScript || a[1] == redisScriptSHA1(redisSharedPendingHintScript)) {
 			h.mu.Lock()
 			h.current = 0
 			h.mu.Unlock()

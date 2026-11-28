@@ -3,6 +3,7 @@ package mq
 
 import (
 	"context"
+	"fmt"
 	"github.com/digitalwayhk/core/pkg/server/ownership"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
@@ -64,7 +65,8 @@ func (h *ownershipReadGapHook) ProcessPipelineHook(next redis.ProcessPipelineHoo
 func (h *ownershipReadGapHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
 		args := cmd.Args()
-		if cmd.Name() == "eval" && len(args) > 1 && strings.Contains(args[1].(string), "XREADGROUP") {
+		if len(args) > 1 && ((cmd.Name() == "eval" && strings.Contains(fmt.Sprint(args[1]), "XREADGROUP")) ||
+			(cmd.Name() == "evalsha" && fmt.Sprint(args[1]) == redisScriptSHA1(redisOwnershipDynamicReadScript))) {
 			h.once.Do(h.inject)
 		}
 		return next(ctx, cmd)

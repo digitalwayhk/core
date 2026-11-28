@@ -53,10 +53,8 @@ func (r *RedisStreamProvider) claimReliableKeyedPage(ctx context.Context, key, s
 			args = append(args, options.scopeMessageLimit)
 		}
 	}
-	command := []interface{}{"eval", script, 2, key, r.ownerLockKey(subject, options.Group)}
-	cmd := redis.NewXAutoClaimCmd(ctx, append(command, args...)...)
-	_ = r.client.Process(ctx, cmd)
-	return cmd.Result()
+	keysAndArgs := append([]interface{}{key, r.ownerLockKey(subject, options.Group)}, args...)
+	return r.evalXAutoClaimScript(ctx, script, 2, keysAndArgs...)
 }
 
 func (r *RedisStreamProvider) readReliableKeyed(ctx context.Context, key, subject string, options ReliableSubscribeOptions, count int64) ([]redis.XStream, error) {
@@ -70,10 +68,8 @@ func (r *RedisStreamProvider) readReliableKeyed(ctx context.Context, key, subjec
 			args = append(args, options.scopeMessageLimit)
 		}
 	}
-	command := []interface{}{"eval", script, 2, key, r.ownerLockKey(subject, options.Group)}
-	cmd := redis.NewXStreamSliceCmd(ctx, append(command, args...)...)
-	_ = r.client.Process(ctx, cmd)
-	return cmd.Result()
+	keysAndArgs := append([]interface{}{key, r.ownerLockKey(subject, options.Group)}, args...)
+	return r.evalXStreamSliceScript(ctx, script, 2, keysAndArgs...)
 }
 
 type redisKeyedTask struct {

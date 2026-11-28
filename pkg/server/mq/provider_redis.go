@@ -38,6 +38,7 @@ type RedisStreamProvider struct {
 	reliableMetrics               map[string]*redisReliableSubscriptionMetrics
 	lifecycleMetrics              lifecycleProviderMetrics
 	deliveryMetrics               redisReliableDeliveryMetrics
+	scriptCache                   sync.Map
 	wg                            sync.WaitGroup
 }
 
@@ -111,12 +112,7 @@ func (r *RedisStreamProvider) OrderedReliableInfo() OrderedReliableCapability {
 	return DefaultOrderedReliableCapability()
 }
 
-// Publish appends data to the Redis Stream identified by subject.
-func (r *RedisStreamProvider) Publish(ctx context.Context, subject string, data []byte, opts *PublishOptions) error {
-	if r.client == nil {
-		return ErrNotConnected
-	}
-	key := r.streamKey(subject)
+func (r *RedisStreamProvider) xaddArgs(subject string, data []byte, opts *PublishOptions) *redis.XAddArgs {
 	values := map[string]interface{}{
 		"data": data,
 	}
@@ -126,13 +122,21 @@ func (r *RedisStreamProvider) Publish(ctx context.Context, subject string, data 
 	if opts != nil && opts.OrderingKey != "" {
 		values["ordering_key"] = opts.OrderingKey
 	}
-	args := &redis.XAddArgs{
-		Stream: key,
+	return &redis.XAddArgs{
+		Stream: r.streamKey(subject),
 		Values: values,
 		MaxLen: 0,
 	}
+}
+
+// Publish appends data to the Redis Stream identified by subject.
+func (r *RedisStreamProvider) Publish(ctx context.Context, subject string, data []byte, opts *PublishOptions) error {
+	if r.client == nil {
+		return ErrNotConnected
+	}
+	args := r.xaddArgs(subject, data, opts)
 	ctx, span := otel.Tracer("github.com/digitalwayhk/core/mq").Start(ctx, "redis.publish")
-	span.SetAttributes(attribute.String("messaging.redis.stream_hash", redisLifecycleSubjectHash(key)))
+	span.SetAttributes(attribute.String("messaging.redis.stream_hash", redisLifecycleSubjectHash(args.Stream)))
 	defer span.End()
 	id, err := r.client.XAdd(ctx, args).Result()
 	if err != nil {
@@ -141,6 +145,49 @@ func (r *RedisStreamProvider) Publish(ctx context.Context, subject string, data 
 		span.SetAttributes(attribute.String("messaging.message.id", id))
 	}
 	return err
+}
+
+// PublishBatch 使用一次 Redis Pipeline 批量追加多条消息，按输入顺序返回每条独立错误。
+func (r *RedisStreamProvider) PublishBatch(ctx context.Context, items []BatchPublishItem) []error {
+	if len(items) == 0 {
+		return nil
+	}
+	errs := make([]error, len(items))
+	if r.client == nil {
+		for i := range errs {
+			errs[i] = ErrNotConnected
+		}
+		return errs
+	}
+	if len(items) == 1 {
+		errs[0] = r.Publish(ctx, items[0].Subject, items[0].Data, items[0].Options)
+		return errs
+	}
+	ctx, span := otel.Tracer("github.com/digitalwayhk/core/mq").Start(ctx, "redis.publish_batch")
+	span.SetAttributes(attribute.Int("messaging.batch.message_count", len(items)))
+	defer span.End()
+	cmds := make([]*redis.StringCmd, len(items))
+	_, pipelineErr := r.client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+		for i, item := range items {
+			cmds[i] = pipe.XAdd(ctx, r.xaddArgs(item.Subject, item.Data, item.Options))
+		}
+		return nil
+	})
+	hasFailure := false
+	for i, cmd := range cmds {
+		err := cmd.Err()
+		if err == nil && pipelineErr != nil && cmd.Val() == "" {
+			err = pipelineErr
+		}
+		if err != nil {
+			hasFailure = true
+		}
+		errs[i] = err
+	}
+	if hasFailure {
+		span.SetStatus(codes.Error, "publish_batch_partial_or_failed")
+	}
+	return errs
 }
 
 // Subscribe starts a consumer goroutine that reads from the Redis Stream.
