@@ -53,17 +53,12 @@ func (own *View[T]) Validation(req types.IRequest) error {
 	return nil
 }
 
-var viewModelMap = make(map[string]view.ViewModel)
-
 func getViewModel(item interface{}) *view.ViewModel {
 	if utils.IsPtr(item) {
 		return item.(*view.ViewModel)
 	}
 	logx.Error("getViewModel item is not ptr")
 	return nil
-}
-func getModelT(item interface{}) *entity.Model {
-	return item.(*entity.Model)
 }
 func (own *View[T]) Do(req types.IRequest) (interface{}, error) {
 	list := entity.NewModelList[T](nil)
@@ -130,11 +125,16 @@ func (own *View[T]) getmv(current string) (IManageView, *view.ViewModel) {
 			if ms, ok := own.instance.(IManageService); ok {
 				vm.Name = utils.GetTypeName(own.instance)
 				vm.Title = vm.Name
+				if explicitSvc := resolveManageServiceName(own.instance); explicitSvc != "" {
+					vm.ServiceName = explicitSvc
+				}
 				vm.Commands = make([]*view.CommandModel, 0)
 				vm.Fields = make([]*view.FieldModel, 0)
 				for index, router := range ms.Routers() {
 					info := router.RouterInfo()
-					vm.ServiceName = info.GetServiceName()
+					if info != nil && info.GetServiceName() != "" {
+						vm.ServiceName = info.GetServiceName()
+					}
 					cmd := RouterToLocaleCommand(info, current)
 					if cmd != nil {
 						cmd.Index = index
@@ -189,20 +189,34 @@ func modelToFiled(model interface{}, mv IManageView, current string) []*view.Fie
 	foreignItems := make(map[string]*view.ForeignModel)
 
 	utils.DeepForItem(model, func(field, parent reflect.StructField, kind utils.TypeKind) {
+		if !field.IsExported() {
+			return
+		}
 		if field.Name == "Valid" || field.Name == "Hashcode" || field.Name == "CreatedUser" || field.Name == "UpdatedUser" || field.Name == "ModelState" {
 			return
 		}
-		typeName := field.Type.Name()
-		if field.Type.Kind() == reflect.Ptr {
-			typeName = field.Type.Elem().Name()
+		elemType := field.Type
+		for elemType.Kind() == reflect.Ptr {
+			elemType = elemType.Elem()
 		}
-		if kind == utils.Base || ((kind == utils.Struct || kind == utils.Ptr) && (typeName == "Time" || typeName == "Decimal")) {
+		typeName := elemType.Name()
+		if typeName == "" {
+			typeName = elemType.Kind().String()
+		}
+		isScalarPtr := kind == utils.Ptr &&
+			elemType.Kind() != reflect.Struct &&
+			elemType.Kind() != reflect.Slice &&
+			elemType.Kind() != reflect.Array &&
+			elemType.Kind() != reflect.Map
+		if kind == utils.Base || isScalarPtr || ((kind == utils.Struct || kind == utils.Ptr) && (typeName == "Time" || typeName == "Decimal")) {
 			vfm := getField(field, typeName, current)
 			fields = append(fields, vfm)
 		}
-		if (kind == utils.Struct || kind == utils.Ptr) && (typeName != "Time" && typeName != "Decimal") {
+		if elemType.Kind() == reflect.Struct && typeName != "Time" && typeName != "Decimal" {
 			name, fm := getForeignField(field, model)
-			foreignItems[name] = fm
+			if name != "" && fm != nil {
+				foreignItems[name] = fm
+			}
 		}
 	})
 	count := len(fields)
@@ -310,16 +324,23 @@ var FOREIGNKEY = "foreignkey:"
 var REFERENCES = "references:"
 
 func getForeignField(field reflect.StructField, model interface{}) (string, *view.ForeignModel) {
-	name := gormfield(REFERENCES, field)
-	if name == "-" {
+	rawReferences := gormfield(REFERENCES, field)
+	if rawReferences == "-" {
 		return "", nil
 	}
-	foreignkey := gormfield(FOREIGNKEY, field)
+	rawForeignKey := gormfield(FOREIGNKEY, field)
+	if rawForeignKey == "-" {
+		return "", nil
+	}
+	explicitAssociation := rawReferences != "" || rawForeignKey != ""
+
+	foreignkey := rawForeignKey
 	if foreignkey == "" {
 		foreignkey = "id"
 	} else {
 		foreignkey = strings.ToLower(foreignkey)
 	}
+	name := rawReferences
 	if name == "" {
 		name = field.Name + "ID"
 	}
@@ -327,8 +348,20 @@ func getForeignField(field reflect.StructField, model interface{}) (string, *vie
 	if oof == "-" {
 		return "", nil
 	}
+
+	// 只有模型上实际存在对应的外键属性（显式 references: 或隐式 <Field>ID）时，
+	// 才将其识别为 Manage 关联外键；普通结构体或指针字段（如运行时元信息）静默忽略。
+	ff := utils.GetPropertyType(model, name)
+	if ff == nil {
+		if explicitAssociation {
+			logx.Error(oof + "生成外键属性时异常:" + utils.GetTypeName(model) + "中未找到" + name + "字段,请确认references:中的字段是否正确,大小写必须一致！")
+		}
+		return "", nil
+	}
+	name, _, _ = getfieldname(ff)
+
 	oneObjectType := field.Type
-	if oneObjectType.Kind() == reflect.Ptr {
+	for oneObjectType.Kind() == reflect.Ptr {
 		oneObjectType = oneObjectType.Elem()
 	}
 	oneObjectTypeName := oneObjectType.Name()
@@ -352,13 +385,6 @@ func getForeignField(field reflect.StructField, model interface{}) (string, *vie
 	fm.FModel.Fields = append(fm.FModel.Fields, &view.FieldModel{Field: "id", IsKey: true, Type: "string", IsSearch: false, Visible: false})
 	// fm.FModel.Fields = append(fm.FModel.Fields, &view.FieldModel{Field: "code", Title: "编码", Type: "string", IsSearch: true, Visible: true, Sorter: true})
 	fm.FModel.Fields = append(fm.FModel.Fields, &view.FieldModel{Field: "name", Title: "名称", Type: "string", IsSearch: true, Visible: true, Sorter: true})
-
-	ff := utils.GetPropertyType(model, name)
-	if ff == nil {
-		logx.Error(oof + "生成外键属性时异常:" + fm.ManyObjectName + "中未找到" + name + "字段,请确认references:中的字段是否正确,大小写必须一致！")
-	} else {
-		name, _, _ = getfieldname(ff)
-	}
 	return name, fm
 }
 func GetForeignModel(field *view.FieldModel, relevanceModel interface{}, manyFieldKey, display string) *view.ForeignModel {
