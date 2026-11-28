@@ -90,6 +90,8 @@ cat >"$success_bin/go" <<'EOF'
 #!/usr/bin/env bash
 if [[ "${1:-}" == "version" ]]; then
   echo "go version go-test-contract test/arch"
+else
+  echo "ok"
 fi
 exit 0
 EOF

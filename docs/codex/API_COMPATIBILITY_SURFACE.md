@@ -54,6 +54,8 @@
 | `types.SearchItem.SkipCount` | Stable（加性） | persistence | 无需完整总数的有界业务查询跳过 COUNT 往返；零值保持原 Load/Total 语义 | `pkg/persistence/database/oltp` 单查询回归测试 |
 | `service/manage.ManageService`、标准 CRUD、hook、`Operation` | Stable | service/manage | 管理后台 CRUD 与自定义操作 | `service/manage/crud_test.go`、`examples/01-simple-shop` |
 | `service/manage/view` 的 ViewModel、FieldModel 与查询视图类型 | Stable | service/manage | Manage 元数据与管理前端契约 | Manage view/CRUD 测试与 apidiff 基线 |
+| `types.SearchItem.ValidateWhere`、`ValidateSort`、`types.WhereItem.Validate` | Stable security（v1.18.0 加性） | persistence/types、service/manage | 条件与排序标识符/符号/括号白名单校验，Manage Search 前置复用 | `searchitem_security_test.go`、`write_pool_isolation_test.go` |
+| `service/manage` 标准路由与 `Operation[T]` 的 `Clean()` | Stable（v1.18.0 加性） | service/manage、server/types | 请求池归还时释放请求级模型、旧记录、查询条件与视图引用，保留已绑定控制器原型 | `write_pool_isolation_test.go`、`router_execution_pool_test.go`、`apidiff` |
 | `types.ManageRoleRef`、`ManagePrincipalRequest`、`ManagePrincipal`、`IManageRoleProvider` | Stable（v1.3 加性） | server/types、router | Core 默认映射可信 Manage 主体；外部 IAM 可覆盖 Provider，且只返回角色、不返回权限 | token/callback/refresh/TestToken 测试、`examples/09-admin-manage-rbac` |
 | `types.ManageAuthorizationRequest`、`IManageAuthorizer`、`RouterInfo.GetCommand` | Stable（v1.3 加性） | server/types、manageauth | Router 前按目标 `service + path + command` 鉴权；标准与自定义命令共用 | manageauth、REST 与 09 HTTP 测试 |
 | `smodels.ManageRoleModel`、`ManageRolePermissionModel`、`ManagePrincipalModel`、`ManagePrincipalRoleModel` | Stable（v1.3 加性） | server/smodels | Core 角色、精确权限、管理员主体及主体角色关系；Code/RoleCode 为稳定键；首位主体与引导角色关系受保护 | smodels、系统 Manage 页面测试 |

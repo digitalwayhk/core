@@ -13,6 +13,16 @@
 
 生产消费方必须使用 tag 或精确 commit。移动开发分支只用于临时验证，不得写入生产锁定列。
 
+## v1.18.0：安全加固、Manage 请求池隔离与 OLTP 事务边界
+
+`v1.18.0` 为加性 MINOR 发布（新增 `types.SearchItem.ValidateWhere` / `ValidateSort`、`WhereItem.Validate` 与 Manage 路由 `Clean()`），主要修复管理端读写请求池并发隔离（含兼容消费方 `NewView(nil)`/`NewSearch(nil)` 包装路由首次 `New(owner)` 就地绑定、`Search.New` 延迟 `ModelList` 获取与 `ToSearchItem`/`vsTops`/`ModelList` 空保护）、OLTP 事务边界、路由器/缓存与运行时并发安全问题；消费方升级需核对以下三项收紧边界：
+
+1. **OLTP 事务内禁止隐式建表 DDL**：`MySQL.HasTable` 在活动事务内遇到缺失表直接报错，不再触发会导致隐式提交的 `CREATE TABLE` / `AutoMigrate`。消费方服务启动入口及数据库相关单测夹具必须在开启业务事务前完成 `EnsureStorage()` 建表初始化。
+2. **Manage 查询入参前置防注入校验**：`manage.Search.Validation` 已前置执行 `ValidateWhere()` / `ValidateSort()` 白名单检查并拒绝 `WhereList` / `SortList` 中的 `null` 元素，非法运算符、注入表达式与未闭合括号会在进入 `Search.Do()` 前统一返回 `400 ErrorKindValidation`。
+3. **控制面鉴权与本地 Token 边界**：`AIProvider`（含 `AILLMChatCompletions`）、`RuntimeTopology` 与 `RuntimeService` 已统一启用 `WithAuth(true)`；`TestToken` 在未携带授权时仅允许本机回环地址访问（不受 `RemoteAccessManageAPI` 放行）。
+
+验证情况：已在 GCP 隔离验证环境中通过 `go.mod replace` 对 `bitzoom` 执行全仓库非 `docs/` 包编译检查以及 `position-service/api/manage` 真实 MySQL 与单元测试复验（核心与管理端回归全部通过），未修改消费方仓库工作区；跨 `v1.11.0 -> v1.17.1` 上游 `ToSearchItem` 列名映射及消费方单测缺省 `EnsureStorage()` 等属于消费方侧适配事项，已在本次发布归因中明确界定。
+
 ## v1.17.1：gRPC 预排空（Pre-Drain）
 
 `ServiceContext.PrepareGRPCDrain(ctx, handoff)` 是面向 Redis stable 与 legacy `AutoMachineID` 服务的显式加性能力，用于容器优雅摘流而不改变既有默认停机路径。调用前须保证传入带 deadline 且剩余时间严格大于 `handoff` 的上下文、服务处于运行期、使用标准 `transport/grpc.Server` 且不存在进行中的 Provider 迁移。触发后同步将 gRPC 健康切为 `NOT_SERVING`、停止成员心跳并原子摘除 Redis 发现记录，同时保留持久 `owners` 世代键或 legacy `slots` 编号槽位直至后续 `SetRunState(false)` 清理。等待 `handoff` 窗口后再进入 `GracefulStop` 排空已受理 RPC；等待超时仅返回错误且不强杀在途 RPC，消费方可使用原 `handoff` 与新预算幂等重试，更换 `handoff` 将被拒绝。
