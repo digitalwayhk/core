@@ -1,0 +1,497 @@
+// 本文件实现 ServiceContext 启停生命周期、gRPC 就绪监管与停机屏障协调。
+package router
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/digitalwayhk/core/pkg/server/cluster"
+	"github.com/digitalwayhk/core/pkg/server/types"
+	"github.com/zeromicro/go-zero/core/logx"
+)
+
+const grpcLifecycleTimeout = 5 * time.Second
+
+type managedGRPCService struct {
+	owner  *ServiceContext
+	server types.GRPCServerLifecycle
+}
+
+func (s *managedGRPCService) Start() {
+	if s.owner.LegacyMachineIDStartupInterrupted() {
+		s.owner.SetRunState(false)
+		return
+	}
+	s.server.Start()
+}
+
+func (s *managedGRPCService) Stop() { s.owner.SetRunState(false) }
+
+// SetGRPCServer 将服务专属 gRPC 生命周期交给 ServiceContext 管理。
+func (own *ServiceContext) SetGRPCServer(server types.GRPCServerLifecycle) {
+	own.lifecycleMu.Lock()
+	own.grpcServer = server
+	own.lifecycleMu.Unlock()
+	own.superviseGRPC(server)
+}
+
+func (own *ServiceContext) waitForGRPCReady(ctx context.Context, server types.GRPCServerLifecycle) error {
+	if server == nil {
+		return nil
+	}
+	select {
+	case <-server.Ready():
+		select {
+		case <-server.Done():
+			if err := server.Err(); err != nil {
+				return err
+			}
+			return errors.New("grpc server stopped before discovery registration")
+		default:
+			return nil
+		}
+	case <-server.Done():
+		if err := server.Err(); err != nil {
+			return err
+		}
+		return errors.New("grpc server stopped before becoming ready")
+	case <-ctx.Done():
+		return fmt.Errorf("wait for grpc ready: %w", ctx.Err())
+	}
+}
+
+func (own *ServiceContext) superviseGRPC(server types.GRPCServerLifecycle) {
+	if server == nil {
+		return
+	}
+	own.grpcSupervisorOnce.Do(func() {
+		go func() {
+			<-server.Done()
+			if err := server.Err(); err != nil {
+				own.setRuntimeError(err)
+			}
+			if own.RuntimeError() != nil {
+				own.SetRunState(false)
+			}
+		}()
+	})
+}
+
+func (own *ServiceContext) beginLifecycleOperation() {
+	_ = own.beginLifecycleOperationContext(context.Background())
+}
+
+func (own *ServiceContext) beginLifecycleOperationContext(ctx context.Context) error {
+	own.lifecycleOpOnce.Do(func() {
+		own.lifecycleOp = make(chan struct{}, 1)
+		own.lifecycleOp <- struct{}{}
+	})
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-own.lifecycleOp:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (own *ServiceContext) endLifecycleOperation() {
+	own.lifecycleOp <- struct{}{}
+}
+
+func (own *ServiceContext) shutdownWaiter() (<-chan struct{}, bool) {
+	own.lifecycleMu.Lock()
+	defer own.lifecycleMu.Unlock()
+	if !own.terminated {
+		return nil, false
+	}
+	if own.shutdownDone == nil {
+		own.shutdownDone = make(chan struct{})
+	}
+	return own.shutdownDone, true
+}
+
+func (own *ServiceContext) completeShutdown() {
+	own.lifecycleMu.Lock()
+	if !own.terminated {
+		own.lifecycleMu.Unlock()
+		return
+	}
+	if own.shutdownDone == nil {
+		own.shutdownDone = make(chan struct{})
+	}
+	done := own.shutdownDone
+	own.lifecycleMu.Unlock()
+	own.shutdownOnce.Do(func() { close(done) })
+}
+
+func (own *ServiceContext) SetRunState(state bool) {
+	own.beginLifecycleOperation()
+	abortStartup := false
+	defer func() {
+		own.endLifecycleOperation()
+		if abortStartup {
+			own.SetRunState(false)
+		}
+	}()
+
+	own.lifecycleMu.Lock()
+	if own.terminated {
+		own.lifecycleMu.Unlock()
+		return
+	}
+	if state && !own.isStart.Load() && own.LegacyMachineIDStartupInterrupted() {
+		own.lifecycleMu.Unlock()
+		abortStartup = true
+		return
+	}
+	if own.isStart.Load() == state {
+		if state {
+			own.lifecycleMu.Unlock()
+			return
+		}
+	} else {
+		own.isStart.Store(state)
+	}
+	if !state {
+		own.terminated = true
+		own.providerSwitchActive = false
+		if own.shutdownStarted != nil {
+			close(own.shutdownStarted)
+		}
+		if own.shutdownDone == nil {
+			own.shutdownDone = make(chan struct{})
+		}
+	}
+	provider := own.ClusterProvider
+	switcher := own.ClusterSwitcher
+	membership := own.membership
+	broker := own.CrossNodeBroker
+	mqManager := own.MQManager
+	serviceEventBridge := own.ServiceEventBridge
+	cacheNotificationBridge := own.cacheNotificationBridge
+	authNotificationBridge := own.authNotificationBridge
+	routeWebSocketHub := own.RouteWebSocketHub
+	routeCacheManager := own.RouteCacheManager
+	publicRateLimiter := own.PublicRateLimiter
+	authRevocationManager := own.AuthRevocationManager
+	hmacAuthLifecycle := own.hmacAuthLifecycle
+	serviceResolver := own.ServiceResolver
+	ownsClusterProvider := own.ownsClusterProvider
+	grpcServer := own.grpcServer
+	resources := own.resources
+	if !state {
+		own.membership = nil
+		own.CrossNodeBroker = nil
+		own.MQManager = nil
+		own.EventBridge = nil
+		own.ServiceEventBridge = nil
+		own.cacheNotificationBridge = nil
+		own.authNotificationBridge = nil
+		own.RouteWebSocketHub = nil
+		own.RouteCacheManager = nil
+		own.PublicRateLimiter = nil
+		own.AuthRevocationManager = nil
+		own.CasdoorClients = nil
+		own.AuthRequestHookProvider = nil
+		own.ManageRoleProvider = nil
+		own.ManageAuthorizer = nil
+		own.HMACAuthProvider = nil
+		own.hmacAuthLifecycle = nil
+		own.CasdoorEventHookProvider = nil
+		own.AuthHookProvider = nil
+		own.EventStream = nil
+		own.ServiceResolver = nil
+		own.ownsClusterProvider = false
+	}
+	own.lifecycleMu.Unlock()
+	if own.stableIdentity != nil && !state {
+		own.stableIdentity.beginStop()
+	}
+	if !state {
+		if cacheNotificationBridge != nil {
+			if err := cacheNotificationBridge.Close(); err != nil {
+				own.recordShutdownError(err)
+				own.recordShutdownError(err)
+			}
+		}
+		if authNotificationBridge != nil {
+			if err := authNotificationBridge.Close(); err != nil {
+				own.recordShutdownError(err)
+				own.recordShutdownError(err)
+			}
+		}
+	}
+	if !state && hmacAuthLifecycle != nil {
+		hmacAuthLifecycle.cancel()
+		hmacDone := make(chan struct{})
+		go func() {
+			hmacAuthLifecycle.wg.Wait()
+			close(hmacDone)
+		}()
+		wait := own.lifecycleDuration()
+		select {
+		case <-hmacDone:
+		case <-time.After(wait):
+			err := fmt.Errorf("HMAC authentication hooks did not stop within %s", wait)
+			own.recordShutdownError(err)
+			logx.Errorw("hmac_auth_shutdown_timeout",
+				logx.Field("service", own.Service.Name),
+				logx.Field("timeout", wait),
+			)
+		}
+	}
+	if !state && authRevocationManager != nil {
+		authRevocationManager.BeginClose()
+	}
+	if !state && own.Router != nil {
+		own.Router.unregisterRouterInfos()
+	}
+	if !state {
+		defer func() {
+			if own.stableIdentity != nil {
+				own.recordShutdownError(own.stableIdentity.close(own.ShutdownError() == nil))
+			}
+			contextRegistry.remove(own.Service.Name, own)
+			own.completeShutdown()
+		}()
+		if resources != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), own.lifecycleDuration())
+			if err := resources.Close(ctx); err != nil {
+				own.recordShutdownError(err)
+				logx.Errorw("service_managed_resources_close_failed",
+					logx.Field("service", own.Service.Name),
+					logx.Field("error", err),
+				)
+			}
+			cancel()
+		}
+	}
+
+	if state {
+		readyCtx, cancel := context.WithTimeout(own.registrationParentContext(), own.lifecycleDuration())
+		readyErr := own.waitForGRPCReady(readyCtx, grpcServer)
+		cancel()
+		if readyErr != nil {
+			if own.LegacyMachineIDStartupInterrupted() {
+				abortStartup = true
+				return
+			}
+			own.settleLegacyMachineID(false)
+			own.setRuntimeError(readyErr)
+			own.isStart.Store(false)
+			if own.stableIdentity != nil {
+				own.stableIdentity.beginStop()
+			}
+			if own.Config.Cluster.Mode == "on" || own.stableIdentity != nil {
+				panic(fmt.Sprintf("grpc: service %s failed before discovery registration: %v", own.Service.Name, readyErr))
+			}
+			return
+		}
+		nodeID, node, interval := own.clusterMembershipConfig()
+		if provider != nil && membership == nil {
+			var err error
+			membership, err = own.startMembership(provider, node, interval, grpcServer)
+			if err != nil {
+				if own.LegacyMachineIDStartupInterrupted() {
+					abortStartup = true
+					return
+				}
+				if own.Config.Cluster.Mode == "auto" && own.stableIdentity == nil && own.legacyMachineID == nil && provider != own.localFallback() {
+					failedProvider := provider
+					registerErr := err
+					if cleanupErr := own.cleanupFailedRegistration(failedProvider, node.ID, registerErr); cleanupErr != nil {
+						err = errors.Join(registerErr, cleanupErr)
+					} else {
+						provider = own.localFallback()
+						logx.Infow("cluster_degraded",
+							logx.Field("service", own.Service.Name),
+							logx.Field("provider", failedProvider.Name()),
+							logx.Field("fallback_provider", provider.Name()),
+							logx.Field("error", registerErr),
+						)
+						membership, err = own.startMembership(provider, node, interval, grpcServer)
+					}
+					if err == nil {
+						own.lifecycleMu.Lock()
+						own.ClusterProvider = provider
+						own.ownsClusterProvider = false
+						own.ClusterSwitcher = cluster.NewClusterSwitcher(provider, own.Service.Name)
+						if own.ServiceResolver != nil {
+							own.ServiceResolver.SetProvider(provider)
+						}
+						own.lifecycleMu.Unlock()
+						if ownsClusterProvider {
+							if closeErr := failedProvider.Close(); closeErr != nil {
+								logx.Errorw("cluster_provider_close_failed",
+									logx.Field("service", own.Service.Name),
+									logx.Field("provider", failedProvider.Name()),
+									logx.Field("error", closeErr),
+								)
+							}
+						}
+					}
+				}
+				if err != nil {
+					startupErr := fmt.Errorf("cluster registration failed for service %s using provider %s: %w",
+						own.Service.Name, provider.Name(), err)
+					own.failStartup(startupErr, grpcServer)
+					if own.Config.Cluster.Mode == "on" || own.stableIdentity != nil {
+						panic(startupErr)
+					}
+					return
+				}
+			}
+		}
+		if provider != nil && membership != nil && broker == nil {
+			broker = cluster.NewCrossNodeNoticeBroker(provider, own.Service.Name, nodeID)
+			if own.TransportSelector != nil {
+				broker.SetSender(own.makeCrossNodeSender())
+			}
+			types.SetCrossNodeForwarderForService(own.Service.Name, broker)
+		}
+		own.lifecycleMu.Lock()
+		own.nodeID = nodeID
+		own.membership = membership
+		own.CrossNodeBroker = broker
+		own.lifecycleMu.Unlock()
+		if own.stableIdentity != nil {
+			own.stableIdentity.running.Store(true)
+		}
+		own.superviseGRPC(grpcServer)
+	} else {
+		if shutdown, ok := switcher.(cluster.ProviderSwitchShutdown); ok {
+			ctx, cancel := context.WithTimeout(context.Background(), own.lifecycleDuration())
+			own.recordShutdownError(shutdown.Shutdown(ctx, provider))
+			cancel()
+		}
+		if grpcServer != nil {
+			grpcServer.BeginShutdown()
+		}
+		if membership != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), own.lifecycleDuration())
+			own.recordShutdownError(membership.Stop(ctx))
+			cancel()
+			membership = nil
+		}
+		own.settleLegacyMachineID(false)
+		if grpcServer != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), own.lifecycleDuration())
+			if err := grpcServer.StopContext(ctx); err != nil {
+				own.recordShutdownError(err)
+				logx.Errorw("grpc_server_stop_failed",
+					logx.Field("service", own.Service.Name),
+					logx.Field("error", err),
+				)
+			}
+			cancel()
+		}
+		if stopper, ok := own.TransportSelector.(interface{ Stop(context.Context) error }); ok {
+			ctx, cancel := context.WithTimeout(context.Background(), own.lifecycleDuration())
+			if err := stopper.Stop(ctx); err != nil {
+				own.recordShutdownError(err)
+				logx.Errorw("transport_client_pool_stop_failed",
+					logx.Field("service", own.Service.Name),
+					logx.Field("error", err),
+				)
+			}
+			cancel()
+		}
+		if serviceResolver != nil {
+			serviceResolver.Close()
+		}
+		if routeWebSocketHub != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := routeWebSocketHub.Close(ctx); err != nil {
+				own.recordShutdownError(err)
+				logx.Errorw("route_websocket_hub_close_failed",
+					logx.Field("service", own.Service.Name),
+					logx.Field("error", err),
+				)
+			}
+			cancel()
+		}
+		if routeCacheManager != nil {
+			routeCacheManager.Close()
+		}
+		if publicRateLimiter != nil {
+			publicRateLimiter.Close()
+		}
+		if serviceEventBridge != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := serviceEventBridge.Close(ctx); err != nil {
+				own.recordShutdownError(err)
+				logx.Errorw("service_event_bridge_close_failed",
+					logx.Field("service", own.Service.Name),
+					logx.Field("error", err),
+				)
+			}
+			cancel()
+		}
+		if broker != nil {
+			types.ClearCrossNodeForwarderForService(own.Service.Name, broker)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			broker.DrainAndStop(ctx)
+			own.recordShutdownError(ctx.Err())
+			cancel()
+		}
+		if ownsClusterProvider && provider != nil {
+			if err := provider.Close(); err != nil {
+				own.recordShutdownError(err)
+				logx.Errorw("cluster_provider_close_failed",
+					logx.Field("service", own.Service.Name),
+					logx.Field("provider", provider.Name()),
+					logx.Field("error", err),
+				)
+			}
+		}
+		if mqManager != nil {
+			if err := mqManager.Close(); err != nil {
+				own.recordShutdownError(err)
+				logx.Errorf("mq: close failed: %v", err)
+			}
+		}
+		if authRevocationManager != nil {
+			if err := authRevocationManager.Close(); err != nil {
+				own.recordShutdownError(err)
+				logx.Errorw("auth_revocation_manager_close_failed",
+					logx.Field("service", own.Service.Name),
+					logx.Field("error", err),
+				)
+			}
+		}
+	}
+
+	// 🔧 非阻塞发送，避免死锁
+	select {
+	case own.StateChan <- state:
+		// 发送成功
+	default:
+		// 通道满了，在当前架构下这不是问题
+		logx.Debugf("StateChan已满，跳过状态通知: %s", own.Service.Name)
+	}
+}
+
+func (own *ServiceContext) failStartup(err error, grpcServer types.GRPCServerLifecycle) {
+	own.setRuntimeError(err)
+	own.isStart.Store(false)
+	if own.stableIdentity != nil {
+		own.stableIdentity.beginStop()
+	}
+	if stopper, ok := own.TransportSelector.(interface{ Stop(context.Context) error }); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), own.lifecycleDuration())
+		own.recordShutdownError(stopper.Stop(ctx))
+		cancel()
+	}
+	if grpcServer == nil {
+		return
+	}
+	grpcServer.BeginShutdown()
+	ctx, cancel := context.WithTimeout(context.Background(), own.lifecycleDuration())
+	_ = grpcServer.StopContext(ctx)
+	cancel()
+}
