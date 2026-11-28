@@ -678,10 +678,6 @@ func (p *PrefixedBadgerDB[T]) syncBatchContext(ctx context.Context, items []*Syn
 	return p.confirmSyncSuccess(successKeys, snapshotTimes, asyncDeleteCandidates)
 }
 
-func (p *PrefixedBadgerDB[T]) syncBatchWithTarget(items []*SyncQueueItem[T], target WriteBehindTarget[T]) ([]string, error) {
-	return p.syncBatchWithTargetContext(context.Background(), items, target)
-}
-
 func (p *PrefixedBadgerDB[T]) syncBatchWithTargetContext(ctx context.Context, items []*SyncQueueItem[T], target WriteBehindTarget[T]) ([]string, error) {
 	snapshotTimes := make(map[string]time.Time, len(items))
 	proofs := make(map[string]*syncQueueReadProof, len(items))

@@ -107,28 +107,3 @@ func (own *Model) GetUpdatedAt() *time.Time {
 func (own *Model) SetUpdatedAt(t time.Time) {
 	own.UpdatedAt = &t
 }
-
-// func (own *Model) MarshalJSON() ([]byte, error) {
-// 	type Alias Model
-// 	return json.Marshal(&struct {
-// 		*Alias
-// 		DeletedAt gorm.DeletedAt `json:"-"`
-// 	}{
-// 		Alias:     (*Alias)(own),
-// 		DeletedAt: gorm.DeletedAt{},
-// 	})
-// }
-// func (own *Model) UnmarshalJSON(b []byte) error {
-// 	type Alias Model
-// 	aux := &struct {
-// 		*Alias
-// 		DeletedAt gorm.DeletedAt `json:"-"`
-// 	}{
-// 		Alias:     (*Alias)(own),
-// 		DeletedAt: gorm.DeletedAt{},
-// 	}
-// 	if err := json.Unmarshal(b, &aux); err != nil {
-// 		return err
-// 	}
-// 	return nil
-// }

@@ -61,13 +61,6 @@ func (own *Remove[T]) Validation(req types.IRequest) error {
 	err = own.Operation.ValidationAfter(own, req)
 	return err
 }
-func modelRemoveValid(item interface{}) error {
-	// model := item.(models.Model)
-	// if model.State > 0 {
-	// 	return errors.New("model state >0 can not remove")
-	// }
-	return nil
-}
 func (own *Remove[T]) Do(req types.IRequest) (interface{}, error) {
 	if remove, ok := own.instance.(IManageService); ok {
 		data, err, stop := remove.DoBefore(own, req)

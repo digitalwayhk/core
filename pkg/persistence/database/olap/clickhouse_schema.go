@@ -62,12 +62,6 @@ func (ch *ClickHouse) CreateTable(model interface{}, engineCfg ...*TableEngineCo
 
 	logx.Infof(" 创建业务表成功 [%s]", tableName)
 
-	// 自动创建时间维度统计视图
-	// if err := ch.createTimeBasedViews(model, tableName); err != nil {
-	// 	logx.Errorf("创建统计视图失败: %v", err)
-	// 	return err
-	// }
-
 	return nil
 }
 

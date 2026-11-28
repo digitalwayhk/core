@@ -22,7 +22,8 @@
 
 ### Removed
 
-- 无。
+- 移除仓内零引用且不受 `api/public-packages.txt` 锁定的历史废弃空包与死代码目录：`pkg/persistence/api`、`pkg/persistence/models`、`pkg/server/trans/quic`、`pkg/dec`、`pkg/fileserver`、`pkg/localization`，并同步清理不再使用的历史文档命令引用（迁移说明：静态文件托管改用 `pkg/server/run` 内嵌 `dist/`，进程内及跨节点事件改用 `pkg/server/event`，国际化改用 `pkg/server/locale` 或 `golang.org/x/text`）。
+- 删除全注释死文件 `pkg/server/safe/verify.go`、未调用的内部死函数及各模块大段废弃注释代码块。
 
 ### Fixed
 

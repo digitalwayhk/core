@@ -25,9 +25,6 @@
 | `RouterInfo` 导出字段 `ID`、`Path`、`Auth`、`Method`、`ServiceName`、`PackPath`、`PathType`、`StructName`、`InstanceName`、`PoolSize`、`InternalCallers`、`TempStore` | 注册后使用对应 `GetXxx`；内部调用方白名单用 `router.WithInternalCallers`；`TempStore` 无替代，请求级状态不得写入 `RouterInfo` | v0.0.253 | v0.1.0 | server/types | 路由注册与 OpenAPI 扩展 | `pkg/server/types/routerinfo_lifecycle_test.go`、`pkg/server/types/internalcaller_test.go` |
 | `casdoor.AuthMiddleware`、`AuthHandler`、`NewAuthHandler`、`TokenParse` | `ServiceContext` 注册的 REST 认证链；解析用 `TokenParseWithClient` 并显式传入认证域 Client（旧签名已固定 fail closed） | v0.0.253 | v0.1.0 | server/safe/casdoor | 旧 Casdoor 中间件调用方 | `pkg/server/safe/casdoor/authmiddleware_test.go` |
 | `types.WebSocketNotificationSystem` | `ServiceContext` 独占的 `RouteWebSocketHub`，经 `RouterInfo` 兼容方法访问；框架不再创建或运行旧通知池 | v0.0.253 | v0.1.0 | server/types | 旧 WebSocket 通知调用方 | `pkg/server/types/route_websocket_hub_test.go`、`pkg/server/types/websocket_worker_lifecycle_test.go` |
-| 整包 `pkg/fileserver` | `pkg/server/run` 中 FiberServer / WebServer 直接注册的内嵌 `dist/` 文件系统 | v0.0.253 | v0.1.0 | fileserver | 历史静态文件调用方 | 仓库内调用已清零（除自身外无 import 命中） |
-| 整包 `pkg/dec` | `pkg/server/event`：进程内用 `sc.EventStream.Subscribe`，跨节点用 `sc.NewEventPublisher(subject).Publish` | v0.0.253 | v0.1.0 | dec | 历史进程内事件总线调用方 | `pkg/server/event/*_test.go`；仓库内调用已清零 |
-| 整包 `pkg/localization` | 专用 i18n 库（如 `golang.org/x/text`）与 locale 感知格式化器 | v0.0.253 | v0.1.0 | localization | 历史 i18n 调用方 | 仓库内调用已清零 |
 
 删除条件包括仓库内调用清零、已登记且仍受支持的消费方完成迁移、CHANGELOG Removed 段完整及新旧版本 smoke 证据可复现。消费方列中的旧 `digitalwayhk/futures` 引用仅为历史，退役状态见[消费方兼容性矩阵](CONSUMER_COMPATIBILITY_MATRIX.md#v1161-manage-查询隔离)。
 
