@@ -85,3 +85,60 @@ func TestRedisOwnershipBindingRefusesLiveOldSharedExecution(t *testing.T) {
 	p.wg.Wait()
 	require.NoError(t, p.BindOwnership(ctx, m))
 }
+
+func TestRedisOwnedReaderEarlyBreakAdvancesCursor(t *testing.T) {
+	p := newPoolBudgetProvider(t, 4, 8)
+	ctx := context.Background()
+	m := ownership.Manifest{
+		Scope:    "stats",
+		Service:  "quotes",
+		Group:    "quotes",
+		Selector: "market-v1",
+		Subjects: []string{"one", "two", "three"},
+		Keys:     []string{"A"},
+		Window:   4,
+		MaxBatch: 2,
+	}.Normalize()
+	require.NoError(t, p.ProvisionOwnership(ctx, m, 0))
+	s, err := p.OwnershipStore(ctx)
+	require.NoError(t, err)
+	require.NoError(t, p.BindOwnership(ctx, m))
+
+	cred, err := s.Acquire(ctx, ownershipCandidate(m, "A", "a"), m.Timing.Lease)
+	require.NoError(t, err)
+	require.NoError(t, s.Ready(ctx, cred))
+
+	require.NoError(t, p.Publish(ctx, "one", []byte("A:1"), &PublishOptions{OrderingKey: "A"}))
+	require.NoError(t, p.Publish(ctx, "two", []byte("A:2"), &PublishOptions{OrderingKey: "A"}))
+	require.NoError(t, p.Publish(ctx, "three", []byte("A:3"), &PublishOptions{OrderingKey: "A"}))
+	require.NoError(t, p.Publish(ctx, "three", []byte("A:4"), &PublishOptions{OrderingKey: "A"}))
+
+	var batches [][]string
+	reader := newRedisOwnedReader(p, OwnedReliableOptions{
+		Manifest:   m,
+		InstanceID: cred.InstanceID,
+		SessionID:  cred.SessionID,
+		NoDueTasks: true,
+		Key:        func(msg *Message) (string, error) { return strings.Split(string(msg.Data), ":")[0], nil },
+	}, func(_ context.Context, _ ownership.Credential, rows []*Message) error {
+		batch := make([]string, 0, len(rows))
+		for _, row := range rows {
+			batch = append(batch, string(row.Data))
+		}
+		batches = append(batches, batch)
+		return nil
+	}, &redisReliableSubscriptionMetrics{redisReliableDeliveryMetrics: &p.deliveryMetrics})
+
+	worked, err := reader.step(ctx, cred)
+	require.NoError(t, err)
+	require.True(t, worked)
+	require.Equal(t, [][]string{{"A:1", "A:2"}}, batches)
+	require.Equal(t, 2, reader.cursors["A"])
+	require.EqualValues(t, 0, p.client.XPending(ctx, p.streamKey("three"), m.Group).Val().Count)
+
+	worked, err = reader.step(ctx, cred)
+	require.NoError(t, err)
+	require.True(t, worked)
+	require.Equal(t, [][]string{{"A:1", "A:2"}, {"A:3", "A:4"}}, batches)
+	require.Equal(t, 0, reader.cursors["A"])
+}

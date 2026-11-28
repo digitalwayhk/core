@@ -49,15 +49,19 @@ func (r *redisOwnedReader) batchArguments(c ownership.Credential, messages []*Me
 	return keys, args, nil
 }
 
+var redisOwnedBatchClaimScript = redis.NewScript(redisOwnedBatchGuard + `
+for _,item in ipairs(messages) do if #redis.call("XPENDING",item[1],ARGV[9],item[2],item[2],1)~=1 then return redis.error_reply("OWNER_UNKNOWN") end end
+for _,item in ipairs(messages) do redis.call("XCLAIM",item[1],ARGV[9],ARGV[10],0,item[2]) end
+return 1`)
+
+var redisOwnedBatchACKScript = redis.NewScript(redisOwnedBatchACK)
+
 func (r *redisOwnedReader) claim(ctx context.Context, c ownership.Credential, messages []*Message) error {
 	keys, args, err := r.batchArguments(c, messages)
 	if err != nil {
 		return err
 	}
-	return ownershipRedisError(redis.NewScript(redisOwnedBatchGuard+`
-for _,item in ipairs(messages) do if #redis.call("XPENDING",item[1],ARGV[9],item[2],item[2],1)~=1 then return redis.error_reply("OWNER_UNKNOWN") end end
-for _,item in ipairs(messages) do redis.call("XCLAIM",item[1],ARGV[9],ARGV[10],0,item[2]) end
-return 1`).Run(ctx, r.provider.client, keys, args...).Err())
+	return ownershipRedisError(redisOwnedBatchClaimScript.Run(ctx, r.provider.client, keys, args...).Err())
 }
 
 func (r *redisOwnedReader) ack(ctx context.Context, c ownership.Credential, messages []*Message) error {
@@ -65,7 +69,7 @@ func (r *redisOwnedReader) ack(ctx context.Context, c ownership.Credential, mess
 	if err != nil {
 		return err
 	}
-	count, err := redis.NewScript(redisOwnedBatchACK).Run(ctx, r.provider.client, keys, args...).Int64()
+	count, err := redisOwnedBatchACKScript.Run(ctx, r.provider.client, keys, args...).Int64()
 	if err != nil {
 		r.provider.deliveryMetrics.ackFailed.Add(1)
 		return ownershipRedisError(err)

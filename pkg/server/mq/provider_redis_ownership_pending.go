@@ -65,22 +65,55 @@ func (r *redisOwnedReader) pendingScope(subject string, row redis.XMessage) (str
 
 // hydratePending仅为即将执行的原消息重取正文；失败不调用handler，不ACK，不改变原PEL。
 func (r *redisOwnedReader) hydratePending(ctx context.Context, c ownership.Credential, messages []*Message) error {
+	bySubject := make(map[string][]*Message)
+	var subjects []string
 	for _, message := range messages {
 		if message.Data != nil {
 			continue
 		}
-		row, err := r.provider.pendingBody(ctx, r.provider.streamKey(message.Subject), message.ID)
-		if err != nil {
-			return ownershipRedisError(err)
+		if _, exists := bySubject[message.Subject]; !exists {
+			subjects = append(subjects, message.Subject)
 		}
-		if len(redisMessageData(row.Values["data"])) > int(r.options.Manifest.MaxMessageBytes) {
-			return ownership.ErrCapacity
+		bySubject[message.Subject] = append(bySubject[message.Subject], message)
+	}
+	for _, subject := range subjects {
+		batch := bySubject[subject]
+		stream := r.provider.streamKey(subject)
+		var rows []redis.XMessage
+		if len(batch) == 1 {
+			row, err := r.provider.pendingBody(ctx, stream, batch[0].ID)
+			if err != nil {
+				return ownershipRedisError(err)
+			}
+			rows = []redis.XMessage{row}
+		} else {
+			ids := make([]string, len(batch))
+			for i, message := range batch {
+				ids[i] = message.ID
+			}
+			var err error
+			rows, err = r.provider.pendingBodies(ctx, stream, ids)
+			if err != nil {
+				return ownershipRedisError(err)
+			}
 		}
-		key, err := r.options.Key(&Message{ID: row.ID, Subject: message.Subject, Data: redisMessageData(row.Values["data"])})
-		if err != nil || key != c.Key {
+		if len(rows) != len(batch) {
 			return ownership.ErrUnknown
 		}
-		message.Data = redisMessageData(row.Values["data"])
+		for i, row := range rows {
+			if row.ID != batch[i].ID {
+				return ownership.ErrUnknown
+			}
+			data := redisMessageData(row.Values["data"])
+			if len(data) > int(r.options.Manifest.MaxMessageBytes) {
+				return ownership.ErrCapacity
+			}
+			key, err := r.options.Key(&Message{ID: row.ID, Subject: batch[i].Subject, Data: data})
+			if err != nil || key != c.Key {
+				return ownership.ErrUnknown
+			}
+			batch[i].Data = data
+		}
 	}
 	return nil
 }

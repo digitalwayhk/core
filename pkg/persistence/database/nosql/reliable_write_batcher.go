@@ -243,32 +243,48 @@ func (b *BatchCommitter[T]) run() {
 		channelClosed := false
 		if b.config.MaxBatch > 1 {
 			runtime.Gosched()
-			if len(b.requests) < b.config.CollectBacklog {
-				b.finishBatch(batch)
-				continue
-			}
-			timer := time.NewTimer(b.config.CollectWindow)
-		collect:
+		drain:
 			for len(batch) < b.config.MaxBatch {
 				select {
 				case request, ok := <-b.requests:
 					if !ok {
 						channelClosed = true
-						break collect
+						break drain
 					}
 					if request.localCommit != nil || request.confirmation != nil {
 						local = &request
-						break collect
+						break drain
 					}
 					batch = append(batch, request)
-				case <-timer.C:
-					break collect
+				default:
+					break drain
 				}
 			}
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
+			// 通道内就绪请求已在上方零等待合并；仅在积压达到阈值且未遇局部屏障时才开启短窗继续凑批。
+			if !channelClosed && local == nil && len(batch) < b.config.MaxBatch && len(batch)-1 >= b.config.CollectBacklog && b.config.CollectWindow > 0 {
+				timer := time.NewTimer(b.config.CollectWindow)
+			collect:
+				for len(batch) < b.config.MaxBatch {
+					select {
+					case request, ok := <-b.requests:
+						if !ok {
+							channelClosed = true
+							break collect
+						}
+						if request.localCommit != nil || request.confirmation != nil {
+							local = &request
+							break collect
+						}
+						batch = append(batch, request)
+					case <-timer.C:
+						break collect
+					}
+				}
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
 				}
 			}
 		}

@@ -154,7 +154,8 @@ func (r *redisOwnedReader) step(ctx context.Context, c ownership.Credential) (bo
 	r.mu.Unlock()
 	var messages []*Message
 	for i := 0; i < len(m.Subjects); i++ {
-		subject := m.Subjects[(start+i)%len(m.Subjects)]
+		idx := (start + i) % len(m.Subjects)
+		subject := m.Subjects[idx]
 		rows, err := r.subjectMessages(ctx, subject, true)
 		if err != nil {
 			return false, err
@@ -168,6 +169,12 @@ func (r *redisOwnedReader) step(ctx context.Context, c ownership.Credential) (bo
 			selected = selected[:remaining]
 		}
 		messages = append(messages, selected...)
+		if len(messages) >= m.MaxBatch {
+			r.mu.Lock()
+			r.cursors[c.Key] = (idx + 1) % len(m.Subjects)
+			r.mu.Unlock()
+			break
+		}
 	}
 	if len(messages) == 0 {
 		if r.options.Due == nil {

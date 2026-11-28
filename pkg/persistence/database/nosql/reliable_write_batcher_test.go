@@ -268,3 +268,54 @@ func TestBatchCommitterReadyBacklogPreservesLocalBoundary(t *testing.T) {
 	require.Equal(t, []string{"warmup", "before", "metadata", "after"}, order)
 	require.Equal(t, []int{1, 1, 1}, sizes)
 }
+
+func TestBatchCommitterCoalescesSubBacklogQueuedRequestsWithoutWindow(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		batchSizes []int
+	)
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var commitCount atomic.Int32
+	committer := newBatchCommitter[testFund](BatchCommitConfig{
+		MaxBatch: 32, CollectWindow: 200 * time.Millisecond, CollectBacklog: 16, QueueCapacity: 64,
+	}, func(operations []WriteOperation[testFund]) (BatchWriteResult, error) {
+		mu.Lock()
+		batchSizes = append(batchSizes, len(operations))
+		mu.Unlock()
+		if commitCount.Add(1) == 1 {
+			close(firstEntered)
+			<-releaseFirst
+		}
+		return BatchWriteResult{Committed: len(operations)}, nil
+	})
+	t.Cleanup(func() { _ = committer.Close(context.Background()) })
+
+	results := make(chan error, 5)
+	go func() {
+		results <- committer.Submit(context.Background(), WriteOperation[testFund]{
+			Type: WriteOperationSave,
+			Item: newFund("warmup", "HK", 1),
+		})
+	}()
+	<-firstEntered
+	for index := range 4 {
+		index := index
+		go func() {
+			results <- committer.Submit(context.Background(), WriteOperation[testFund]{
+				Type: WriteOperationSave,
+				Item: newFund("subbacklog", string(rune('A'+index)), 1),
+			})
+		}()
+	}
+	require.Eventually(t, func() bool { return len(committer.requests) == 4 }, time.Second, time.Millisecond)
+	started := time.Now()
+	close(releaseFirst)
+	for range 5 {
+		require.NoError(t, <-results)
+	}
+	require.Less(t, time.Since(started), 100*time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []int{1, 4}, batchSizes)
+}
