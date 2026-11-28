@@ -63,6 +63,12 @@
 - 展示编号不改变服务端认证 UID、Casdoor 在线校验、撤销、WS 或秘密 Claim 加密身份；Manage/ServerManage 禁止设置。启用前先升级全部验证端，不能与旧验证端混用，详见 `docs/codex/TOKEN_DISPLAY_UID_2026-11-04.md`。
 - 不序列化任意error，不从错误文字反造结果，不输出payload/身份/凭据或改变SQL事实；不提前确认或扩大重试预算。
 
+## [v1.18.1] - 2026-11-28
+
+### Added
+
+- 新增可选接口 `types.IPreAuthErrorResponse`（`NewPreAuthErrorResponse(err error) types.IResponse`）：允许实现该接口的服务定制前置 JWT/HMAC 鉴权、Casdoor 撤销检查、Manage RBAC、`OnAuthRequest` 业务授权 Hook 及外部限流中间件阶段的公开错误响应外壳，并由 `rest` 注入 `TraceID` 与 `Host`；未实现该接口的服务继续保留既有默认 `{success:false, code:40100/40300, message:...}` 响应。
+
 ## [v1.18.0] - 2026-11-28
 
 ### Added

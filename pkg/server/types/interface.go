@@ -53,6 +53,12 @@ type INewResponse interface {
 	NewResponse(data interface{}, err error) IResponse //创建一个响应
 }
 
+// IPreAuthErrorResponse 允许服务自定义前置认证、授权与限流中间件阶段的公开错误响应外壳。
+// 未实现该接口的服务继续沿用 Core 默认 ErrorResponse，保持完全向后兼容。
+type IPreAuthErrorResponse interface {
+	NewPreAuthErrorResponse(err error) IResponse
+}
+
 // IResponse
 type IResponse interface {
 	GetSuccess() bool                                //是否成功

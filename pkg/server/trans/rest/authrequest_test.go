@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -901,4 +902,170 @@ func authenticatedRequestWithSecret(
 	request.RemoteAddr = "198.51.100.10:4321"
 	request.Header.Set("Authorization", "Bearer "+pair.AccessToken)
 	return request
+}
+
+type customPreAuthService struct {
+	lastResp *customPreAuthResponse
+}
+
+type customPreAuthResponse struct {
+	TraceID            string `json:"traceid"`
+	ErrorCode          int    `json:"errorCode"`
+	ErrorMessage       string `json:"errorMessage"`
+	Success            bool   `json:"success"`
+	Host               string `json:"host"`
+	Code               int    `json:"code"`
+	BusinessCode       string `json:"business_code"`
+	setPublicErrorHit  bool
+}
+
+func (r *customPreAuthResponse) GetSuccess() bool                    { return r.Success }
+func (r *customPreAuthResponse) GetMessage() string                  { return r.ErrorMessage }
+func (r *customPreAuthResponse) GetData(...interface{}) interface{}  { return nil }
+func (r *customPreAuthResponse) GetError() error                     { return nil }
+func (r *customPreAuthResponse) SetCode(code int)                    { r.Code = code }
+func (r *customPreAuthResponse) SetTraceId(traceID string)           { r.TraceID = traceID }
+func (r *customPreAuthResponse) SetDuration(time.Duration)           {}
+func (r *customPreAuthResponse) SetHost(host string)                 { r.Host = host }
+func (r *customPreAuthResponse) SetPublicError(int, string)          { r.setPublicErrorHit = true }
+
+func (s *customPreAuthService) NewPreAuthErrorResponse(err error) types.IResponse {
+	c := types.ResolvePublicError(err)
+	biz := "UNAUTHENTICATED"
+	if c.HTTPStatus == http.StatusForbidden {
+		biz = "USER_CANCELED"
+	} else if c.Kind == types.ErrorKindUnavailable {
+		biz = "UNAVAILABLE"
+	}
+	res := &customPreAuthResponse{
+		ErrorCode:    c.HTTPStatus,
+		ErrorMessage: c.Message,
+		Success:      false,
+		Code:         c.HTTPStatus,
+		BusinessCode: biz,
+	}
+	s.lastResp = res
+	return res
+}
+
+var _ types.IPreAuthErrorResponse = (*customPreAuthService)(nil)
+
+func TestPreAuthErrorResponseDefaultServicePreservesCoreEnvelope(t *testing.T) {
+	sc := authRequestServiceContext(authRequestHookFunc(func(context.Context, types.AuthRequestArgs) error {
+		return types.NewPublicError(types.ErrorKindForbidden, 0, "USER_CANCELED: canceled user cannot perform READ", nil)
+	}))
+	info := authRequestRouterInfo(types.PrivateType)
+	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("denied request must not hit next") })
+	handler := internalJWTAuthorize(sc, info, sc.Config.Auth.AccessSecret, types.AuthTypeUser, authRequestHandler(sc, info, types.AuthTypeUser, next))
+
+	// 1) Missing token -> default 40100 envelope
+	recMissing := httptest.NewRecorder()
+	reqMissing := httptest.NewRequest(http.MethodGet, "/private/orders", nil)
+	handler.ServeHTTP(recMissing, reqMissing)
+	require.Equal(t, http.StatusUnauthorized, recMissing.Code)
+	require.JSONEq(t, `{"success":false,"code":40100,"message":"authentication failed"}`, recMissing.Body.String())
+
+	// 2) Hook 403 -> default 40300 envelope
+	recHook := httptest.NewRecorder()
+	reqHook := authenticatedRequest(t, sc.Config.Auth.AccessSecret, types.AuthIdentity{
+		UID: "user-1", AuthType: types.AuthTypeUser, Provider: "local", ProviderSubject: "alice",
+	})
+	handler.ServeHTTP(recHook, reqHook)
+	require.Equal(t, http.StatusForbidden, recHook.Code)
+	require.JSONEq(t, `{"success":false,"code":40300,"message":"USER_CANCELED: canceled user cannot perform READ"}`, recHook.Body.String())
+}
+
+func TestPreAuthErrorResponseCustomEnvelopeCoversAuthAndHook(t *testing.T) {
+	sc := authRequestServiceContext(authRequestHookFunc(func(context.Context, types.AuthRequestArgs) error {
+		return types.NewPublicError(types.ErrorKindForbidden, 0, "USER_CANCELED: canceled user cannot perform READ", nil)
+	}))
+	svc := &customPreAuthService{}
+	sc.Service.Instance = svc
+	sc.HMACAuthProvider = hmacAuthProviderFunc(func(context.Context, types.HMACAuthArgs) (*types.HMACAuthResult, error) {
+		return nil, errors.New("bad hmac signature")
+	})
+	manager, err := authstate.NewManager("auth-request-test", config.AuthRevocationConfig{
+		Mode: config.AuthRevocationModeLocal, BadgerPath: t.TempDir(),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, manager.Close()) })
+	sc.AuthRevocationManager = manager
+
+	info := authRequestRouterInfo(types.PrivateType)
+	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("denied request must not hit next") })
+	handler := internalJWTAuthorize(sc, info, sc.Config.Auth.AccessSecret, types.AuthTypeUser, authRequestHandler(sc, info, types.AuthTypeUser, next))
+
+	assertCustom := func(rec *httptest.ResponseRecorder, wantHTTP int, wantBiz, wantMsgContains string) {
+		t.Helper()
+		require.Equal(t, wantHTTP, rec.Code, rec.Body.String())
+		require.NotNil(t, svc.lastResp)
+		require.False(t, svc.lastResp.setPublicErrorHit)
+		var body customPreAuthResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		require.False(t, body.Success)
+		require.Equal(t, wantHTTP, body.ErrorCode)
+		require.Equal(t, wantHTTP, body.Code)
+		require.Equal(t, wantBiz, body.BusinessCode)
+		require.NotEmpty(t, body.TraceID)
+		require.NotEmpty(t, body.Host)
+		if wantMsgContains != "" {
+			require.Contains(t, body.ErrorMessage, wantMsgContains)
+		}
+	}
+
+	// 1) Missing token
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/private/orders", nil))
+	assertCustom(rec1, http.StatusUnauthorized, "UNAUTHENTICATED", "authentication failed")
+
+	// 2) Invalid JWT
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodGet, "/private/orders", nil)
+	req2.Header.Set("Authorization", "Bearer not-a-valid-jwt")
+	handler.ServeHTTP(rec2, req2)
+	assertCustom(rec2, http.StatusUnauthorized, "UNAUTHENTICATED", "authentication failed")
+
+	// 3) Casdoor revocation failure (stale generation)
+	_, err = manager.ApplyEvent(context.Background(), types.CasdoorEvent{
+		ID:              "evt-preauth-revoke-1",
+		ServiceName:     "auth-request-test",
+		AuthType:        types.AuthTypeUser,
+		Provider:        types.AuthProviderCasdoor,
+		ProviderSubject: "revoked-alice",
+		UID:             "user-1",
+		EventType:       "logout",
+		EventOrder:      1,
+		OccurredAt:      time.Now().UTC(),
+	}, time.Hour)
+	require.NoError(t, err)
+	rec3 := httptest.NewRecorder()
+	req3 := authenticatedRequest(t, sc.Config.Auth.AccessSecret, types.AuthIdentity{
+		UID: "user-1", AuthType: types.AuthTypeUser, Provider: types.AuthProviderCasdoor, ProviderSubject: "revoked-alice", Generation: 0,
+	})
+	handler.ServeHTTP(rec3, req3)
+	assertCustom(rec3, http.StatusUnauthorized, "UNAUTHENTICATED", "authentication failed")
+
+	// 4) Invalid HMAC
+	rec4 := httptest.NewRecorder()
+	handler.ServeHTTP(rec4, hmacRequest(http.MethodGet, "/private/orders", ""))
+	assertCustom(rec4, http.StatusUnauthorized, "UNAUTHENTICATED", "authentication failed")
+
+	// 5) OnAuthRequest Hook 403 forbidden
+	rec5 := httptest.NewRecorder()
+	req5 := authenticatedRequest(t, sc.Config.Auth.AccessSecret, types.AuthIdentity{
+		UID: "user-1", AuthType: types.AuthTypeUser, Provider: "local", ProviderSubject: "alice",
+	})
+	handler.ServeHTTP(rec5, req5)
+	assertCustom(rec5, http.StatusForbidden, "USER_CANCELED", "USER_CANCELED: canceled user cannot perform READ")
+
+	// 6) Rate-limit unavailable middleware path also honors IPreAuthErrorResponse
+	infoLimited := authRequestRouterInfo(types.PrivateType)
+	infoLimited.ConfigureExternalRateLimit(types.ExternalRateLimitPolicy{Rate: 1, Burst: 1})
+	infoLimited.Freeze("auth-request-test")
+	sc.PublicRateLimiter = nil
+	rec6 := httptest.NewRecorder()
+	req6 := httptest.NewRequest(http.MethodGet, "/private/orders", nil)
+	req6.RemoteAddr = "198.51.100.10:4321"
+	externalRateLimitHandler(sc, infoLimited, next).ServeHTTP(rec6, req6)
+	assertCustom(rec6, http.StatusServiceUnavailable, "UNAVAILABLE", "")
 }

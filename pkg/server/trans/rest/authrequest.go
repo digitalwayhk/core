@@ -50,17 +50,18 @@ func authRequestHandlerWithAuthority(
 		authAuthority = sc
 	}
 	if next == nil {
-		next = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			writePublicErrorContract(w, types.NewPublicError(types.ErrorKindUnavailable, 0, "", nil).PublicErrorContract())
+		next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeServicePublicError(w, r, sc, types.NewPublicError(types.ErrorKindUnavailable, 0, "", nil))
 		})
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		manager, _, authorityActive := authAuthority.GetAuthRequestRuntime()
 		_, hook, serviceActive := sc.GetAuthRequestRuntime()
 		if !authorityActive || !serviceActive {
-			contract := types.ResolvePublicError(requestAuthenticationError(errors.New("service authentication is closing")))
+			authErr := requestAuthenticationError(errors.New("service authentication is closing"))
+			contract := types.ResolvePublicError(authErr)
 			logAuthRequestDenied(sc, info, authType, types.AuthIdentity{}, contract)
-			writePublicErrorContract(w, contract)
+			writeServicePublicError(w, r, sc, authErr)
 			return
 		}
 		identity, claims, err := verifiedRequestIdentity(r, sc, authType)
@@ -110,7 +111,7 @@ func authRequestHandlerWithAuthority(
 		if err != nil {
 			contract := types.ResolvePublicError(err)
 			logAuthRequestDenied(sc, info, authType, identity, contract)
-			writePublicErrorContract(w, contract)
+			writeServicePublicError(w, r, sc, err)
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -154,8 +155,8 @@ func internalJWTAuthorize(
 	next http.Handler,
 ) http.Handler {
 	if next == nil {
-		next = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			writePublicErrorContract(w, types.NewPublicError(types.ErrorKindUnavailable, 0, "", nil).PublicErrorContract())
+		next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeServicePublicError(w, r, sc, types.NewPublicError(types.ErrorKindUnavailable, 0, "", nil))
 		})
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -163,24 +164,24 @@ func internalJWTAuthorize(
 		if ok {
 			verified, err := safe.ValidateAccessToken(token, secret, authType, time.Now().UTC())
 			if err != nil {
-				writeInternalJWTUnauthorized(w, authType)
+				writeInternalJWTUnauthorized(w, r, sc, authType)
 				return
 			}
 			serveVerifiedAccess(w, r, verified, next)
 			return
 		}
 		if authType != types.AuthTypeUser || sc == nil || info == nil {
-			writeInternalJWTUnauthorized(w, authType)
+			writeInternalJWTUnauthorized(w, r, sc, authType)
 			return
 		}
 		credentials, present := extractHMACHeaders(r, sc.Config)
 		if !present {
-			writeInternalJWTUnauthorized(w, authType)
+			writeInternalJWTUnauthorized(w, r, sc, authType)
 			return
 		}
 		provider, active := sc.GetHMACAuthRuntime()
 		if !active || provider == nil {
-			writeInternalJWTUnauthorized(w, authType)
+			writeInternalJWTUnauthorized(w, r, sc, authType)
 			return
 		}
 		result, err := sc.InvokePreparedHMACAuth(r.Context(), func(hookCtx context.Context) (types.HMACAuthArgs, error) {
@@ -203,10 +204,10 @@ func internalJWTAuthorize(
 		})
 		if err != nil {
 			if errors.Is(err, errHMACBodyTooLarge) {
-				writePublicErrorContract(w, types.NewPublicError(types.ErrorKindPayloadTooLarge, 0, "", nil).PublicErrorContract())
+				writeServicePublicError(w, r, sc, types.NewPublicError(types.ErrorKindPayloadTooLarge, 0, "", nil))
 				return
 			}
-			writeHMACAccessDenied(w, sc, info, authType, credentials.AccessKey, err)
+			writeHMACAccessDenied(w, r, sc, info, authType, credentials.AccessKey, err)
 			return
 		}
 		maxLifetime := time.Duration(sc.Config.Auth.AccessExpire) * time.Second
@@ -215,7 +216,7 @@ func internalJWTAuthorize(
 		}
 		verified, err := safe.BuildHMACAccessIdentity(result, credentials.AccessKey, authType, time.Now().UTC(), maxLifetime)
 		if err != nil {
-			writeHMACAccessDenied(w, sc, info, authType, credentials.AccessKey, err)
+			writeHMACAccessDenied(w, r, sc, info, authType, credentials.AccessKey, err)
 			return
 		}
 		serveVerifiedAccess(w, r, verified, next)
@@ -290,13 +291,15 @@ func readHMACBody(ctx context.Context, r *http.Request, limit int64) ([]byte, er
 
 func writeHMACAccessDenied(
 	w http.ResponseWriter,
+	r *http.Request,
 	sc *router.ServiceContext,
 	info *types.RouterInfo,
 	authType types.AuthType,
 	accessKey string,
 	err error,
 ) {
-	contract := hmacPublicErrorContract(err)
+	publicErr := hmacPublicError(err)
+	contract := types.ResolvePublicError(publicErr)
 	serviceName := ""
 	path := ""
 	if sc != nil && sc.Service != nil {
@@ -313,10 +316,10 @@ func writeHMACAccessDenied(
 		logx.Field("auth_type", authType), logx.Field("identity_hash", identityHash),
 		logx.Field("code", contract.Code),
 	)
-	writePublicErrorContract(w, contract)
+	writeServicePublicError(w, r, sc, publicErr)
 }
 
-func hmacPublicErrorContract(err error) types.PublicErrorContract {
+func hmacPublicError(err error) error {
 	type contractProvider interface {
 		PublicErrorContract() types.PublicErrorContract
 	}
@@ -324,21 +327,19 @@ func hmacPublicErrorContract(err error) types.PublicErrorContract {
 	if errors.As(err, &provider) {
 		switch provider.PublicErrorContract().Kind {
 		case types.ErrorKindUnavailable:
-			return types.NewPublicError(types.ErrorKindUnavailable, 0, "", nil).PublicErrorContract()
+			return types.NewPublicError(types.ErrorKindUnavailable, 0, "", nil)
 		case types.ErrorKindRateLimited:
-			return types.NewPublicError(types.ErrorKindRateLimited, 0, "", nil).PublicErrorContract()
+			return types.NewPublicError(types.ErrorKindRateLimited, 0, "", nil)
 		case types.ErrorKindInternal:
-			return types.NewPublicError(types.ErrorKindInternal, 0, "", nil).PublicErrorContract()
+			return types.NewPublicError(types.ErrorKindInternal, 0, "", nil)
 		}
 	}
-	return types.NewPublicError(types.ErrorKindUnauthenticated, types.PublicCodeUnauthenticated, "authentication failed", nil).PublicErrorContract()
+	return types.NewPublicError(types.ErrorKindUnauthenticated, types.PublicCodeUnauthenticated, "authentication failed", nil)
 }
 
-func writeInternalJWTUnauthorized(w http.ResponseWriter, authType types.AuthType) {
+func writeInternalJWTUnauthorized(w http.ResponseWriter, r *http.Request, sc *router.ServiceContext, authType types.AuthType) {
 	logx.Infow("jwt_access_denied", logx.Field("auth_type", authType))
-	writePublicErrorContract(w, types.NewPublicError(
-		types.ErrorKindUnauthenticated, types.PublicCodeUnauthenticated, "authentication failed", nil,
-	).PublicErrorContract())
+	writeServicePublicError(w, r, sc, requestAuthenticationError(nil))
 }
 
 func buildAuthRequestArgs(
