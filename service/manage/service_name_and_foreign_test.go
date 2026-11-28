@@ -1,17 +1,15 @@
-package manage
+package manage_test
 
 import (
 	"bytes"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/digitalwayhk/core/pkg/persistence/entity"
 	"github.com/digitalwayhk/core/pkg/persistence/types"
-	"github.com/digitalwayhk/core/pkg/server/trans/rest"
 	st "github.com/digitalwayhk/core/pkg/server/types"
+	"github.com/digitalwayhk/core/service/manage"
 	"github.com/digitalwayhk/core/service/manage/view"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
@@ -23,10 +21,6 @@ type testNamedServiceOrder struct {
 	Name string `json:"name"`
 }
 
-func newTestNamedServiceOrder() *testNamedServiceOrder {
-	return &testNamedServiceOrder{Model: entity.NewModel()}
-}
-
 func (o *testNamedServiceOrder) NewModel() {
 	if o.Model == nil {
 		o.Model = entity.NewModel()
@@ -34,7 +28,7 @@ func (o *testNamedServiceOrder) NewModel() {
 }
 
 type explicitInterfaceBase[T types.IModel] struct {
-	*HookedManageService[T]
+	*manage.HookedManageService[T]
 }
 
 func (explicitInterfaceBase[T]) ManageServiceName() string {
@@ -48,17 +42,17 @@ type orderManageViaInterface struct {
 func newOrderManageViaInterface() *orderManageViaInterface {
 	own := &orderManageViaInterface{}
 	own.explicitInterfaceBase = &explicitInterfaceBase[testNamedServiceOrder]{
-		HookedManageService: NewHookedManageService[testNamedServiceOrder](own),
+		HookedManageService: manage.NewHookedManageService[testNamedServiceOrder](own),
 	}
 	return own
 }
 
 type customManageAction[T types.IModel] struct {
-	Operation[T]
+	manage.Operation[T]
 }
 
 func (own *customManageAction[T]) RouterInfo() *st.RouterInfo {
-	return RouterInfo(own)
+	return manage.RouterInfo(own)
 }
 
 func (own *customManageAction[T]) New(instance interface{}) st.IRouter {
@@ -66,19 +60,19 @@ func (own *customManageAction[T]) New(instance interface{}) st.IRouter {
 	if owner == nil {
 		owner = instance
 	}
-	return &customManageAction[T]{Operation: NewOperation[T](owner)}
+	return &customManageAction[T]{Operation: manage.NewOperation[T](owner)}
 }
 
 type orderManageViaSetter struct {
-	*ManageService[testNamedServiceOrder]
+	*manage.ManageService[testNamedServiceOrder]
 	custom *customManageAction[testNamedServiceOrder]
 }
 
 func newOrderManageViaSetter() *orderManageViaSetter {
 	own := &orderManageViaSetter{}
-	own.ManageService = WithManageServiceName(NewManageService[testNamedServiceOrder](own), "ledger-core")
+	own.ManageService = manage.WithManageServiceName(manage.NewManageService[testNamedServiceOrder](own), "ledger-core")
 	own.custom = &customManageAction[testNamedServiceOrder]{
-		Operation: NewOperation[testNamedServiceOrder](own),
+		Operation: manage.NewOperation[testNamedServiceOrder](own),
 	}
 	return own
 }
@@ -95,8 +89,8 @@ func TestManageServiceExplicitServiceName(t *testing.T) {
 		require.Contains(t, info.GetPath(), "/api/manage/positions/ordermanageviainterface/")
 	}
 
-	req := rest.NewRequest(httptest.NewRequest(http.MethodPost, "/api/manage/positions/ordermanageviainterface/view", nil))
-	res, err := ifaceMgr.View.New(ifaceMgr).(*View[testNamedServiceOrder]).Do(req)
+	req := &crudRequest{}
+	res, err := ifaceMgr.View.New(ifaceMgr).(*manage.View[testNamedServiceOrder]).Do(req)
 	require.NoError(t, err)
 	vm, ok := res.(*view.ViewModel)
 	require.True(t, ok)
@@ -111,8 +105,7 @@ func TestManageServiceExplicitServiceName(t *testing.T) {
 	customInfo := setterMgr.custom.RouterInfo()
 	require.Equal(t, "/api/manage/ledger-core/ordermanageviasetter/custommanageaction", customInfo.GetPath())
 
-	setterReq := rest.NewRequest(httptest.NewRequest(http.MethodPost, "/api/manage/ledger-core/ordermanageviasetter/view", nil))
-	setterRes, err := setterMgr.View.New(setterMgr).(*View[testNamedServiceOrder]).Do(setterReq)
+	setterRes, err := setterMgr.View.New(setterMgr).(*manage.View[testNamedServiceOrder]).Do(&crudRequest{})
 	require.NoError(t, err)
 	setterVM := setterRes.(*view.ViewModel)
 	require.Equal(t, "ledger-core", setterVM.ServiceName)
@@ -124,12 +117,19 @@ func TestManageServiceExplicitServiceName(t *testing.T) {
 		}
 	}
 	require.NotNil(t, customCmd)
-	require.Equal(t, "/api/manage/ledger-core/ordermanageviasetter/custommanageaction", customCmd.Url)
+	require.Equal(t, "custommanageaction", customCmd.Command)
+	require.Equal(t, "customManageAction", customCmd.Name)
 }
 
 type foreignTargetCategory struct {
 	*entity.Model
 	Name string `json:"name"`
+}
+
+func (c *foreignTargetCategory) NewModel() {
+	if c.Model == nil {
+		c.Model = entity.NewModel()
+	}
 }
 
 type runtimeOnlyPayload struct {
@@ -159,12 +159,12 @@ func (m *foreignInferenceModel) NewModel() {
 }
 
 type foreignInferenceManage struct {
-	*ManageService[foreignInferenceModel]
+	*manage.ManageService[foreignInferenceModel]
 }
 
 func newForeignInferenceManage() *foreignInferenceManage {
 	own := &foreignInferenceManage{}
-	own.ManageService = NewManageService[foreignInferenceModel](own)
+	own.ManageService = manage.NewManageService[foreignInferenceModel](own)
 	return own
 }
 
@@ -180,8 +180,7 @@ func TestViewForeignInferenceSuppressesScalarPtrAndNonFKStructs(t *testing.T) {
 	})
 
 	mgr := newForeignInferenceManage()
-	req := rest.NewRequest(httptest.NewRequest(http.MethodPost, "/api/manage/test/foreigninferencemanage/view", nil))
-	res, err := mgr.View.New(mgr).(*View[foreignInferenceModel]).Do(req)
+	res, err := mgr.View.New(mgr).(*manage.View[foreignInferenceModel]).Do(&crudRequest{})
 	require.NoError(t, err)
 
 	vm, ok := res.(*view.ViewModel)
@@ -232,7 +231,7 @@ func (m *brokenExplicitFKModel) NewModel() {
 }
 
 type brokenExplicitFKManage struct {
-	*ManageService[brokenExplicitFKModel]
+	*manage.ManageService[brokenExplicitFKModel]
 }
 
 func TestViewExplicitBrokenForeignKeyLogsErrorWithoutHalfBakedForeign(t *testing.T) {
@@ -247,9 +246,8 @@ func TestViewExplicitBrokenForeignKeyLogsErrorWithoutHalfBakedForeign(t *testing
 	})
 
 	mgr := &brokenExplicitFKManage{}
-	mgr.ManageService = NewManageService[brokenExplicitFKModel](mgr)
-	req := rest.NewRequest(httptest.NewRequest(http.MethodPost, "/api/manage/test/brokenexplicitfkmanage/view", nil))
-	res, err := mgr.View.New(mgr).(*View[brokenExplicitFKModel]).Do(req)
+	mgr.ManageService = manage.NewManageService[brokenExplicitFKModel](mgr)
+	res, err := mgr.View.New(mgr).(*manage.View[brokenExplicitFKModel]).Do(&crudRequest{})
 	require.NoError(t, err)
 	vm := res.(*view.ViewModel)
 	require.Contains(t, errBuf.String(), "MissingID")
