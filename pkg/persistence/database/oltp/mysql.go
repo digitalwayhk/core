@@ -46,6 +46,8 @@ type Config struct {
 	IsLog        bool
 	// InterpolateParams 显式启用驱动插值；仅支持已验证的 utf8mb4，默认关闭。
 	InterpolateParams bool
+	// StrictSchema 开启后，请求期读写遇到未通过 EnsureStorage/EnsureModels 预热的模型表将直接 fail-closed 报错。
+	StrictSchema bool
 }
 
 func (c *Config) MysqlDSN() string {
@@ -184,6 +186,24 @@ type MySQL struct {
 	config       *Config
 	// isClone 标记此实例由 Clone() 创建，ensureValidConnection 时需用 Session 包装 *gorm.DB。
 	isClone bool
+}
+
+var _ types.IDataBase = (*MySQL)(nil)
+var _ types.ISchemaEnsurer = (*MySQL)(nil)
+
+func (m *MySQL) isStrictSchema() bool {
+	return (m != nil && m.config != nil && m.config.StrictSchema) || StrictSchemaEnabled()
+}
+
+// EnsureModelSchema 在服务启动阶段（非事务中）完成模型建库、建表与加性补列预热。
+func (m *MySQL) EnsureModelSchema(model interface{}) error {
+	if m == nil {
+		return errors.New("mysql instance is nil")
+	}
+	if m.isTansaction {
+		return errors.New("schema initialization is forbidden in business transaction")
+	}
+	return m.ensureTableWithMode(model, true)
 }
 
 func NewConnectionManager() *ConnectionManager {
@@ -400,8 +420,11 @@ func retryReadAfterConnectionError(initial error, inTransaction bool, refresh fu
 	return retry()
 }
 
-// 延迟表检查方法
+// 延迟表检查方法（严格模式下禁止运行期静默建表/补列）
 func (m *MySQL) ensureTable(data interface{}) error {
+	if m.isStrictSchema() {
+		return m.ensureTableWithMode(data, false)
+	}
 	err := m.HasTable(data)
 	return m.retryReadAfterConnectionError(err, m.isTansaction, func() error {
 		// HasTable 在表缺失时会执行幂等建表/补列；连接错误发生在首次尝试时，
@@ -738,6 +761,10 @@ func (m *MySQL) getLogger() logger.Interface {
 
 // HasTable 检查并创建表（增强版）
 func (m *MySQL) HasTable(model interface{}) error {
+	return m.ensureTableWithMode(model, true)
+}
+
+func (m *MySQL) ensureTableWithMode(model interface{}, allowMigrate bool) error {
 	//  先获取数据库名
 	err := m.GetDBName(model)
 	if err != nil {
@@ -751,22 +778,10 @@ func (m *MySQL) HasTable(model interface{}) error {
 		}
 	}
 
-	modelType := reflect.TypeOf(model)
-	if modelType == nil {
-		return errors.New("模型为 nil")
+	finalType, pointerDepth, err := unwrapModelStructType(model)
+	if err != nil {
+		return err
 	}
-
-	pointerDepth := 0
-	finalType := modelType
-	for finalType.Kind() == reflect.Ptr {
-		finalType = finalType.Elem()
-		pointerDepth++
-	}
-
-	if finalType.Kind() != reflect.Struct {
-		return errors.New("模型必须是结构体类型")
-	}
-
 	if pointerDepth > 1 {
 		return errors.New("模型不能是多级指针")
 	}
@@ -790,10 +805,7 @@ func (m *MySQL) HasTable(model interface{}) error {
 	if m.isTansaction {
 		// 事务内严禁执行 CreateTable / safeAutoMigrate 等会引发 MySQL 隐式提交的 DDL；
 		// 仅通过当前连接查询表是否存在，存在则写入缓存，缺失则立即报错。
-		queryDB := m.tx
-		if queryDB == nil {
-			queryDB = m.db
-		}
+		queryDB := activeGormDB(m.db, m.tx, true)
 		if queryDB == nil {
 			return errors.New("transaction database connection is nil")
 		}
@@ -806,7 +818,11 @@ func (m *MySQL) HasTable(model interface{}) error {
 			tableCache.Store(cacheKey, true)
 			return nil
 		}
-		return fmt.Errorf("表 %s.%s 不存在，事务内禁止执行建表 DDL", m.Name, tableName)
+		return fmt.Errorf("%w: 表 %s.%s 不存在，事务内禁止执行建表 DDL", ErrSchemaNotInitialized, m.Name, tableName)
+	}
+
+	if !allowMigrate {
+		return fmt.Errorf("%w: table %s.%s (call oltp.EnsureModels in EnsureStorage before serving requests)", ErrSchemaNotInitialized, m.Name, tableName)
 	}
 
 	migrationLock.Lock()
@@ -1019,28 +1035,27 @@ func (m *MySQL) Load(item *types.SearchItem, result interface{}) error {
 	}
 	if item.IsStatistical {
 		runSum := func() error {
-			if m.isTansaction && m.tx != nil {
-				return sum(m.tx, item, result)
-			}
-			return sum(m.db, item, result)
+			return sum(activeGormDB(m.db, m.tx, m.isTansaction), item, result)
 		}
 		return m.retryReadAfterConnectionError(runSum(), m.isTansaction, runSum)
 	}
 
 	runLoad := func() error {
-		if m.isTansaction && m.tx != nil {
-			return load(m.tx, item, result)
-		}
-		return load(m.db, item, result)
+		return load(activeGormDB(m.db, m.tx, m.isTansaction), item, result)
 	}
 
 	loadErr := runLoad()
 	if loadErr != nil && !m.isTansaction && m.isTableNotExistsError(loadErr) {
+		if m.isStrictSchema() {
+			return fmt.Errorf("%w: %v", ErrSchemaNotInitialized, loadErr)
+		}
 		// ensureTable 建表后仍收到 Error 1146（极罕见，如并发 DROP 或路由切库）
 		// 清除缓存强制重建，然后重试一次（事务内禁止执行建表 DDL）
 		logx.Infof(" Load 检测到表不存在，尝试重建: %v", loadErr)
-		tableName := modelTableName(m.db.NamingStrategy, reflect.TypeOf(item.Model))
-		tableCache.Delete(TableCacheKey{DBPath: m.getConnectionKey(), TableName: tableName})
+		if finalType, _, typeErr := unwrapModelStructType(item.Model); typeErr == nil {
+			tableName := modelTableName(m.db.NamingStrategy, finalType)
+			tableCache.Delete(TableCacheKey{DBPath: m.getConnectionKey(), TableName: tableName})
+		}
 		if rebuildErr := m.ensureTable(item.Model); rebuildErr != nil {
 			return loadErr
 		}
@@ -1056,11 +1071,7 @@ func (m *MySQL) Raw(sql string, data interface{}) error {
 		return err
 	}
 	runRaw := func() error {
-		db := m.db
-		if m.isTansaction && m.tx != nil {
-			db = m.tx
-		}
-		return db.Raw(sql).Scan(data).Error
+		return activeGormDB(m.db, m.tx, m.isTansaction).Raw(sql).Scan(data).Error
 	}
 	return m.retryReadAfterConnectionError(runRaw(), m.isTansaction, runRaw)
 }
@@ -1070,11 +1081,7 @@ func (m *MySQL) Exec(sql string, data interface{}) error {
 	if err != nil {
 		return err
 	}
-	execDB := m.db
-	if m.isTansaction && m.tx != nil {
-		execDB = m.tx
-	}
-	err = execDB.Exec(sql, data).Error
+	err = activeGormDB(m.db, m.tx, m.isTansaction).Exec(sql, data).Error
 	if !m.isTansaction && isConnectionError(err) {
 		// Exec 可承载任意写入，连接错误时提交结果未知，不得自动重放。
 		m.forgetFailedConnection(err)
@@ -1136,21 +1143,22 @@ func (m *MySQL) errorHandler(err error, data interface{}, fn func(db *gorm.DB, d
 
 	//  表不存在错误
 	if strings.Contains(errStr, "doesn't exist") || strings.Contains(errStr, "Error 1146") {
+		if m.isStrictSchema() {
+			return fmt.Errorf("%w: %v", ErrSchemaNotInitialized, err)
+		}
 		logx.Infof(" 检测到表不存在错误，尝试创建表: %v", err)
 
 		// 清除表缓存
 		if m.Name != "" {
-			modelType := reflect.TypeOf(data)
-			if modelType.Kind() == reflect.Ptr {
-				modelType = modelType.Elem()
+			if finalType, _, typeErr := unwrapModelStructType(data); typeErr == nil {
+				tableName := modelTableName(m.db.NamingStrategy, finalType)
+				cacheKey := TableCacheKey{
+					DBPath:    m.getConnectionKey(),
+					TableName: tableName,
+				}
+				tableCache.Delete(cacheKey)
+				logx.Infof(" 清除表缓存: %s.%s", m.Name, tableName)
 			}
-			tableName := modelTableName(m.db.NamingStrategy, modelType)
-			cacheKey := TableCacheKey{
-				DBPath:    m.getConnectionKey(),
-				TableName: tableName,
-			}
-			tableCache.Delete(cacheKey)
-			logx.Infof(" 清除表缓存: %s.%s", m.Name, tableName)
 		}
 
 		// 强制创建表
@@ -1167,6 +1175,9 @@ func (m *MySQL) errorHandler(err error, data interface{}, fn func(db *gorm.DB, d
 	//  字段不存在或其他结构问题
 	if strings.Contains(errStr, "Unknown column") ||
 		strings.Contains(errStr, "Column") && strings.Contains(errStr, "cannot be null") {
+		if m.isStrictSchema() {
+			return fmt.Errorf("%w: %v", ErrSchemaNotInitialized, err)
+		}
 		logx.Infof(" 检测到字段错误，尝试更新表结构: %v", err)
 
 		if err := m.HasTable(data); err != nil {
@@ -1222,18 +1233,16 @@ func (m *MySQL) Insert(data interface{}) error {
 	if err != nil {
 		return normalizePersistenceError(err)
 	}
+	if m.isStrictSchema() {
+		if err := m.ensureTable(data); err != nil {
+			return normalizePersistenceError(err)
+		}
+	}
 
 	//  优化：先尝试插入，失败时再检查表
-	if rowcode, ok := data.(types.IRowCode); ok {
-		rowcode.SetHashcode(rowcode.GetHash())
-	}
+	prepareRowHashes(data)
 
-	var insertErr error
-	if m.isTansaction {
-		insertErr = createData(m.tx, data)
-	} else {
-		insertErr = createData(m.db, data)
-	}
+	insertErr := createData(activeGormDB(m.db, m.tx, m.isTansaction), data)
 
 	//  只有在插入失败时才检查表
 	if insertErr != nil {
@@ -1242,16 +1251,16 @@ func (m *MySQL) Insert(data interface{}) error {
 		}
 		// 检查是否是"表不存在"错误
 		if m.isTableNotExistsError(insertErr) {
+			if m.isStrictSchema() {
+				return normalizePersistenceError(fmt.Errorf("%w: %v", ErrSchemaNotInitialized, insertErr))
+			}
 			// 创建表
 			if err := m.ensureTable(data); err != nil {
 				return normalizePersistenceError(err)
 			}
 
 			// 重试插入
-			if m.isTansaction {
-				return normalizePersistenceError(createData(m.tx, data))
-			}
-			return normalizePersistenceError(createData(m.db, data))
+			return normalizePersistenceError(createData(activeGormDB(m.db, m.tx, m.isTansaction), data))
 		}
 
 		// 其他类型的错误，尝试自动修复
@@ -1297,31 +1306,29 @@ func (m *MySQL) Update(data interface{}) error {
 	if err != nil {
 		return normalizePersistenceError(err)
 	}
-
-	if rowcode, ok := data.(types.IRowCode); ok {
-		rowcode.SetHashcode(rowcode.GetHash())
+	if m.isStrictSchema() {
+		if err := m.ensureTable(data); err != nil {
+			return normalizePersistenceError(err)
+		}
 	}
 
-	var updateErr error
-	if m.isTansaction {
-		updateErr = updateData(m.tx, data)
-	} else {
-		updateErr = updateData(m.db, data)
-	}
+	prepareRowHashes(data)
+
+	updateErr := updateData(activeGormDB(m.db, m.tx, m.isTansaction), data)
 
 	if updateErr != nil {
 		if m.isTansaction {
 			return normalizePersistenceError(updateErr)
 		}
 		if m.isTableNotExistsError(updateErr) {
+			if m.isStrictSchema() {
+				return normalizePersistenceError(fmt.Errorf("%w: %v", ErrSchemaNotInitialized, updateErr))
+			}
 			if err := m.ensureTable(data); err != nil {
 				return normalizePersistenceError(err)
 			}
 
-			if m.isTansaction {
-				return normalizePersistenceError(updateData(m.tx, data))
-			}
-			return normalizePersistenceError(updateData(m.db, data))
+			return normalizePersistenceError(updateData(activeGormDB(m.db, m.tx, m.isTansaction), data))
 		}
 		return normalizePersistenceError(m.errorHandler(updateErr, data, updateData))
 	}
@@ -1335,16 +1342,19 @@ func (m *MySQL) Delete(data interface{}) error {
 	if err != nil {
 		return normalizePersistenceError(err)
 	}
-
-	var deleteErr error
-	if m.isTansaction {
-		deleteErr = deleteData(m.tx, data)
-	} else {
-		deleteErr = deleteData(m.db, data)
+	if m.isStrictSchema() {
+		if err := m.ensureTable(data); err != nil {
+			return normalizePersistenceError(err)
+		}
 	}
+
+	deleteErr := deleteData(activeGormDB(m.db, m.tx, m.isTansaction), data)
 
 	if deleteErr != nil {
 		if m.isTableNotExistsError(deleteErr) {
+			if m.isStrictSchema() {
+				return normalizePersistenceError(fmt.Errorf("%w: %v", ErrSchemaNotInitialized, deleteErr))
+			}
 			// 删除操作遇到表不存在，直接返回成功（表都不存在了）
 			return nil
 		}
@@ -1439,167 +1449,64 @@ func (m *MySQL) RecreateConnection() error {
 
 // closeAllConnections 关闭所有数据库连接
 func (m *MySQL) closeAllConnections() error {
-	var lastError error
-
-	// 关闭事务连接
-	if m.tx != nil {
-		if tx := m.tx.Rollback(); tx != nil {
-			logx.Errorf("回滚事务失败: %v", tx.Error)
-			lastError = tx.Error
-		}
-		m.tx = nil
-		m.isTansaction = false
-		m.txDBName = ""
-	}
-
-	// 关闭主数据库连接
-	if m.db != nil {
-		if sqlDB, err := m.db.DB(); err == nil {
-			if err := sqlDB.Close(); err != nil {
-				logx.Errorf("关闭数据库连接失败: %v", err)
-				lastError = err
-			}
-		}
-		m.db = nil
-	}
-
+	lastError := closeTxAndDB(m.tx, m.db)
+	m.tx = nil
+	m.isTansaction = false
+	m.txDBName = ""
+	m.db = nil
 	return lastError
 }
 
 // clearTableCache 清除表缓存
 func (m *MySQL) clearTableCache() {
-	tableCache.Range(func(key, value interface{}) bool {
-		if cacheKey, ok := key.(TableCacheKey); ok {
-			if cacheKey.DBPath == m.getConnectionKey() {
-				tableCache.Delete(key)
-			}
-		}
-		return true
+	clearTableCacheByPath(m.getConnectionKey())
+}
+
+// existsWithRetry 统一处理 MySQL 存在性查询的初始化、建表检查与只读断连单次恢复。
+func (m *MySQL) existsWithRetry(model interface{}, query func(db *gorm.DB) (bool, error)) (bool, error) {
+	if err := m.init(model); err != nil {
+		return false, err
+	}
+	if err := m.ensureTable(model); err != nil {
+		return false, err
+	}
+	exists, readErr := query(activeGormDB(m.db, m.tx, m.isTansaction))
+	if readErr == nil || m.isTansaction || !isConnectionError(readErr) {
+		return exists, readErr
+	}
+	readErr = m.retryReadAfterConnectionError(readErr, false, func() error {
+		exists, readErr = query(m.db)
+		return readErr
 	})
+	return exists, readErr
 }
 
 // Exists 判断数据行是否存在
 func (m *MySQL) Exists(data interface{}) (bool, error) {
-	err := m.init(data)
-	if err != nil {
-		return false, err
-	}
-
-	// 确保表存在
-	if err := m.ensureTable(data); err != nil {
-		return false, err
-	}
-
-	var db *gorm.DB
-	if m.isTansaction {
-		db = m.tx
-	} else {
-		db = m.db
-	}
-
-	//  调用通用方法
-	exists, readErr := existsData(db, data)
-	if readErr == nil || m.isTansaction || !isConnectionError(readErr) {
-		return exists, readErr
-	}
-	readErr = m.retryReadAfterConnectionError(readErr, false, func() error {
-		exists, readErr = existsData(m.db, data)
-		return readErr
+	return m.existsWithRetry(data, func(db *gorm.DB) (bool, error) {
+		return existsData(db, data)
 	})
-	return exists, readErr
 }
 
 // ExistsByCondition 根据自定义条件判断数据行是否存在
 func (m *MySQL) ExistsByCondition(model interface{}, condition string, args ...interface{}) (bool, error) {
-	err := m.init(model)
-	if err != nil {
-		return false, err
-	}
-
-	// 确保表存在
-	if err := m.ensureTable(model); err != nil {
-		return false, err
-	}
-
-	var db *gorm.DB
-	if m.isTansaction {
-		db = m.tx
-	} else {
-		db = m.db
-	}
-
-	//  调用通用方法
-	exists, readErr := existsByCondition(db, model, condition, args...)
-	if readErr == nil || m.isTansaction || !isConnectionError(readErr) {
-		return exists, readErr
-	}
-	readErr = m.retryReadAfterConnectionError(readErr, false, func() error {
-		exists, readErr = existsByCondition(m.db, model, condition, args...)
-		return readErr
+	return m.existsWithRetry(model, func(db *gorm.DB) (bool, error) {
+		return existsByCondition(db, model, condition, args...)
 	})
-	return exists, readErr
 }
 
 // ExistsByHashcode 根据 hashcode 判断数据行是否存在（快速方法）
 func (m *MySQL) ExistsByHashcode(model interface{}, hashcode string) (bool, error) {
-	err := m.init(model)
-	if err != nil {
-		return false, err
-	}
-
-	// 确保表存在
-	if err := m.ensureTable(model); err != nil {
-		return false, err
-	}
-
-	var db *gorm.DB
-	if m.isTansaction {
-		db = m.tx
-	} else {
-		db = m.db
-	}
-
-	//  调用通用方法
-	exists, readErr := existsByHashcode(db, model, hashcode)
-	if readErr == nil || m.isTansaction || !isConnectionError(readErr) {
-		return exists, readErr
-	}
-	readErr = m.retryReadAfterConnectionError(readErr, false, func() error {
-		exists, readErr = existsByHashcode(m.db, model, hashcode)
-		return readErr
+	return m.existsWithRetry(model, func(db *gorm.DB) (bool, error) {
+		return existsByHashcode(db, model, hashcode)
 	})
-	return exists, readErr
 }
 
 // ExistsByID 根据 ID 判断数据行是否存在（快速方法）
 func (m *MySQL) ExistsByID(model interface{}, id int64) (bool, error) {
-	err := m.init(model)
-	if err != nil {
-		return false, err
-	}
-
-	// 确保表存在
-	if err := m.ensureTable(model); err != nil {
-		return false, err
-	}
-
-	var db *gorm.DB
-	if m.isTansaction {
-		db = m.tx
-	} else {
-		db = m.db
-	}
-
-	//  调用通用方法
-	exists, readErr := existsByID(db, model, id)
-	if readErr == nil || m.isTansaction || !isConnectionError(readErr) {
-		return exists, readErr
-	}
-	readErr = m.retryReadAfterConnectionError(readErr, false, func() error {
-		exists, readErr = existsByID(m.db, model, id)
-		return readErr
+	return m.existsWithRetry(model, func(db *gorm.DB) (bool, error) {
+		return existsByID(db, model, id)
 	})
-	return exists, readErr
 }
 
 func (m *MySQL) storageKey(name string) string {

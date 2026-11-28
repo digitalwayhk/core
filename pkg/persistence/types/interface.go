@@ -30,6 +30,11 @@ type IDataBase interface {
 	HasTable(model interface{}) error
 	GetDBName(data interface{}) error
 }
+
+// ISchemaEnsurer 由支持启动阶段显式建库、建表与加性补列预热的数据操作器实现。
+type ISchemaEnsurer interface {
+	EnsureModelSchema(model interface{}) error
+}
 type SaveType int
 
 var (
