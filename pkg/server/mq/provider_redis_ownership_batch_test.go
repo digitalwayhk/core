@@ -94,7 +94,7 @@ func TestRedisOwnedReaderEarlyBreakAdvancesCursor(t *testing.T) {
 		Service:  "quotes",
 		Group:    "quotes",
 		Selector: "market-v1",
-		Subjects: []string{"one", "two", "three"},
+		Subjects: []string{"s1", "s2", "s3"},
 		Keys:     []string{"A"},
 		Window:   4,
 		MaxBatch: 2,
@@ -108,10 +108,10 @@ func TestRedisOwnedReaderEarlyBreakAdvancesCursor(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, s.Ready(ctx, cred))
 
-	require.NoError(t, p.Publish(ctx, "one", []byte("A:1"), &PublishOptions{OrderingKey: "A"}))
-	require.NoError(t, p.Publish(ctx, "two", []byte("A:2"), &PublishOptions{OrderingKey: "A"}))
-	require.NoError(t, p.Publish(ctx, "three", []byte("A:3"), &PublishOptions{OrderingKey: "A"}))
-	require.NoError(t, p.Publish(ctx, "three", []byte("A:4"), &PublishOptions{OrderingKey: "A"}))
+	require.NoError(t, p.Publish(ctx, "s1", []byte("A:1"), &PublishOptions{OrderingKey: "A"}))
+	require.NoError(t, p.Publish(ctx, "s2", []byte("A:2"), &PublishOptions{OrderingKey: "A"}))
+	require.NoError(t, p.Publish(ctx, "s3", []byte("A:3"), &PublishOptions{OrderingKey: "A"}))
+	require.NoError(t, p.Publish(ctx, "s3", []byte("A:4"), &PublishOptions{OrderingKey: "A"}))
 
 	var batches [][]string
 	reader := newRedisOwnedReader(p, OwnedReliableOptions{
@@ -134,7 +134,7 @@ func TestRedisOwnedReaderEarlyBreakAdvancesCursor(t *testing.T) {
 	require.True(t, worked)
 	require.Equal(t, [][]string{{"A:1", "A:2"}}, batches)
 	require.Equal(t, 2, reader.cursors["A"])
-	require.EqualValues(t, 0, p.client.XPending(ctx, p.streamKey("three"), m.Group).Val().Count)
+	require.EqualValues(t, 0, p.client.XPending(ctx, p.streamKey("s3"), m.Group).Val().Count)
 
 	worked, err = reader.step(ctx, cred)
 	require.NoError(t, err)

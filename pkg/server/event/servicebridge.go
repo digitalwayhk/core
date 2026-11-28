@@ -736,7 +736,59 @@ func (b *ServiceEventBridge) hasBatchExternal() bool {
 	return ok
 }
 
-func (b *ServiceEventBridge) publishOutboxWave(ctx context.Context, requests []PublishRequest) []error {
+func (b *ServiceEventBridge) prepareOutboxPublish(ctx context.Context, req PublishRequest) (PublishRequest, error) {
+	if b == nil || b.closed.Load() {
+		return PublishRequest{}, ErrServiceEventBridgeClosed
+	}
+	if req.Envelope == nil || req.Envelope.Type == "" {
+		return PublishRequest{}, ErrInvalidPublishRequest
+	}
+	if req.Class != ControlDelivery && req.Class != ObserverDelivery {
+		return PublishRequest{}, ErrInvalidPublishRequest
+	}
+	if req.External {
+		if err := b.orderedReliableRequiredButUnavailable(); err != nil {
+			return PublishRequest{}, err
+		}
+		if b.externalPublisher() == nil {
+			return PublishRequest{}, ErrExternalProviderUnavailable
+		}
+		if b.RequiresOrderedReliable() && req.Envelope.ShardKey == "" {
+			return PublishRequest{}, ErrOrderingKeyRequired
+		}
+	}
+	isControl := req.Class == ControlDelivery
+	hasLocal := b.stream != nil && b.stream.hasDeliverableLocalSubscribers(req.Envelope.Type, isControl)
+	env := req.Envelope
+	if hasLocal || req.BuildData != nil {
+		env = cloneEnvelope(req.Envelope)
+		if req.BuildData != nil {
+			data, err := req.BuildData()
+			if err != nil {
+				return PublishRequest{}, err
+			}
+			env.Data = data
+			if len(data) > 0 && env.DataContentType == "" {
+				env.DataContentType = "application/json"
+			}
+		}
+	}
+	if hasLocal {
+		_ = b.stream.Publish(ctx, env)
+		if isControl {
+			if err := b.stream.PublishControl(ctx, env); err != nil {
+				b.publishFailures.Add(1)
+				return PublishRequest{}, err
+			}
+		}
+	}
+	prepared := req
+	prepared.Envelope = env
+	prepared.BuildData = nil
+	return prepared, nil
+}
+
+func (b *ServiceEventBridge) publishExternalBatch(ctx context.Context, requests []PublishRequest) []error {
 	errs := make([]error, len(requests))
 	if len(requests) == 0 {
 		return errs
@@ -758,54 +810,15 @@ func (b *ServiceEventBridge) publishOutboxWave(ctx context.Context, requests []P
 	extIndices := make([]int, 0, len(requests))
 	extReqs := make([]PublishRequest, 0, len(requests))
 	for i, req := range requests {
-		if errs[i] != nil {
+		if errs[i] != nil || !req.External {
 			continue
 		}
-		if req.Envelope == nil || req.Envelope.Type == "" {
-			errs[i] = ErrInvalidPublishRequest
-			continue
-		}
-		if req.Class != ControlDelivery && req.Class != ObserverDelivery {
-			errs[i] = ErrInvalidPublishRequest
-			continue
-		}
-		if req.External && extPub == nil {
+		if extPub == nil {
 			errs[i] = ErrExternalProviderUnavailable
 			continue
 		}
-		isControl := req.Class == ControlDelivery
-		hasLocal := b.stream != nil && b.stream.hasDeliverableLocalSubscribers(req.Envelope.Type, isControl)
-		env := req.Envelope
-		if hasLocal || req.BuildData != nil {
-			env = cloneEnvelope(req.Envelope)
-			if req.BuildData != nil {
-				data, err := req.BuildData()
-				if err != nil {
-					errs[i] = err
-					continue
-				}
-				env.Data = data
-				if len(data) > 0 && env.DataContentType == "" {
-					env.DataContentType = "application/json"
-				}
-			}
-		}
-		if hasLocal {
-			_ = b.stream.Publish(ctx, env)
-			if isControl {
-				if err := b.stream.PublishControl(ctx, env); err != nil {
-					b.publishFailures.Add(1)
-					errs[i] = err
-					continue
-				}
-			}
-		}
-		if req.External {
-			reqCopy := req
-			reqCopy.Envelope = env
-			extIndices = append(extIndices, i)
-			extReqs = append(extReqs, reqCopy)
-		}
+		extIndices = append(extIndices, i)
+		extReqs = append(extReqs, req)
 	}
 	if len(extReqs) == 0 {
 		return errs
@@ -831,6 +844,38 @@ func (b *ServiceEventBridge) publishOutboxWave(ctx context.Context, requests []P
 		if err := extPub.Publish(ctx, req.Subject, req.Envelope); err != nil {
 			b.publishFailures.Add(1)
 			errs[origIdx] = err
+		}
+	}
+	return errs
+}
+
+func (b *ServiceEventBridge) publishOutboxWave(ctx context.Context, requests []PublishRequest) []error {
+	errs := make([]error, len(requests))
+	if len(requests) == 0 {
+		return errs
+	}
+	extIndices := make([]int, 0, len(requests))
+	extReqs := make([]PublishRequest, 0, len(requests))
+	for i, req := range requests {
+		prepared, err := b.prepareOutboxPublish(ctx, req)
+		if err != nil {
+			errs[i] = err
+			continue
+		}
+		if prepared.External {
+			extIndices = append(extIndices, i)
+			extReqs = append(extReqs, prepared)
+		}
+	}
+	if len(extReqs) == 0 {
+		return errs
+	}
+	batchErrs := b.publishExternalBatch(ctx, extReqs)
+	for k, origIdx := range extIndices {
+		if k < len(batchErrs) {
+			errs[origIdx] = batchErrs[k]
+		} else {
+			errs[origIdx] = ErrExternalProviderUnavailable
 		}
 	}
 	return errs

@@ -69,7 +69,9 @@ func TestSharedKeyBatchFailureRetainsWholePrefixAndOtherKey(t *testing.T) {
 	})
 	require.NoError(t, err)
 	defer stop()
-	require.Eventually(t, func() bool { return bDone.Load() == 8 && p.deliveryMetrics.batchFailed.Load() > 0 }, 3*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool {
+		return bDone.Load() == 8 && p.deliveryMetrics.batchAcked.Load() == 8 && p.deliveryMetrics.batchFailed.Load() > 0
+	}, 3*time.Second, time.Millisecond)
 	require.EqualValues(t, 8, p.client.XPending(ctx, p.streamKey("fills"), "g").Val().Count)
 	mu.Lock()
 	for _, ids := range attempts {

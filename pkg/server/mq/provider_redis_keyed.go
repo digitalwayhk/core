@@ -4,12 +4,41 @@ package mq
 import (
 	"context"
 	"errors"
+	"os"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
+
+func redisKeyedMinPollInterval() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("CORE_MQ_KEYED_MIN_POLL_MS")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 0 && parsed <= 50 {
+			return time.Duration(parsed) * time.Millisecond
+		}
+	}
+	return 4 * time.Millisecond
+}
+
+func redisReliableReadQuota(window, currentPending int64, policy *LifecyclePolicy) (int64, bool) {
+	requested := window - currentPending
+	if policy != nil && policy.Retry.MaxAckPending > 0 {
+		remaining := int64(policy.Retry.MaxAckPending) - currentPending
+		if remaining <= 0 {
+			return 0, false
+		}
+		if requested <= 0 || remaining < requested {
+			requested = remaining
+		}
+	}
+	if requested <= 0 {
+		return 0, false
+	}
+	return requested, true
+}
 
 // owner 校验与 PEL 认领/新消息读取必须在同一 Redis 命令内完成。
 const redisKeyedClaimScript = `
@@ -151,6 +180,10 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 		metrics.pendingKeys.Store(0)
 		metrics.queuedWork.Store(0)
 	}()
+	minPoll := redisKeyedMinPollInterval()
+	var lastPollAt, lastRenewAt time.Time
+	dirtyForPoll := true
+	forceImmediatePoll := true
 	tasks := make(map[string]*redisKeyedTask)
 	readTimes := make(map[string]time.Time)
 	cursor := "0-0"
@@ -177,6 +210,7 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 			forget(result.work.key)
 			// 此前扫过但因该 key 正在执行而跳过的旧消息必须先于后页消息。
 			cursor = "0-0"
+			dirtyForPoll = true
 			return
 		}
 		task.retryAt = time.Now().Add(redisReliableRetryDelay(result.err))
@@ -190,10 +224,6 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 			default:
 				draining = false
 			}
-		}
-		// 会话内只续约，绝不因租约丢失而重新占用并确认旧工作。
-		if !options.SharedKeys && !r.renewOwner(ctx, subject, options) {
-			return
 		}
 		blocked := int64(0)
 		ready := make([]*redisKeyedTask, 0, len(tasks))
@@ -224,6 +254,7 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 					if len(pending) == 0 {
 						forget(task.work.key)
 						cursor = "0-0"
+						dirtyForPoll = true
 						continue
 					}
 				}
@@ -240,6 +271,43 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 		metrics.pendingKeys.Store(int64(len(tasks)))
 		metrics.blockedKeys.Store(blocked)
 		metrics.queuedWork.Store(int64(len(tasks) - running))
+
+		shouldPoll := forceImmediatePoll
+		if !shouldPoll && dirtyForPoll {
+			if minPoll <= 0 || lastPollAt.IsZero() || time.Since(lastPollAt) >= minPoll {
+				shouldPoll = true
+			}
+		}
+		// 会话内只续约，绝不因租约丢失而重新占用并确认旧工作。
+		if !options.SharedKeys && (shouldPoll || lastRenewAt.IsZero() || time.Since(lastRenewAt) >= 50*time.Millisecond) {
+			if !r.renewOwner(ctx, subject, options) {
+				return
+			}
+			lastRenewAt = time.Now()
+		}
+		if !shouldPoll {
+			waitDelay := delay
+			if dirtyForPoll && minPoll > 0 && !lastPollAt.IsZero() {
+				if rem := time.Until(lastPollAt.Add(minPoll)); rem <= 0 {
+					forceImmediatePoll = true
+					continue
+				} else if rem < waitDelay {
+					waitDelay = rem
+				}
+			}
+			ok, timedOut := waitRedisKeyed(ctx, results, complete, waitDelay)
+			if !ok {
+				return
+			}
+			if timedOut {
+				dirtyForPoll = true
+			}
+			continue
+		}
+
+		lastPollAt = time.Now()
+		dirtyForPoll = false
+		forceImmediatePoll = false
 		morePending := false
 		admitted := false
 		if int64(len(tasks)) < window {
@@ -253,7 +321,8 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 			pending, next, err := r.claimReliableKeyedPage(ctx, key, subject, options, cursor, window, skipped, options.SharedKeys)
 			readAt := time.Now()
 			if err != nil {
-				if !waitRedisKeyed(ctx, results, complete, delay) {
+				dirtyForPoll = true
+				if ok, _ := waitRedisKeyed(ctx, results, complete, delay); !ok {
 					return
 				}
 				continue
@@ -326,7 +395,8 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 			}
 			metrics.reclaimRead.Add(bodies)
 			if err != nil {
-				if !waitRedisKeyed(ctx, results, complete, delay) {
+				dirtyForPoll = true
+				if ok, _ := waitRedisKeyed(ctx, results, complete, delay); !ok {
 					return
 				}
 				continue
@@ -362,15 +432,17 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 		pending, err := r.client.XPending(ctx, key, options.Group).Result()
 		if err == nil {
 			metrics.prefetched.Store(pending.Count)
-			count, allowed := r.redisReliableReadCount(ctx, key, options, window-pending.Count)
-			if allowed && pending.Count < window {
+			count, allowed := redisReliableReadQuota(window, pending.Count, options.lifecycle)
+			if allowed {
 				startedAt := time.Now()
 				entries, readErr := r.readReliableKeyed(ctx, key, subject, options, count)
 				if readErr == nil {
 					readAt := time.Now()
+					var readNew int64
 					for _, entry := range entries {
 						observeRedisKeyedRead(ctx, startedAt, readAt, "new", key, options.Group, entry.Messages)
 						for _, message := range entry.Messages {
+							readNew++
 							if int64(len(readTimes)) < window {
 								readTimes[message.ID] = readAt
 							}
@@ -378,33 +450,42 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 							metrics.publishToReadNanos.Add(redisMessageAge(message.ID, readAt).Nanoseconds())
 						}
 					}
-					// 新消息也先进入 PEL，只有最早消息可准入，不能绕过旧 pending。
-					cursor = "0-0"
-					continue
+					if readNew > 0 {
+						// 新消息也先进入 PEL，只有最早消息可准入，不能绕过旧 pending。
+						cursor = "0-0"
+						forceImmediatePoll = true
+						continue
+					}
 				}
 			}
 		}
 		if morePending && int64(len(tasks)) < window {
+			forceImmediatePoll = true
 			continue
 		}
 		if admitted && running < options.KeyConcurrency {
 			continue
 		}
-		if !waitRedisKeyed(ctx, results, complete, delay) {
+		ok, timedOut := waitRedisKeyed(ctx, results, complete, delay)
+		if !ok {
 			return
+		}
+		if timedOut {
+			dirtyForPoll = true
 		}
 	}
 }
 
-func waitRedisKeyed(ctx context.Context, results <-chan reliableKeyedFailure, complete func(reliableKeyedFailure), delay time.Duration) bool {
+func waitRedisKeyed(ctx context.Context, results <-chan reliableKeyedFailure, complete func(reliableKeyedFailure), delay time.Duration) (bool, bool) {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return false
+		return false, false
 	case result := <-results:
 		complete(result)
+		return true, false
 	case <-timer.C:
+		return true, true
 	}
-	return true
 }
