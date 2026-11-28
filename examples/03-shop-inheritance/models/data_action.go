@@ -43,7 +43,8 @@ func ensureModelWith(action persistencetypes.IDataAction, model interface{}) err
 	if modelType == nil || modelType.Kind() != reflect.Ptr {
 		return NewBusinessError("模型类型无效")
 	}
-	return oltp.EnsureModels(action, model)
+	result := reflect.New(reflect.SliceOf(modelType)).Interface()
+	return action.Load(newSearch(model, 1), result)
 }
 
 // EnsureStorage 在事务开始前创建本示例使用的全部模型表。

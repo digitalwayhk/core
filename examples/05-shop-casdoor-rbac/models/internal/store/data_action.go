@@ -5,7 +5,6 @@ import (
 	"sync"
 
 	"github.com/digitalwayhk/core/examples/05-shop-casdoor-rbac/models/common"
-	"github.com/digitalwayhk/core/pkg/persistence/database/oltp"
 	"github.com/digitalwayhk/core/pkg/persistence/entity"
 	persistencetypes "github.com/digitalwayhk/core/pkg/persistence/types"
 )
@@ -40,7 +39,8 @@ func EnsureModelWith(action persistencetypes.IDataAction, model interface{}) err
 	if modelType == nil || modelType.Kind() != reflect.Ptr {
 		return common.NewBusinessError("模型类型无效")
 	}
-	return oltp.EnsureModels(action, model)
+	result := reflect.New(reflect.SliceOf(modelType)).Interface()
+	return action.Load(NewSearch(model, 1), result)
 }
 
 // RunInTransaction 使用独立事务适配器串行执行业务事务。

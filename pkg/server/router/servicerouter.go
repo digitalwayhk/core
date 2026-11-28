@@ -205,23 +205,29 @@ func NewRouterInfoWithOptions(item interface{}, pack, name string, options ...Ro
 			)
 		}
 	}()
-	index := strings.Index(pack, "api")
-	strpath := pack[index+4:]
-	if strings.Contains(strpath, "/") {
-		if strings.Contains(string(strpath), "public/") {
-			strpath = string(types.PublicType)
+	strpath := ""
+	servername := ""
+	if index := strings.Index(pack, "api"); index > 0 && index+4 <= len(pack) {
+		strpath = pack[index+4:]
+		if strings.Contains(strpath, "/") {
+			if strings.Contains(string(strpath), "public/") {
+				strpath = string(types.PublicType)
+			}
+			if strings.Contains(string(strpath), "private/") {
+				strpath = string(types.PrivateType)
+			}
+			if strings.Contains(string(strpath), "manage/") {
+				strpath = string(types.ManageType)
+			}
 		}
-		if strings.Contains(string(strpath), "private/") {
-			strpath = string(types.PrivateType)
-		}
-		if strings.Contains(string(strpath), "manage/") {
-			strpath = string(types.ManageType)
-		}
+		servicepack := pack[:index-1]
+		lastSlash := strings.LastIndex(servicepack, "/")
+		servername = strings.ToLower(servicepack[lastSlash+1:])
+	} else {
+		lastSlash := strings.LastIndex(pack, "/")
+		servername = strings.ToLower(pack[lastSlash+1:])
 	}
 	Pathtype := types.ApiType(strpath)
-	servicepack := pack[:index-1]
-	index = strings.LastIndex(servicepack, "/")
-	servername := strings.ToLower(servicepack[index+1:])
 	auth := false
 	if Pathtype == types.PrivateType {
 		auth = true
