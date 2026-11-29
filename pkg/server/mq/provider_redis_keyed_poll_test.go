@@ -74,3 +74,39 @@ func TestRedisKeyedPollCoalescingReducesXPendingAndPolls(t *testing.T) {
 	// Without coalescing + duplicate XPENDING removal, 48 fast completions would trigger 48*2+ XPENDING calls.
 	require.Less(t, hook.xpendingCalls.Load(), int64(24), "poll coalescing must bound summary XPENDING calls")
 }
+
+// TestRedisKeyedIdleSkipsClaimAndDeliversNewMessage 验证空 PEL 稳态跳过冗余 claim Lua 并按闲时退避，新消息仍可立即送达。
+func TestRedisKeyedIdleSkipsClaimAndDeliversNewMessage(t *testing.T) {
+	t.Setenv("CORE_MQ_KEYED_MIN_POLL_MS", "20")
+	t.Setenv("CORE_MQ_IDLE_MAX_POLL_MS", "80")
+	p := newWindowRedisProvider(t)
+	ctx := context.Background()
+	hook := &xpendingCountHook{}
+	p.client.AddHook(hook)
+
+	var handled atomic.Int32
+	stop, err := p.SubscribeReliable(ctx, "idle-backoff", ReliableSubscribeOptions{
+		Group:          "g",
+		Consumer:       "c1",
+		KeyConcurrency: 4,
+		Count:          16,
+	}, func(*Message) error {
+		handled.Add(1)
+		return nil
+	})
+	require.NoError(t, err)
+	defer stop()
+
+	// Wait past initial claim+read + backoff stabilization, then reset counter and observe 350ms idle window.
+	time.Sleep(350 * time.Millisecond)
+	hook.evalshaCalls.Store(0)
+	time.Sleep(350 * time.Millisecond)
+	idleCalls := hook.evalshaCalls.Load()
+	// At ~80ms idle backoff with 1 evalsha/poll (skipping claimReliableKeyedPage), 350ms yields <= 7 evalsha calls (plus 50ms renew uses SET/PEXPIRE, not evalsha).
+	require.LessOrEqual(t, idleCalls, int64(8), "idle polls must skip redundant claim evalsha and apply backoff")
+
+	require.NoError(t, p.Publish(ctx, "idle-backoff", []byte("after-idle"), &PublishOptions{OrderingKey: "k-1"}))
+	require.Eventually(t, func() bool {
+		return handled.Load() == 1 && p.client.XPending(ctx, p.streamKey("idle-backoff"), "g").Val().Count == 0
+	}, 2*time.Second, 5*time.Millisecond)
+}

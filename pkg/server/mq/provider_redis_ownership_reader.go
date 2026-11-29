@@ -58,32 +58,26 @@ func (r *redisOwnedReader) subjectMessages(ctx context.Context, subject string, 
 	if read {
 		observeRedisKeyedRead(ctx, scanStarted, time.Now(), "pending_scan", key, m.Group, rows)
 	}
-	if read {
-		pending, err := p.client.XPending(ctx, key, m.Group).Result()
-		if err != nil {
-			return nil, err
+	if read && m.Window > 0 && budget > 0 {
+		readStarted := time.Now()
+		entries, err := p.readOwnedSubjectWithPending(ctx, key, subject, options, m.Window)
+		if err != nil && !errors.Is(err, redis.Nil) {
+			return nil, ownershipRedisError(err)
 		}
-		if pending.Count < budget {
-			readStarted := time.Now()
-			entries, err := p.readReliableKeyed(ctx, key, subject, options, min(m.Window, budget-pending.Count))
-			if err != nil && !errors.Is(err, redis.Nil) {
-				return nil, ownershipRedisError(err)
+		if len(entries) > 0 {
+			readAt := time.Now()
+			for _, stream := range entries {
+				observeRedisKeyedRead(ctx, readStarted, readAt, "new", key, m.Group, stream.Messages)
+				r.metrics.newRead.Add(int64(len(stream.Messages)))
+				for _, row := range stream.Messages {
+					r.metrics.publishToReadNanos.Add(redisMessageAge(row.ID, readAt).Nanoseconds())
+				}
 			}
-			if len(entries) > 0 {
-				readAt := time.Now()
-				for _, stream := range entries {
-					observeRedisKeyedRead(ctx, readStarted, readAt, "new", key, m.Group, stream.Messages)
-					r.metrics.newRead.Add(int64(len(stream.Messages)))
-					for _, row := range stream.Messages {
-						r.metrics.publishToReadNanos.Add(redisMessageAge(row.ID, readAt).Nanoseconds())
-					}
-				}
-				// 其他实例可能在首次PEL扫描与新读取之间推进游标；新读取只预取，
-				// 必须重新扫描最早PEL，不能直接准入本次返回的后序消息。
-				rows, _, err = r.pendingRows(ctx, subject, read)
-				if err != nil {
-					return nil, ownershipRedisError(err)
-				}
+			// 其他实例可能在首次PEL扫描与新读取之间推进游标；新读取只预取，
+			// 必须重新扫描最早PEL，不能直接准入本次返回的后序消息。
+			rows, _, err = r.pendingRows(ctx, subject, read)
+			if err != nil {
+				return nil, ownershipRedisError(err)
 			}
 		}
 	}

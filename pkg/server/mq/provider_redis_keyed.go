@@ -16,11 +16,20 @@ import (
 
 func redisKeyedMinPollInterval() time.Duration {
 	if raw := strings.TrimSpace(os.Getenv("CORE_MQ_KEYED_MIN_POLL_MS")); raw != "" {
-		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 0 && parsed <= 50 {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 0 && parsed <= 250 {
 			return time.Duration(parsed) * time.Millisecond
 		}
 	}
 	return 4 * time.Millisecond
+}
+
+func redisKeyedMaxIdlePollInterval() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("CORE_MQ_IDLE_MAX_POLL_MS")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 50 && parsed <= 1000 {
+			return time.Duration(parsed) * time.Millisecond
+		}
+	}
+	return 250 * time.Millisecond
 }
 
 func redisReliableReadQuota(window, currentPending int64, policy *LifecyclePolicy) (int64, bool) {
@@ -242,6 +251,11 @@ func (r *RedisStreamProvider) readReliableKeyed(ctx context.Context, key, subjec
 	return r.evalXStreamSliceScript(ctx, script, 2, keysAndArgs...)
 }
 
+// readOwnedSubjectWithPending 在单次 Lua 调用中完成 XPENDING 预算扣减、XREADGROUP 读取和字节校验。
+func (r *RedisStreamProvider) readOwnedSubjectWithPending(ctx context.Context, key, subject string, options ReliableSubscribeOptions, maxWindow int64) ([]redis.XStream, error) {
+	return r.readReliableKeyed(ctx, key, subject, options, maxWindow)
+}
+
 type redisKeyedTask struct {
 	work     reliableKeyedWork
 	running  bool
@@ -322,6 +336,9 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 		metrics.queuedWork.Store(0)
 	}()
 	minPoll := redisKeyedMinPollInterval()
+	maxIdleDelay := redisKeyedMaxIdlePollInterval()
+	pelKnownEmpty := false
+	idlePolls := 0
 	knownCap := window
 	if options.SharedKeys && options.batchLimit > 1 {
 		knownCap = 2 * window
@@ -352,6 +369,8 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 		}
 	}
 	complete := func(result reliableKeyedFailure) {
+		pelKnownEmpty = false
+		idlePolls = 0
 		task := tasks[result.work.key]
 		running--
 		task.running = false
@@ -377,6 +396,13 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 		blocked := int64(0)
 		ready := make([]*redisKeyedTask, 0, len(tasks))
 		delay := 100 * time.Millisecond
+		if len(tasks) == 0 && idlePolls >= 3 {
+			if idlePolls == 3 && maxIdleDelay > 150*time.Millisecond {
+				delay = 150 * time.Millisecond
+			} else {
+				delay = maxIdleDelay
+			}
+		}
 		for _, task := range tasks {
 			if !task.retryAt.IsZero() {
 				blocked++
@@ -459,8 +485,12 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 		forceImmediatePoll = false
 		morePending := false
 		admitted := false
+		skippedClaimScan := false
 		if int64(len(tasks)) < window {
-			startedAt := time.Now()
+			if pelKnownEmpty && cursor == "0-0" && len(tasks) == 0 {
+				skippedClaimScan = true
+			} else {
+				startedAt := time.Now()
 			var skipped []string
 			if options.SharedKeys {
 				for id := range known {
@@ -566,45 +596,56 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 				}
 				pending = readyRows
 			}
-			metrics.reclaimRead.Add(bodies)
-			if err != nil {
-				dirtyForPoll = true
-				if ok, _ := waitRedisKeyed(ctx, results, complete, delay); !ok {
-					return
-				}
-				continue
-			}
-			observeRedisKeyedRead(ctx, startedAt, readAt, "reclaim", key, options.Group, pending)
-			for _, work := range r.reliableKeyedWorksWithBatch(ctx, key, subject, options, pending, candidateTails, handler) {
-				if task, exists := tasks[work.key]; exists {
-					remember(task, work.id)
+				metrics.reclaimRead.Add(bodies)
+				if err != nil {
+					dirtyForPoll = true
+					if ok, _ := waitRedisKeyed(ctx, results, complete, delay); !ok {
+						return
+					}
 					continue
 				}
-				if int64(len(tasks)) == window {
-					// 没有准入的消息不能因推进 cursor 而被同 key 后页越过。
-					next = "0-0"
-					break
+				observeRedisKeyedRead(ctx, startedAt, readAt, "reclaim", key, options.Group, pending)
+				for _, work := range r.reliableKeyedWorksWithBatch(ctx, key, subject, options, pending, candidateTails, handler) {
+					if task, exists := tasks[work.key]; exists {
+						remember(task, work.id)
+						continue
+					}
+					if int64(len(tasks)) == window {
+						// 没有准入的消息不能因推进 cursor 而被同 key 后页越过。
+						next = "0-0"
+						break
+					}
+					firstRead, fresh := readTimes[work.id]
+					delete(readTimes, work.id)
+					work = r.observeRedisKeyedWork(ctx, work, key, options.Group, firstRead, readAt, fresh, metrics)
+					sequence++
+					tasks[work.key] = &redisKeyedTask{work: work, sequence: sequence}
+					remember(tasks[work.key], work.id)
+					admitted = true
 				}
-				firstRead, fresh := readTimes[work.id]
-				delete(readTimes, work.id)
-				work = r.observeRedisKeyedWork(ctx, work, key, options.Group, firstRead, readAt, fresh, metrics)
-				sequence++
-				tasks[work.key] = &redisKeyedTask{work: work, sequence: sequence}
-				remember(tasks[work.key], work.id)
-				admitted = true
+				cursor = next
+				if cursor == "" {
+					cursor = "0-0"
+				}
+				morePending = cursor != "0-0"
 			}
-			cursor = next
-			if cursor == "" {
-				cursor = "0-0"
-			}
-			morePending = cursor != "0-0"
 		}
 
 		// PEL 与新读取合并为单次 Lua 调用；若读取前 PEL 为空且本地无活动/翻页状态，则直接准入首条按 key 任务。
 		startedAt := time.Now()
 		rows, pendingBefore, wasEmpty, requested, err := r.readReliableKeyedWithPending(ctx, key, subject, options, window)
-		if err == nil {
+		if err != nil {
+			pelKnownEmpty = false
+			idlePolls = 0
+		} else {
 			metrics.prefetched.Store(pendingBefore + int64(len(rows)))
+			if wasEmpty && len(rows) == 0 && len(tasks) == 0 && cursor == "0-0" {
+				pelKnownEmpty = true
+				idlePolls++
+			} else {
+				pelKnownEmpty = false
+				idlePolls = 0
+			}
 			if len(rows) > 0 {
 				readAt := time.Now()
 				observeRedisKeyedRead(ctx, startedAt, readAt, "new", key, options.Group, rows)
@@ -679,6 +720,11 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 					forceImmediatePoll = true
 					continue
 				}
+			} else if skippedClaimScan && !wasEmpty {
+				// 若本地缓存认为 PEL 为空但本次检测到非空且未拉到新行，立即回扫 PEL。
+				cursor = "0-0"
+				forceImmediatePoll = true
+				continue
 			}
 		}
 		if morePending && int64(len(tasks)) < window {

@@ -10,6 +10,7 @@ import (
 func (r *Runtime) runGroupWork(l *groupWorkLease, stage func(func(context.Context) error) error, restore func() error) error {
 	b := l.budget
 	var lastRestoreAt time.Time
+	idleStreak := 0
 	for l.ctx.Err() == nil {
 		if r.options.Restore != nil || lastRestoreAt.IsZero() || time.Since(lastRestoreAt) >= r.options.Manifest.Timing.Renew {
 			if err := restore(); err != nil {
@@ -38,24 +39,32 @@ func (r *Runtime) runGroupWork(l *groupWorkLease, stage func(func(context.Contex
 			err = ErrCapacity
 		}
 		if err == nil && len(groups) > 0 {
+			idleStreak = 0
 			err = b.enqueue(l, groups)
 		}
 		if err != nil {
+			idleStreak = 0
 			b.release(quota)
 			b.selectionErrors.Add(1)
 			l.failed.Store(true)
 			if l.ctx.Err() != nil {
 				return l.ctx.Err()
 			}
-			l.waitPoll()
+			l.waitPoll(r.options.Manifest.Timing.Poll)
 			continue
 		}
 		b.release(quota - len(groups))
 		if len(groups) == 0 {
-			if l.pending.Load() == 0 {
+			if l.pending.Load() == 0 && !l.failed.Load() {
 				l.failed.Store(false)
+				idleStreak++
+			} else {
+				if l.pending.Load() == 0 {
+					l.failed.Store(false)
+				}
+				idleStreak = 0
 			}
-			l.waitPoll()
+			l.waitPoll(ownershipPollDelay(r.options.Manifest.Timing, idleStreak))
 		}
 	}
 	return l.ctx.Err()

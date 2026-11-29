@@ -44,8 +44,11 @@ func (l *groupWorkLease) execution() (int64, time.Time) {
 	}
 	return int64(len(l.running)), earliest
 }
-func (l *groupWorkLease) waitPoll() {
-	timer := time.NewTimer(l.r.options.Manifest.Timing.Poll)
+func (l *groupWorkLease) waitPoll(delay time.Duration) {
+	if delay <= 0 {
+		delay = l.r.options.Manifest.Timing.Poll
+	}
+	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
 	case <-l.ctx.Done():

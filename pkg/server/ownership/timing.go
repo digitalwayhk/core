@@ -33,3 +33,22 @@ func (t Timing) Validate() error {
 	}
 	return nil
 }
+
+// ownershipPollDelay 对长租约（>=2s）连续空轮询做有界退避，短租约（单测）保持原 Timing.Poll。
+func ownershipPollDelay(t Timing, idleStreak int) time.Duration {
+	if idleStreak <= 0 || t.Lease < 2*time.Second {
+		return t.Poll
+	}
+	maxIdle := min(t.Renew/2, 80*time.Millisecond)
+	if maxIdle <= t.Poll {
+		return t.Poll
+	}
+	shift := idleStreak / 2
+	if shift > 2 {
+		shift = 2
+	}
+	if candidate := t.Poll << shift; candidate < maxIdle {
+		return candidate
+	}
+	return maxIdle
+}

@@ -287,9 +287,14 @@ func (r *Runtime) runKey(c Credential) (result error) {
 	if groupWork != nil {
 		return r.runGroupWork(groupWork, stage, restore)
 	}
+	var lastRestoreAt time.Time
+	idleStreak := 0
 	for ctx.Err() == nil {
-		if err := restore(); err != nil {
-			return err
+		if r.options.Restore != nil || lastRestoreAt.IsZero() || time.Since(lastRestoreAt) >= r.options.Manifest.Timing.Renew {
+			if err := restore(); err != nil {
+				return err
+			}
+			lastRestoreAt = time.Now()
 		}
 		progress := false
 		err := stage(func(ctx context.Context) error { var err error; progress, err = r.options.Step(ctx, c); return err })
@@ -298,12 +303,18 @@ func (r *Runtime) runKey(c Credential) (result error) {
 			return ctx.Err()
 		}
 		if progress && err == nil {
+			idleStreak = 0
 			lastProgress.Store(time.Now().UnixNano())
 			keyProgress.confirmed.Store(time.Now().UnixNano())
 			continue
 		}
+		if err == nil {
+			idleStreak++
+		} else {
+			idleStreak = 0
+		}
 		// 失败保留原工作，有限退避；不能增加goroutine越过本key屏障。
-		timer := time.NewTimer(r.options.Manifest.Timing.Poll)
+		timer := time.NewTimer(ownershipPollDelay(r.options.Manifest.Timing, idleStreak))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
