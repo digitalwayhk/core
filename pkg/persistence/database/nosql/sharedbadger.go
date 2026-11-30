@@ -186,11 +186,12 @@ type syncAfterDeleteCandidate[T types.IModel] struct {
 }
 
 const (
-	syncAfterDeleteBatchSize = 128
-	syncAfterDeleteCoalesce  = 10 * time.Millisecond
-	syncAfterDeleteQueueStep = 256
-	syncAfterDeleteSlowBatch = 500 * time.Millisecond
-	syncKeyLockStripeCount   = 256
+	syncAfterDeleteBatchSize    = 128
+	syncAfterDeleteTxnChunkSize = 64
+	syncAfterDeleteCoalesce     = 25 * time.Millisecond
+	syncAfterDeleteQueueStep    = 256
+	syncAfterDeleteSlowBatch    = 500 * time.Millisecond
+	syncKeyLockStripeCount      = 256
 )
 
 // PrefixedBadgerDB 带前缀的共享 BadgerDB
@@ -2267,6 +2268,10 @@ func (p *PrefixedBadgerDB[T]) getSyncAfterDeleteQueueLength() int {
 }
 
 func (p *PrefixedBadgerDB[T]) processSyncAfterDelete(candidates []syncAfterDeleteCandidate[T]) (processed, deleted int) {
+	if len(candidates) == 0 || p.IsClosed() {
+		return 0, 0
+	}
+	toDelete := make([]syncAfterDeleteCandidate[T], 0, len(candidates))
 	for _, candidate := range candidates {
 		if p.IsClosed() {
 			return processed, deleted
@@ -2276,24 +2281,33 @@ func (p *PrefixedBadgerDB[T]) processSyncAfterDelete(candidates []syncAfterDelet
 		}
 		processed++
 
-		deletedNow, handled := p.processSingleSyncAfterDeleteCandidate(candidate)
-		if !handled {
-			continue
+		needDelete, handled := p.shouldSyncAfterDeleteCandidate(candidate)
+		if handled && needDelete {
+			toDelete = append(toDelete, candidate)
 		}
-		if deletedNow {
-			deleted++
+	}
+	if len(toDelete) == 0 {
+		return processed, 0
+	}
+	for start := 0; start < len(toDelete); start += syncAfterDeleteTxnChunkSize {
+		if p.IsClosed() {
+			return processed, deleted
 		}
+		end := start + syncAfterDeleteTxnChunkSize
+		if end > len(toDelete) {
+			end = len(toDelete)
+		}
+		deleted += p.deleteSyncedKeysBatch(toDelete[start:end])
 	}
 	return processed, deleted
 }
 
-func (p *PrefixedBadgerDB[T]) processSingleSyncAfterDeleteCandidate(candidate syncAfterDeleteCandidate[T]) (deleted bool, handled bool) {
+func (p *PrefixedBadgerDB[T]) shouldSyncAfterDeleteCandidate(candidate syncAfterDeleteCandidate[T]) (needDelete bool, handled bool) {
 	syncAfterDelete, ok := any(candidate.Item).(ISyncAfterDelete[T])
 	if !ok {
 		return false, false
 	}
 
-	var needDelete bool
 	start := time.Now()
 	func() {
 		defer func() {
@@ -2307,47 +2321,61 @@ func (p *PrefixedBadgerDB[T]) processSingleSyncAfterDeleteCandidate(candidate sy
 	if cost := time.Since(start); cost > 200*time.Millisecond {
 		logx.Infof("IsSyncAfterDelete 执行较慢 [key=%s, cost=%v]", candidate.Key, cost)
 	}
-	if !needDelete {
-		return false, true
-	}
-
-	deletedNow, err := p.deleteSyncedKeyIfUnchanged(candidate)
-	if err != nil {
-		logx.Errorf("异步删除本地同步缓存失败 [%s]: %v", candidate.Key, err)
-		return false, true
-	}
-	return deletedNow, true
+	return needDelete, true
 }
 
-func (p *PrefixedBadgerDB[T]) deleteSyncedKeyIfUnchanged(candidate syncAfterDeleteCandidate[T]) (bool, error) {
-	deleted := false
-	err := p.updateWriteBehindTransaction(func(txn *badger.Txn) error {
-		item, err := txn.Get([]byte(candidate.Key))
-		if err != nil {
-			if err == badger.ErrKeyNotFound {
-				return nil
+func (p *PrefixedBadgerDB[T]) deleteSyncedKeysBatch(candidates []syncAfterDeleteCandidate[T]) int {
+	if len(candidates) == 0 || p.IsClosed() {
+		return 0
+	}
+	deleted := 0
+	err := p.updateWriteBehindTransactionKind(localCommitMetadata, len(candidates), func(txn *badger.Txn) error {
+		deleted = 0
+		for _, candidate := range candidates {
+			if _, sqErr := txn.Get([]byte(p.syncQueueKey(candidate.Key))); sqErr == nil {
+				continue
+			} else if sqErr != badger.ErrKeyNotFound {
+				return sqErr
 			}
-			return err
-		}
+			item, err := txn.Get([]byte(candidate.Key))
+			if err != nil {
+				if err == badger.ErrKeyNotFound {
+					continue
+				}
+				return err
+			}
 
-		var wrapper SyncQueueItem[T]
-		if err := item.Value(func(val []byte) error {
-			return json.Unmarshal(val, &wrapper)
-		}); err != nil {
-			return err
-		}
+			var wrapper SyncQueueItem[T]
+			if err := item.Value(func(val []byte) error {
+				return json.Unmarshal(val, &wrapper)
+			}); err != nil {
+				return err
+			}
 
-		if wrapper.IsDeleted || !wrapper.IsSynced {
-			return nil
-		}
-		if !wrapper.UpdatedAt.Equal(candidate.UpdatedAt) {
-			return nil
-		}
+			if wrapper.IsDeleted || wrapper.HandedOff || !wrapper.IsSynced {
+				continue
+			}
+			if !wrapper.UpdatedAt.Equal(candidate.UpdatedAt) {
+				continue
+			}
 
-		deleted = true
-		return txn.Delete([]byte(candidate.Key))
+			if err := txn.Delete([]byte(candidate.Key)); err != nil {
+				return err
+			}
+			deleted++
+		}
+		return nil
 	})
-	return deleted, err
+	if err != nil {
+		if len(candidates) > 1 {
+			// 大批或个别损坏条目触发事务失败时二分隔离，避免好条目重复逐条刷盘。
+			mid := len(candidates) / 2
+			return p.deleteSyncedKeysBatch(candidates[:mid]) + p.deleteSyncedKeysBatch(candidates[mid:])
+		}
+		logx.Errorf("异步删除本地同步缓存失败 [%s]: %v", candidates[0].Key, err)
+		return 0
+	}
+	return deleted
 }
 
 func (p *PrefixedBadgerDB[T]) onSyncAfter(items []*SyncQueueItem[T]) {
