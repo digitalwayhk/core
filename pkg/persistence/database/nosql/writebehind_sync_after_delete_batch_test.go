@@ -162,3 +162,46 @@ func TestSyncAfterDeleteBatchSkipsConcurrentlyUpdatedKey(t *testing.T) {
 		require.NoError(t, err)
 	}
 }
+
+// TestRebuildDispositionSyncQueueSkipsConcurrentlyDeletedKey 验证 async syncAfterDelete 在分页扫表与回写索引间删key时，rebuildDispositionSyncQueue 不返回 ErrKeyNotFound。
+func TestRebuildDispositionSyncQueueSkipsConcurrentlyDeletedKey(t *testing.T) {
+	store := openCleanupTestStore(t, t.TempDir(), false, true, &cleanupTestTarget{})
+	store.db.manager.config.SyncBatchSize = 16
+	store.db.disposition.policy.ScanLimit = 16
+
+	const total = 128
+	records := make([]*cleanupTestRecord, total)
+	ctx := context.Background()
+	for i := range total {
+		records[i] = newCleanupTestRecord(t, fmt.Sprintf("rebuild-race-%03d", i), 1, true, &cleanupTestProbe{})
+	}
+	_, err := store.SaveBatch(ctx, records)
+	require.NoError(t, err)
+
+	var syncErr atomic.Pointer[error]
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for store.Metrics().Pending > 0 {
+			if _, e := store.ForceSyncBatch(ctx, 16); e != nil {
+				syncErr.Store(&e)
+				return
+			}
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			if errPtr := syncErr.Load(); errPtr != nil {
+				require.NoError(t, *errPtr)
+			}
+			for _, r := range records {
+				cleanupTestDeleted(t, store, r.Key)
+			}
+			return
+		default:
+			_, e := store.db.rebuildDispositionSyncQueue()
+			require.NoError(t, e)
+		}
+	}
+}

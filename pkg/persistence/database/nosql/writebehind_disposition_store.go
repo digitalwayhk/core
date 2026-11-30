@@ -408,6 +408,9 @@ func (p *PrefixedBadgerDB[T]) rebuildDispositionSyncQueue() (int, error) {
 			for _, key := range keys {
 				var item SyncQueueItem[T]
 				if e := dispositionRead(txn, key, &item); e != nil {
+					if errors.Is(e, badger.ErrKeyNotFound) {
+						continue
+					}
 					return e
 				}
 				if item.IsSynced || item.HandedOff {
