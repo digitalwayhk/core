@@ -53,11 +53,13 @@ type WebServer struct {
 	runReadyOnce               sync.Once
 	runDoneOnce                sync.Once
 	stopCloseOnce              sync.Once
+	stopServicesOnce           sync.Once
 	runStarted                 atomic.Bool
 	stopped                    atomic.Bool
 	runReady                   chan struct{}
 	runDone                    chan struct{}
 	stopCh                     chan struct{}
+	businessStopped            chan struct{}
 	group                      *service.ServiceGroup
 	saveConfig                 func(*config.ServerConfig) error
 	manageControlPlane         *manageauth.ControlPlaneRuntime
@@ -318,15 +320,7 @@ func (own *WebServer) Start() {
 			}
 			panic(err)
 		}
-		group := service.NewServiceGroup()
-		for _, server := range constructed {
-			group.Add(server)
-		}
-		//todo:test quic server
-		// for _, ctx := range own.serviceContexts {
-		// 	group.Add(quic.NewServer(ctx))
-		// }
-		group.Add(own.htmlServerSnapshot())
+		group := own.buildServiceGroup(constructed)
 		own.runServiceGroup(group)
 	})
 }
@@ -366,6 +360,7 @@ func (own *WebServer) Stop() {
 			own.RUnlock()
 		}
 		if group != nil {
+			own.stopBusinessServices()
 			proc.Shutdown()
 			group.Stop()
 		}
@@ -392,6 +387,7 @@ func (own *WebServer) prepareRunLifecycle() {
 		own.runReady = make(chan struct{})
 		own.runDone = make(chan struct{})
 		own.stopCh = make(chan struct{})
+		own.businessStopped = make(chan struct{})
 	})
 }
 
@@ -400,17 +396,60 @@ func (own *WebServer) stopChannel() <-chan struct{} {
 	return own.stopCh
 }
 
-func (own *WebServer) runServiceGroup(group *service.ServiceGroup) {
-	defer own.markRunDone()
-	defer func() {
-		group.Stop()
+type beforeStopService struct {
+	service.Service
+	before func()
+}
+
+func (s beforeStopService) Stop() {
+	if s.before != nil {
+		s.before()
+	}
+	if s.Service != nil {
+		s.Service.Stop()
+	}
+}
+
+// stopBusinessServices drains IStopService workers before transport servers disable stable identity generators.
+func (own *WebServer) stopBusinessServices() {
+	own.prepareRunLifecycle()
+	own.stopServicesOnce.Do(func() {
+		defer close(own.businessStopped)
 		for _, ctx := range own.serviceContextSnapshot() {
+			if ctx == nil || ctx.Service == nil {
+				continue
+			}
 			if stop, ok := ctx.Service.Instance.(types.IStopService); ok {
 				stop.Stop()
 			}
 		}
+	})
+	<-own.businessStopped
+}
+
+func (own *WebServer) buildServiceGroup(constructed []service.Service) *service.ServiceGroup {
+	group := service.NewServiceGroup()
+	for _, server := range constructed {
+		if server == nil {
+			continue
+		}
+		group.Add(beforeStopService{Service: server, before: own.stopBusinessServices})
+	}
+	if htmls := own.htmlServerSnapshot(); htmls != nil {
+		group.Add(beforeStopService{Service: htmls, before: own.stopBusinessServices})
+	}
+	return group
+}
+
+func (own *WebServer) runServiceGroup(group *service.ServiceGroup) {
+	own.prepareRunLifecycle()
+	defer own.markRunDone()
+	defer func() {
+		own.stopBusinessServices()
+		group.Stop()
 	}()
 
+	proc.AddWrapUpListener(own.stopBusinessServices)
 	group.Add(service.WithStart(own.markRunReady))
 	own.Lock()
 	own.group = group
