@@ -76,6 +76,21 @@
 
 - 不序列化任意error，不从错误文字反造结果，不输出payload/身份/凭据或改变SQL事实；不提前确认或扩大重试预算。
 
+## [v1.17.11] - 2026-11-30
+
+### Added
+
+- `ServerConfig.MQ.RedisStream` 新增 `ClientName`、`DefaultShard` 与 `Shards`（`RedisStreamShardConfig`）配置，支持按 `subject` 精确匹配、前缀最长匹配与默认分片回退的 Redis Streams 多主分片路由（`routedRedisStreamProvider`），并在路由指纹冲突、跨分片 DLQ 与 `Ownership` 跨非 home 分片时执行 fail-closed 拒绝；`mq.BuildManager` 对 `redis-stream` 配置错误统一返回 `ErrProviderConfiguration` 并保留原始故障原因。
+- `pkg/server/ownership` 新增 `ReferenceRevisionStore` 与 `Options.SubscribeWakeup`，以及 `pkg/server/mq` 新增 `XREAD BLOCK` 轻量唤醒监听，供 `SubscribeOwnedBatch`、`SubscribeReliable`（含 `SharedKeys` 与串行组）在长租约/闲时场景维持低唤醒延迟的同时减少空轮询开销。
+
+### Changed
+
+- 降低 Redis Streams MQ 闲时命令放大：合并 Owned 扫描与观测共享槽（按 `consumerKey` 防重并严格在唤醒/认领/ACK/失败后失效）、用 `ReferenceRevision` 单次 `GET` 门控 `References`、`CloseGateway` Lua 内同步递增值以保证及时收敛、取消冗余 pre-ACK `renewOwner`、Owner 协调写入生命周期容量快照供 Standby 读取（缺失或过期 fail-closed 回退全探测）、节流清理零 pending 长闲置 Consumer，并在 Redis 连接命名中显式区分 `:cmd` 与 `:blk` 角色。均保留 `CORE_MQ_LEGACY_*` 环境变量回退开关。
+
+### Fixed
+
+- 修复 `ownership.Runtime.runKey` 在 `Step` 返回错误后未隔离唤醒通道的问题：进入 `Step` 前排空残留唤醒信号，且在 `err != nil` 错误退避窗口内仅等待 `ctx.Done()` 或 `timer.C`，避免在途消息唤醒旁路退避窗口导致同 key 批次越序重试。
+
 ## [v1.16.0] - 2026-11-23
 
 - 新增显式ServiceContext.SubscribeSharedKeyBatchEvent及可选Provider批量合同：原SharedKeys组内取同键已就绪连续前缀，最多MaxBatch、不等凑批，复用原N/W、key token、续约、PEL恢复及全部成功后的fenced ACK。

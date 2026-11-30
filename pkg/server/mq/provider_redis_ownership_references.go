@@ -4,6 +4,7 @@ package mq
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/digitalwayhk/core/pkg/server/ownership"
 	"github.com/redis/go-redis/v9"
@@ -74,6 +75,20 @@ for i=1,#rows,2 do local ok,item=pcall(cjson.decode,rows[i+1]);if not ok then re
 end
 if #stale>0 then redis.call("INCR",KEYS[2]);for _,field in ipairs(stale) do redis.call("HDEL",KEYS[3],field) end end
 return {redis.call("GET",KEYS[2]),live}`)
+
+	redisOwnershipCloseGatewayScript = redis.NewScript(`
+local index=redis.call("HGETALL",KEYS[2])
+local seen={}
+for i=1,#index,2 do
+ local ok,item=pcall(cjson.decode,index[i+1])
+ if ok and item and item.Sequence and not seen[item.Sequence] then
+  seen[item.Sequence]=true
+  local seq=redis.call("GET",item.Sequence)
+  if seq and string.match(seq,"^[1-9][0-9]*$") then redis.call("INCR",item.Sequence) end
+ end
+end
+redis.call("DEL",KEYS[2])
+return redis.call("DEL",KEYS[1])`)
 )
 
 // OpenGateway 开启有界Gateway会话，不为每个订阅新建连接。
@@ -114,12 +129,32 @@ func (s *redisOwnershipStore) ReplaceGateway(ctx context.Context, snapshot owner
 	return ownershipRedisError(redisOwnershipReplaceGatewayScript.Run(ctx, s.provider.client, []string{key, key + ":index", s.provider.prefix + ":ownership-gateways"}, strconv.FormatInt(snapshot.Revision, 10), ownershipDigest(string(raw)), snapshot.Lease.Milliseconds(), string(raw)).Err())
 }
 
-// CloseGateway 使本Gateway引用失效，其他Gateway引用继续有效。
+// CloseGateway 使本Gateway引用失效，其他Gateway引用继续有效，并推进受影响作用域的序列版本。
 func (s *redisOwnershipStore) CloseGateway(ctx context.Context, id string) error {
 	if id == "" {
 		return ownership.ErrUnknown
 	}
-	return s.provider.client.Del(ctx, s.provider.ownershipGateway(id)).Err()
+	key := s.provider.ownershipGateway(id)
+	return redisOwnershipCloseGatewayScript.Run(ctx, s.provider.client, []string{key, key + ":index"}).Err()
+}
+
+// ReferenceRevision 仅读取当前作用域顺序号，供 Runtime 在无变更时跳过全量 References 扫描。
+func (s *redisOwnershipStore) ReferenceRevision(ctx context.Context, scope string) (int64, error) {
+	if scope == "" {
+		return 0, ownership.ErrUnknown
+	}
+	raw, err := s.provider.client.Get(ctx, s.provider.ownershipBase(scope)+":sequence").Result()
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return 0, ownership.ErrUnknown
+		}
+		return 0, err
+	}
+	revision, parseErr := strconv.ParseInt(raw, 10, 64)
+	if parseErr != nil || revision <= 0 {
+		return 0, ownership.ErrUnknown
+	}
+	return revision, nil
 }
 
 // References 过滤失效会话并返回有界、带正版本的引用快照。

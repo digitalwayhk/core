@@ -6,10 +6,16 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
+
+func redisSkipPreAckRenew() bool {
+	return strings.TrimSpace(os.Getenv("CORE_MQ_LEGACY_PRE_ACK_RENEW")) != "1"
+}
 
 var redisReliableAckScript = redis.NewScript(`
 if redis.call("GET", KEYS[3]) ~= ARGV[3] then
@@ -171,7 +177,7 @@ func (r *RedisStreamProvider) processReliableMessage(
 			return ctx.Err()
 		}
 		useAckRelease := options.releaseSharedOnAck && options.ownerKey != ""
-		if !useAckRelease && !r.renewOwner(ctx, subject, options) {
+		if !useAckRelease && !redisSkipPreAckRenew() && !r.renewOwner(ctx, subject, options) {
 			return errors.New("redis-stream: reliable owner lost before ack")
 		}
 		ackScript := redisReliablePlainAckScript
@@ -202,7 +208,7 @@ func (r *RedisStreamProvider) processReliableMessage(
 				return ctx.Err()
 			}
 			useAckRelease := options.releaseSharedOnAck && options.ownerKey != ""
-			if !useAckRelease && !r.renewOwner(ctx, subject, options) {
+			if !useAckRelease && !redisSkipPreAckRenew() && !r.renewOwner(ctx, subject, options) {
 				return errors.New("redis-stream: reliable owner lost before ack")
 			}
 			ackScript := redisReliableAckScript
@@ -227,7 +233,7 @@ func (r *RedisStreamProvider) processReliableMessage(
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if !r.renewOwner(ctx, subject, options) {
+	if !redisSkipPreAckRenew() && !r.renewOwner(ctx, subject, options) {
 		return errors.New("redis-stream: reliable owner lost before dead letter")
 	}
 	dedupeID := redisDeadLetterDedupeID(subject, options.Group, messageID)

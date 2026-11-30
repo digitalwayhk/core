@@ -254,6 +254,9 @@
 | `ServerConfig.MQ.RedisStream.Prefix` | supported | RedisStream provider | stream key/subject 构造消费 |
 | `ServerConfig.MQ.RedisStream.CommandPoolSize` | supported | Redis Provider 命令client | 零值8；owner/ACK/发布/生命周期和非阻塞Lua共用有限命令池；PoolSize=MaxActiveConns，负数/超int32拒绝 |
 | `ServerConfig.MQ.RedisStream.BlockingReadPoolSize` | supported | Redis Provider 阻塞读client | 零值16；仅现有阻塞XREADGROUP，超过预算排队；不按CPU或每订阅增池 |
+| `ServerConfig.MQ.RedisStream.ClientName` | supported | RedisStream provider | factory/池构造为 Redis ClientName 附带 :cmd/:blk 后缀，含空白字符拒绝 |
+| `ServerConfig.MQ.RedisStream.DefaultShard` | supported | routed RedisStream provider | 指向默认与 ownership home 分片；多分片缺失或不存在于 Shards 时拒绝 |
+| `ServerConfig.MQ.RedisStream.Shards` | supported | routed RedisStream provider | 按精确/前缀/默认路由到多 Redis 实例并校验跨进程指纹与 DLQ 同分片 |
 | `ServerConfig.MQ.NATSJetStream` | supported | NATS JetStream provider | factory 透传连接参数并由 MQManager 关闭 |
 | `ServerConfig.MQ.NATSJetStream.URL` | supported | NATS JetStream provider | NATS 连接构造消费 |
 | `ServerConfig.MQ.NATSJetStream.StreamPrefix` | supported | NATS JetStream provider | stream/subject 命名消费 |

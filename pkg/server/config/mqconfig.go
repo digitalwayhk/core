@@ -1,8 +1,13 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 	"time"
 )
 
@@ -57,23 +62,163 @@ const (
 	DefaultRedisStreamBlockingReadPoolSize = 16
 )
 
-// RedisStreamMQConfig Redis Streams 连接配置。
-type RedisStreamMQConfig struct {
-	Addr                 string `json:",optional"`
-	DB                   int    `json:",optional"`
-	Prefix               string `json:",optional"`
-	CommandPoolSize      int    `json:",optional"`
-	BlockingReadPoolSize int    `json:",optional"`
+// RedisStreamShardConfig 描述单个 Redis Streams 物理分片及其匹配的主题规则。
+type RedisStreamShardConfig struct {
+	Name                 string   `json:",optional"`
+	Addr                 string   `json:",optional"`
+	DB                   int      `json:",optional"`
+	Prefix               string   `json:",optional"`
+	CommandPoolSize      int      `json:",optional"`
+	BlockingReadPoolSize int      `json:",optional"`
+	ClientName           string   `json:",optional"`
+	Subjects             []string `json:",optional"`
+	SubjectPrefixes      []string `json:",optional"`
 }
 
-// Validate 校验显式池预算；零值由构造器默认化，拒绝客户端不能表达的范围。
+// RedisStreamMQConfig Redis Streams 连接配置。
+type RedisStreamMQConfig struct {
+	Addr                 string                   `json:",optional"`
+	DB                   int                      `json:",optional"`
+	Prefix               string                   `json:",optional"`
+	CommandPoolSize      int                      `json:",optional"`
+	BlockingReadPoolSize int                      `json:",optional"`
+	ClientName           string                   `json:",optional"`
+	DefaultShard         string                   `json:",optional"`
+	Shards               []RedisStreamShardConfig `json:",optional"`
+}
+
+// Validate 校验显式池预算、客户端标识与多分片路由配置；零值由构造器默认化，拒绝客户端不能表达的范围。
 func (r RedisStreamMQConfig) Validate() error {
 	for name, value := range map[string]int{"commandPoolSize": r.CommandPoolSize, "blockingReadPoolSize": r.BlockingReadPoolSize} {
 		if value < 0 || int64(value) > int64(1<<31-1) {
 			return fmt.Errorf("mq.redisStream.%s must be 0 or a positive int32", name)
 		}
 	}
+	if strings.ContainsAny(strings.TrimSpace(r.ClientName), " \t\r\n") {
+		return fmt.Errorf("mq.redisStream.clientName must not contain whitespace")
+	}
+	if len(r.Shards) == 0 {
+		return nil
+	}
+	shardNames := make(map[string]struct{}, len(r.Shards))
+	subjects := make(map[string]string)
+	prefixes := make(map[string]string)
+	for i, shard := range r.Shards {
+		name := strings.TrimSpace(shard.Name)
+		if name == "" || strings.ContainsAny(name, " \t\r\n") {
+			return fmt.Errorf("mq.redisStream.shards[%d].name must be non-empty without whitespace", i)
+		}
+		if _, dup := shardNames[name]; dup {
+			return fmt.Errorf("mq.redisStream.shards[%d].name %q is duplicated", i, name)
+		}
+		shardNames[name] = struct{}{}
+		if strings.TrimSpace(shard.Addr) == "" {
+			return fmt.Errorf("mq.redisStream.shards[%d].addr is required", i)
+		}
+		if shard.DB < 0 {
+			return fmt.Errorf("mq.redisStream.shards[%d].db must be >= 0", i)
+		}
+		for poolName, value := range map[string]int{"commandPoolSize": shard.CommandPoolSize, "blockingReadPoolSize": shard.BlockingReadPoolSize} {
+			if value < 0 || int64(value) > int64(1<<31-1) {
+				return fmt.Errorf("mq.redisStream.shards[%d].%s must be 0 or a positive int32", i, poolName)
+			}
+		}
+		if strings.ContainsAny(strings.TrimSpace(shard.ClientName), " \t\r\n") {
+			return fmt.Errorf("mq.redisStream.shards[%d].clientName must not contain whitespace", i)
+		}
+		for _, subject := range shard.Subjects {
+			s := strings.TrimSpace(subject)
+			if s == "" {
+				return fmt.Errorf("mq.redisStream.shards[%d].subjects must not contain empty subject", i)
+			}
+			if prev, dup := subjects[s]; dup {
+				return fmt.Errorf("mq.redisStream subject %q assigned to both %q and %q", s, prev, name)
+			}
+			subjects[s] = name
+		}
+		for _, pfx := range shard.SubjectPrefixes {
+			p := strings.TrimSpace(pfx)
+			if p == "" {
+				return fmt.Errorf("mq.redisStream.shards[%d].subjectPrefixes must not contain empty prefix", i)
+			}
+			if prev, dup := prefixes[p]; dup {
+				return fmt.Errorf("mq.redisStream subjectPrefix %q assigned to both %q and %q", p, prev, name)
+			}
+			prefixes[p] = name
+		}
+	}
+	defaultShard := r.ResolveDefaultShard()
+	if defaultShard == "" {
+		return fmt.Errorf("mq.redisStream.defaultShard is required when multiple shards are configured")
+	}
+	if _, ok := shardNames[defaultShard]; !ok {
+		return fmt.Errorf("mq.redisStream.defaultShard %q not found in shards", defaultShard)
+	}
 	return nil
+}
+
+// ResolveDefaultShard 返回主分片（home shard）名称；单分片未显式指定时默认取该分片。
+func (r RedisStreamMQConfig) ResolveDefaultShard() string {
+	if def := strings.TrimSpace(r.DefaultShard); def != "" {
+		return def
+	}
+	if len(r.Shards) == 1 {
+		return strings.TrimSpace(r.Shards[0].Name)
+	}
+	return ""
+}
+
+// RoutingFingerprint 计算规范化后的分片路由表 SHA256 指纹，用于跨进程一致性和 fail-closed 校验。
+// 注意：ClientName 与池大小不改变数据路由拓扑，不计入指纹；Addr/DB/Prefix/Subjects/SubjectPrefixes/DefaultShard 计入指纹。
+func (r RedisStreamMQConfig) RoutingFingerprint() string {
+	type canonicalShard struct {
+		Name            string   `json:"name"`
+		Addr            string   `json:"addr"`
+		DB              int      `json:"db"`
+		Prefix          string   `json:"prefix"`
+		Subjects        []string `json:"subjects"`
+		SubjectPrefixes []string `json:"subjectPrefixes"`
+	}
+	type canonicalTable struct {
+		DefaultShard string           `json:"defaultShard"`
+		Shards       []canonicalShard `json:"shards"`
+	}
+	basePrefix := strings.TrimSpace(r.Prefix)
+	if basePrefix == "" {
+		basePrefix = "digitalway-core"
+	}
+	shards := make([]canonicalShard, 0, len(r.Shards))
+	for _, shard := range r.Shards {
+		prefix := strings.TrimSpace(shard.Prefix)
+		if prefix == "" {
+			prefix = basePrefix
+		}
+		subs := make([]string, 0, len(shard.Subjects))
+		for _, s := range shard.Subjects {
+			subs = append(subs, strings.TrimSpace(s))
+		}
+		sort.Strings(subs)
+		pfxs := make([]string, 0, len(shard.SubjectPrefixes))
+		for _, p := range shard.SubjectPrefixes {
+			pfxs = append(pfxs, strings.TrimSpace(p))
+		}
+		sort.Strings(pfxs)
+		shards = append(shards, canonicalShard{
+			Name:            strings.TrimSpace(shard.Name),
+			Addr:            strings.TrimSpace(shard.Addr),
+			DB:              shard.DB,
+			Prefix:          prefix,
+			Subjects:        subs,
+			SubjectPrefixes: pfxs,
+		})
+	}
+	sort.Slice(shards, func(i, j int) bool { return shards[i].Name < shards[j].Name })
+	raw, _ := json.Marshal(canonicalTable{
+		DefaultShard: r.ResolveDefaultShard(),
+		Shards:       shards,
+	})
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 // NATSJetStreamMQConfig NATS JetStream 连接配置。

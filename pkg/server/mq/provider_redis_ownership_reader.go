@@ -6,25 +6,56 @@ import (
 	"errors"
 	"github.com/digitalwayhk/core/pkg/server/ownership"
 	"github.com/redis/go-redis/v9"
+	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
 
+type ownedSubjectScanSlot struct {
+	fetchMu  sync.Mutex
+	metaMu   sync.Mutex
+	gen      uint64
+	dirty    bool
+	at       time.Time
+	read     bool
+	rows     []redis.XMessage
+	consumed map[string]bool
+}
+
+type ownedInspectSlot struct {
+	fetchMu      sync.Mutex
+	metaMu       sync.Mutex
+	gen          uint64
+	dirty        bool
+	at           time.Time
+	last         string
+	pendingCount int64
+	unread       []redis.XMessage
+	skipUnread   bool
+	consumed     map[string]bool
+}
+
 type redisOwnedReader struct {
-	pendingMu     sync.Mutex
-	pending       map[string]map[string]redisOwnedPendingHint
-	provider      *RedisStreamProvider
-	options       OwnedReliableOptions
-	handler       func(context.Context, ownership.Credential, []*Message) error
-	metrics       *redisReliableSubscriptionMetrics
-	mu            sync.Mutex
-	cursors       map[string]int
-	inflight      map[string]int64
-	directoryMu   sync.Mutex
-	directory     map[string]bool
-	directoryNext int
-	directoryAt   time.Time
+	pendingMu       sync.Mutex
+	pending         map[string]map[string]redisOwnedPendingHint
+	provider        *RedisStreamProvider
+	options         OwnedReliableOptions
+	handler         func(context.Context, ownership.Credential, []*Message) error
+	metrics         *redisReliableSubscriptionMetrics
+	mu              sync.Mutex
+	cursors         map[string]int
+	inflight        map[string]int64
+	directoryMu     sync.Mutex
+	directory       map[string]bool
+	directoryNext   int
+	directoryAt     time.Time
+	scanSlots       map[string]*ownedSubjectScanSlot
+	inspectSlots    map[string]*ownedInspectSlot
+	streamToSubject map[string]string
+	wakeMu          sync.Mutex
+	wakeSubs        map[chan struct{}]struct{}
 }
 
 func newRedisOwnedReader(p *RedisStreamProvider, o OwnedReliableOptions, h func(context.Context, ownership.Credential, []*Message) error, m *redisReliableSubscriptionMetrics) *redisOwnedReader {
@@ -32,13 +63,238 @@ func newRedisOwnedReader(p *RedisStreamProvider, o OwnedReliableOptions, h func(
 	for _, key := range o.Manifest.Keys {
 		known[key] = true
 	}
-	return &redisOwnedReader{pending: map[string]map[string]redisOwnedPendingHint{}, directory: known, provider: p, options: o, handler: h, metrics: m, cursors: map[string]int{}, inflight: map[string]int64{}}
+	scanSlots := make(map[string]*ownedSubjectScanSlot, len(o.Manifest.Subjects))
+	inspectSlots := make(map[string]*ownedInspectSlot, len(o.Manifest.Subjects))
+	streamToSubject := make(map[string]string, len(o.Manifest.Subjects))
+	for _, subject := range o.Manifest.Subjects {
+		scanSlots[subject] = &ownedSubjectScanSlot{dirty: true}
+		inspectSlots[subject] = &ownedInspectSlot{dirty: true}
+		streamToSubject[p.streamKey(subject)] = subject
+	}
+	return &redisOwnedReader{
+		pending:         map[string]map[string]redisOwnedPendingHint{},
+		directory:       known,
+		provider:        p,
+		options:         o,
+		handler:         h,
+		metrics:         m,
+		cursors:         map[string]int{},
+		inflight:        map[string]int64{},
+		scanSlots:       scanSlots,
+		inspectSlots:    inspectSlots,
+		streamToSubject: streamToSubject,
+		wakeSubs:        map[chan struct{}]struct{}{},
+	}
 }
+
+func (r *redisOwnedReader) subscribeWakeup() (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	r.wakeMu.Lock()
+	r.wakeSubs[ch] = struct{}{}
+	r.wakeMu.Unlock()
+	var once sync.Once
+	return ch, func() {
+		once.Do(func() {
+			r.wakeMu.Lock()
+			delete(r.wakeSubs, ch)
+			r.wakeMu.Unlock()
+		})
+	}
+}
+
+func (r *redisOwnedReader) onStreamWake(streamKey string) {
+	if subject, ok := r.streamToSubject[streamKey]; ok {
+		r.invalidateSubject(subject)
+	}
+	r.wakeMu.Lock()
+	subs := make([]chan struct{}, 0, len(r.wakeSubs))
+	for ch := range r.wakeSubs {
+		subs = append(subs, ch)
+	}
+	r.wakeMu.Unlock()
+	for _, ch := range subs {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (r *redisOwnedReader) invalidateSubject(subject string) {
+	if slot := r.scanSlots[subject]; slot != nil {
+		slot.metaMu.Lock()
+		slot.dirty = true
+		slot.metaMu.Unlock()
+	}
+	if slot := r.inspectSlots[subject]; slot != nil {
+		slot.metaMu.Lock()
+		slot.dirty = true
+		slot.metaMu.Unlock()
+	}
+}
+
+func (r *redisOwnedReader) invalidateMessageSubjects(messages []*Message) {
+	if len(messages) == 0 {
+		return
+	}
+	seen := make(map[string]struct{}, 4)
+	for _, msg := range messages {
+		if _, ok := seen[msg.Subject]; ok {
+			continue
+		}
+		seen[msg.Subject] = struct{}{}
+		r.invalidateSubject(msg.Subject)
+	}
+}
+
+func (r *redisOwnedReader) scanCacheTTL(empty bool) time.Duration {
+	if strings.TrimSpace(os.Getenv("CORE_MQ_LEGACY_OWNED_SCAN")) == "1" {
+		return 0
+	}
+	timing := r.options.Manifest.Timing
+	if timing.Lease < 2*time.Second || timing.Poll < 50*time.Millisecond {
+		return 0
+	}
+	if empty {
+		ttl := timing.Renew / 2
+		minTarget := max(timing.Poll, time.Second)
+		if minTarget < ttl {
+			return minTarget
+		}
+		if ttl < timing.Poll {
+			return timing.Poll
+		}
+		return ttl
+	}
+	ttl := timing.Poll / 2
+	if ttl > 50*time.Millisecond {
+		ttl = 50 * time.Millisecond
+	}
+	return ttl
+}
+
+func (r *redisOwnedReader) observeCacheTTL() time.Duration {
+	if strings.TrimSpace(os.Getenv("CORE_MQ_LEGACY_OWNED_SCAN")) == "1" {
+		return 0
+	}
+	timing := r.options.Manifest.Timing
+	if timing.Lease < 2*time.Second || timing.Poll < 50*time.Millisecond {
+		return 0
+	}
+	ttl := timing.Renew / 2
+	if ttl > 1500*time.Millisecond {
+		ttl = 1500 * time.Millisecond
+	}
+	return ttl
+}
+
 func (r *redisOwnedReader) subscribeOptions() ReliableSubscribeOptions {
 	return ReliableSubscribeOptions{Group: r.options.Manifest.Group, Consumer: r.options.InstanceID + ":" + r.options.SessionID, SharedKeys: true, KeyConcurrency: 1, Count: r.options.Manifest.PendingWindow(), scopeMarker: ownedRedisMarker(r.options.Manifest), scopeMessageLimit: r.options.Manifest.MaxMessageBytes}
 }
 
 func (r *redisOwnedReader) subjectMessages(ctx context.Context, subject string, read bool) ([]redis.XMessage, error) {
+	return r.subjectMessagesForKey(ctx, "", subject, read)
+}
+
+func (r *redisOwnedReader) subjectMessagesForKey(ctx context.Context, consumerKey, subject string, read bool) ([]redis.XMessage, error) {
+	slot := r.scanSlots[subject]
+	if slot == nil || consumerKey == "" || strings.TrimSpace(os.Getenv("CORE_MQ_LEGACY_OWNED_SCAN")) == "1" {
+		if slot != nil && read {
+			slot.metaMu.Lock()
+			slot.dirty = true
+			slot.metaMu.Unlock()
+		}
+		if inspect := r.inspectSlots[subject]; inspect != nil && read {
+			inspect.metaMu.Lock()
+			inspect.dirty = true
+			inspect.metaMu.Unlock()
+		}
+		return r.fetchSubjectMessages(ctx, subject, read)
+	}
+
+	slot.fetchMu.Lock()
+	defer slot.fetchMu.Unlock()
+
+	slot.metaMu.Lock()
+	if !slot.dirty && slot.gen > 0 && !slot.consumed[consumerKey] && (!read || slot.read) {
+		ttl := r.scanCacheTTL(len(slot.rows) == 0)
+		if ttl > 0 && time.Since(slot.at) <= ttl {
+			slot.consumed[consumerKey] = true
+			rows := slot.rows
+			slot.metaMu.Unlock()
+			return rows, nil
+		}
+	}
+	slot.dirty = false
+	slot.metaMu.Unlock()
+
+	if inspect := r.inspectSlots[subject]; inspect != nil && read {
+		inspect.metaMu.Lock()
+		inspect.dirty = true
+		inspect.metaMu.Unlock()
+	}
+
+	rows, err := r.fetchSubjectMessages(ctx, subject, read)
+	if err != nil {
+		slot.metaMu.Lock()
+		slot.dirty = true
+		slot.metaMu.Unlock()
+		return nil, err
+	}
+
+	slot.metaMu.Lock()
+	if !slot.dirty {
+		slot.gen++
+		slot.at = time.Now()
+		slot.read = read
+		slot.rows = rows
+		slot.consumed = map[string]bool{consumerKey: true}
+	}
+	slot.metaMu.Unlock()
+	return rows, nil
+}
+
+func (r *redisOwnedReader) inspectSubjectForKey(ctx context.Context, consumerKey, subject string) (string, int64, []redis.XMessage, bool, error) {
+	slot := r.inspectSlots[subject]
+	if slot == nil || consumerKey == "" || strings.TrimSpace(os.Getenv("CORE_MQ_LEGACY_OWNED_SCAN")) == "1" {
+		return r.inspectSubject(ctx, subject, -1, 0)
+	}
+	slot.fetchMu.Lock()
+	defer slot.fetchMu.Unlock()
+
+	slot.metaMu.Lock()
+	ttl := r.observeCacheTTL()
+	if ttl > 0 && !slot.dirty && slot.gen > 0 && !slot.consumed[consumerKey] && time.Since(slot.at) <= ttl {
+		slot.consumed[consumerKey] = true
+		last, pendingCount, unread, skip := slot.last, slot.pendingCount, slot.unread, slot.skipUnread
+		slot.metaMu.Unlock()
+		return last, pendingCount, unread, skip, nil
+	}
+	slot.dirty = false
+	slot.metaMu.Unlock()
+
+	last, pendingCount, unread, skip, err := r.inspectSubject(ctx, subject, -1, 0)
+	if err != nil {
+		slot.metaMu.Lock()
+		slot.dirty = true
+		slot.metaMu.Unlock()
+		return "", 0, nil, false, err
+	}
+	slot.metaMu.Lock()
+	if !slot.dirty {
+		slot.gen++
+		slot.at = time.Now()
+		slot.last = last
+		slot.pendingCount = pendingCount
+		slot.unread = unread
+		slot.skipUnread = skip
+		slot.consumed = map[string]bool{consumerKey: true}
+	}
+	slot.metaMu.Unlock()
+	return last, pendingCount, unread, skip, nil
+}
+
+func (r *redisOwnedReader) fetchSubjectMessages(ctx context.Context, subject string, read bool) ([]redis.XMessage, error) {
 	p := r.provider
 	m := r.options.Manifest
 	options := r.subscribeOptions()
@@ -150,7 +406,7 @@ func (r *redisOwnedReader) step(ctx context.Context, c ownership.Credential) (bo
 	for i := 0; i < len(m.Subjects); i++ {
 		idx := (start + i) % len(m.Subjects)
 		subject := m.Subjects[idx]
-		rows, err := r.subjectMessages(ctx, subject, true)
+		rows, err := r.subjectMessagesForKey(ctx, c.Key, subject, true)
 		if err != nil {
 			return false, err
 		}
@@ -186,16 +442,20 @@ func (r *redisOwnedReader) step(ctx context.Context, c ownership.Credential) (bo
 		}
 	}
 	if err := r.hydratePending(ctx, c, messages); err != nil {
+		r.invalidateMessageSubjects(messages)
 		return false, err
 	}
 	if err := r.claim(ctx, c, messages); err != nil {
+		r.invalidateMessageSubjects(messages)
 		return false, err
 	}
 	r.mu.Lock()
 	r.inflight[c.Key] = int64(len(messages))
 	r.mu.Unlock()
 	defer func() { r.mu.Lock(); delete(r.inflight, c.Key); r.mu.Unlock() }()
-	if err := r.runBatch(ctx, c, messages); err != nil {
+	err := r.runBatch(ctx, c, messages)
+	r.invalidateMessageSubjects(messages)
+	if err != nil {
 		return false, err
 	}
 	return true, nil
@@ -205,7 +465,7 @@ func (r *redisOwnedReader) observe(ctx context.Context, c ownership.Credential) 
 	o := ownership.Observation{At: time.Now()}
 	m := r.options.Manifest
 	for _, subject := range m.Subjects {
-		rows, err := r.subjectMessages(ctx, subject, false)
+		rows, err := r.subjectMessagesForKey(ctx, c.Key, subject, false)
 		if err != nil {
 			return o, err
 		}
@@ -216,7 +476,7 @@ func (r *redisOwnedReader) observe(ctx context.Context, c ownership.Credential) 
 		if len(selected) > 0 {
 			o.WorkVisible = true
 		}
-		last, pendingCount, unread, _, err := r.inspectSubject(ctx, subject, -1, 0)
+		last, pendingCount, unread, _, err := r.inspectSubjectForKey(ctx, c.Key, subject)
 		if err != nil {
 			return o, err
 		}

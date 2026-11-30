@@ -216,3 +216,101 @@ func TestMQConfigValidate_SwitchValidStrategies(t *testing.T) {
 		assert.NoError(t, m.Validate(), "strategy=%s", strategy)
 	}
 }
+
+func TestRedisStreamShardConfigValidationAndFingerprint(t *testing.T) {
+	valid := MQConfig{
+		Mode:     "on",
+		Provider: "redis-stream",
+		Usage:    []string{"event-stream"},
+		RedisStream: RedisStreamMQConfig{
+			ClientName:   "gateway-1",
+			DefaultShard: "home",
+			Shards: []RedisStreamShardConfig{
+				{Name: "home", Addr: "127.0.0.1:6381"},
+				{Name: "edge", Addr: "127.0.0.1:6382", Subjects: []string{"users.projection.updated"}, SubjectPrefixes: []string{"quotations."}},
+			},
+		},
+	}
+	valid.ApplyDefaults()
+	require.NoError(t, valid.Validate())
+	require.NotEmpty(t, valid.RedisStream.RoutingFingerprint())
+
+	sameTopologyDifferentClient := valid.RedisStream
+	sameTopologyDifferentClient.ClientName = "user-service-1"
+	sameTopologyDifferentClient.CommandPoolSize = 32
+	require.Equal(t, valid.RedisStream.RoutingFingerprint(), sameTopologyDifferentClient.RoutingFingerprint())
+
+	differentSubject := valid.RedisStream
+	differentSubject.Shards = append([]RedisStreamShardConfig(nil), valid.RedisStream.Shards...)
+	differentSubject.Shards[1].Subjects = []string{"trades.order.updated"}
+	require.NotEqual(t, valid.RedisStream.RoutingFingerprint(), differentSubject.RoutingFingerprint())
+
+	cases := []struct {
+		name string
+		cfg  RedisStreamMQConfig
+	}{
+		{
+			name: "whitespace client name",
+			cfg:  RedisStreamMQConfig{ClientName: "bad name"},
+		},
+		{
+			name: "duplicate shard name",
+			cfg: RedisStreamMQConfig{
+				DefaultShard: "home",
+				Shards:       []RedisStreamShardConfig{{Name: "home", Addr: "a:1"}, {Name: "home", Addr: "b:1"}},
+			},
+		},
+		{
+			name: "missing addr",
+			cfg: RedisStreamMQConfig{
+				DefaultShard: "home",
+				Shards:       []RedisStreamShardConfig{{Name: "home"}},
+			},
+		},
+		{
+			name: "negative db",
+			cfg: RedisStreamMQConfig{
+				DefaultShard: "home",
+				Shards:       []RedisStreamShardConfig{{Name: "home", Addr: "a:1", DB: -1}},
+			},
+		},
+		{
+			name: "duplicate subject",
+			cfg: RedisStreamMQConfig{
+				DefaultShard: "home",
+				Shards: []RedisStreamShardConfig{
+					{Name: "home", Addr: "a:1", Subjects: []string{"s1"}},
+					{Name: "edge", Addr: "b:1", Subjects: []string{"s1"}},
+				},
+			},
+		},
+		{
+			name: "duplicate prefix",
+			cfg: RedisStreamMQConfig{
+				DefaultShard: "home",
+				Shards: []RedisStreamShardConfig{
+					{Name: "home", Addr: "a:1", SubjectPrefixes: []string{"quotations."}},
+					{Name: "edge", Addr: "b:1", SubjectPrefixes: []string{"quotations."}},
+				},
+			},
+		},
+		{
+			name: "missing defaultShard for multi shard",
+			cfg: RedisStreamMQConfig{
+				Shards: []RedisStreamShardConfig{{Name: "home", Addr: "a:1"}, {Name: "edge", Addr: "b:1"}},
+			},
+		},
+		{
+			name: "unknown defaultShard",
+			cfg: RedisStreamMQConfig{
+				DefaultShard: "missing",
+				Shards:       []RedisStreamShardConfig{{Name: "home", Addr: "a:1"}},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Error(t, tc.cfg.Validate())
+		})
+	}
+}

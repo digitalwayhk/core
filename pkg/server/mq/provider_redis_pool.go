@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/digitalwayhk/core/pkg/server/config"
@@ -13,8 +14,25 @@ import (
 // NewRedisStreamProviderWithConfig 为单实例显式划分命令/阻塞读预算，零值兼容旧构造器。
 func NewRedisStreamProviderWithConfig(cfg config.RedisStreamMQConfig) *RedisStreamProvider {
 	p := NewRedisStreamProvider(cfg.Addr, cfg.Prefix, cfg.DB)
-	p.commandPoolSize, p.blockingReadPoolSize = cfg.CommandPoolSize, cfg.BlockingReadPoolSize
+	p.commandPoolSize, p.blockingReadPoolSize, p.clientName = cfg.CommandPoolSize, cfg.BlockingReadPoolSize, strings.TrimSpace(cfg.ClientName)
 	return p
+}
+
+func (r *RedisStreamProvider) effectiveClientName(role string) string {
+	base := strings.TrimSpace(r.clientName)
+	if base == "" {
+		base = strings.TrimSpace(r.prefix)
+	}
+	if base == "" {
+		base = "digitalway-core"
+	}
+	base = strings.Map(func(ch rune) rune {
+		if ch <= ' ' {
+			return '-'
+		}
+		return ch
+	}, base)
+	return base + ":" + role
 }
 
 func (r *RedisStreamProvider) connectRedisPools(ctx context.Context) error {
@@ -26,7 +44,7 @@ func (r *RedisStreamProvider) connectRedisPools(ctx context.Context) error {
 	if r.client != nil {
 		return r.client.Ping(ctx).Err()
 	}
-	cfg := config.RedisStreamMQConfig{CommandPoolSize: r.commandPoolSize, BlockingReadPoolSize: r.blockingReadPoolSize}
+	cfg := config.RedisStreamMQConfig{CommandPoolSize: r.commandPoolSize, BlockingReadPoolSize: r.blockingReadPoolSize, ClientName: r.clientName}
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("%w: %v", ErrProviderConfiguration, err)
 	}
@@ -37,16 +55,16 @@ func (r *RedisStreamProvider) connectRedisPools(ctx context.Context) error {
 	if reads == 0 {
 		reads = config.DefaultRedisStreamBlockingReadPoolSize
 	}
-	makeClient := func(size int) *redis.Client {
-		return redis.NewClient(&redis.Options{Addr: r.addr, DB: r.db, ContextTimeoutEnabled: true, PoolSize: size, MaxActiveConns: size})
+	makeClient := func(role string, size int) *redis.Client {
+		return redis.NewClient(&redis.Options{Addr: r.addr, DB: r.db, ClientName: r.effectiveClientName(role), ContextTimeoutEnabled: true, PoolSize: size, MaxActiveConns: size})
 	}
-	client := makeClient(commands)
+	client := makeClient("cmd", commands)
 	if err := client.Ping(ctx).Err(); err != nil {
 		_ = client.Close()
 		return fmt.Errorf("redis-stream: connect to %s: %w", r.addr, err)
 	}
 	// 阻塞池按需建连，不为每个订阅新建Client或预热全部连接。
-	r.client, r.blockingClient = client, makeClient(reads)
+	r.client, r.blockingClient = client, makeClient("blk", reads)
 	return nil
 }
 
@@ -59,13 +77,15 @@ func (r *RedisStreamProvider) closeRedisPools() error {
 		}
 		r.subs = make(map[string]context.CancelFunc)
 		r.reliableMetrics = make(map[string]*redisReliableSubscriptionMetrics)
-		blocking, commands := r.blockingClient, r.client
+		blocking, commands, wakeup := r.blockingClient, r.client, r.wakeup
 		r.mu.Unlock()
+		wakeup.close()
 		// 先打断阻塞I/O；owner释放等收尾仍使用命令池。
 		var readErr, commandErr error
 		if blocking != nil {
 			readErr = blocking.Close()
 		}
+		wakeup.wait()
 		r.wg.Wait()
 		if commands != nil {
 			commandErr = commands.Close()

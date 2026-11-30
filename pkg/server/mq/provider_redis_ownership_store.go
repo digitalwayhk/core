@@ -123,22 +123,24 @@ func (s *redisOwnershipStore) manifest(ctx context.Context, scope string) (owner
 }
 
 const redisOwnershipMetadataGuard = `
-local fp=redis.call("HGET",KEYS[1],"fingerprint")
-local raw=redis.call("HGET",KEYS[1],"manifest")
+local mvals=redis.call("HMGET",KEYS[1],"fingerprint","manifest","directory_mode","directory_count","directory_capacity",ARGV[1])
+local fp=mvals[1]
+local raw=mvals[2]
 if not fp or fp=="" or not raw or raw=="" then return redis.error_reply("OWNER_UNKNOWN") end
-local dmode=redis.call("HGET",KEYS[1],"directory_mode")
-local count=redis.call("HGET",KEYS[1],"directory_count")
-local capacity=redis.call("HGET",KEYS[1],"directory_capacity")
+local dmode=mvals[3]
+local count=mvals[4]
+local capacity=mvals[5]
 if dmode or count or capacity or string.find(raw,"\"DynamicKeys\":",1,true) then
  local base=string.sub(KEYS[1],1,-6)
  if dmode~="dynamic-v1" or not count or not tonumber(count) or not capacity or not tonumber(capacity) or tonumber(capacity)<1 or tonumber(count)<0 or tonumber(count)>tonumber(capacity) or redis.call("LLEN",base..":directory")~=tonumber(count) then return redis.error_reply("OWNER_UNKNOWN") end
 end
 local sequence=redis.call("GET",KEYS[2])
-if not sequence or not string.match(sequence,"^[1-9][0-9]*$") or redis.call("HGET",KEYS[1],ARGV[1])~=ARGV[2] then return redis.error_reply("OWNER_UNKNOWN") end
+if not sequence or not string.match(sequence,"^[1-9][0-9]*$") or mvals[6]~=ARGV[2] then return redis.error_reply("OWNER_UNKNOWN") end
 `
 const redisOwnershipCredentialGuard = redisOwnershipMetadataGuard + `
-if redis.call("HGET",KEYS[3],"token")~=ARGV[3] or redis.call("HGET",KEYS[3],"epoch")~=ARGV[4] then return redis.error_reply("OWNER_FENCED") end
-if redis.call("HGET",KEYS[3],"instance")~=ARGV[5] or redis.call("HGET",KEYS[3],"session")~=ARGV[6] or redis.call("HGET",KEYS[3],"service")~=ARGV[7] then return redis.error_reply("OWNER_FENCED") end
+local cvals=redis.call("HMGET",KEYS[3],"token","epoch","instance","session","service")
+if cvals[1]~=ARGV[3] or cvals[2]~=ARGV[4] then return redis.error_reply("OWNER_FENCED") end
+if cvals[3]~=ARGV[5] or cvals[4]~=ARGV[6] or cvals[5]~=ARGV[7] then return redis.error_reply("OWNER_FENCED") end
 if #sequence<#ARGV[4] or (#sequence==#ARGV[4] and sequence<ARGV[4]) then return redis.error_reply("OWNER_UNKNOWN") end
 `
 

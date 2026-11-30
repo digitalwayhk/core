@@ -23,13 +23,34 @@ func redisKeyedMinPollInterval() time.Duration {
 	return 4 * time.Millisecond
 }
 
-func redisKeyedMaxIdlePollInterval() time.Duration {
+func redisKeyedMaxIdlePollInterval(wakeupEnabled bool) time.Duration {
 	if raw := strings.TrimSpace(os.Getenv("CORE_MQ_IDLE_MAX_POLL_MS")); raw != "" {
-		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 50 && parsed <= 1000 {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 50 && parsed <= 5000 {
 			return time.Duration(parsed) * time.Millisecond
 		}
 	}
+	if wakeupEnabled {
+		return time.Second
+	}
 	return 250 * time.Millisecond
+}
+
+func redisKeyedRenewInterval(options ReliableSubscribeOptions) time.Duration {
+	if strings.TrimSpace(os.Getenv("CORE_MQ_LEGACY_RENEW")) == "1" {
+		return 50 * time.Millisecond
+	}
+	interval := ownerLeaseTTL(options) / 10
+	if interval < 50*time.Millisecond {
+		interval = 50 * time.Millisecond
+	}
+	if interval > 5*time.Second {
+		interval = 5 * time.Second
+	}
+	return interval
+}
+
+func isReliableOwnerLostErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "RELIABLE_OWNER_LOST")
 }
 
 func redisReliableReadQuota(window, currentPending int64, policy *LifecyclePolicy) (int64, bool) {
@@ -335,8 +356,11 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 		metrics.pendingKeys.Store(0)
 		metrics.queuedWork.Store(0)
 	}()
+	wakeCh, stopWake := r.watchStreams([]string{key}, nil)
+	defer stopWake()
 	minPoll := redisKeyedMinPollInterval()
-	maxIdleDelay := redisKeyedMaxIdlePollInterval()
+	maxIdleDelay := redisKeyedMaxIdlePollInterval(wakeCh != nil)
+	renewInterval := redisKeyedRenewInterval(options)
 	pelKnownEmpty := false
 	idlePolls := 0
 	knownCap := window
@@ -381,6 +405,10 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 			dirtyForPoll = true
 			return
 		}
+		if !options.SharedKeys && isReliableOwnerLostErr(result.err) {
+			cancel()
+			return
+		}
 		task.retryAt = time.Now().Add(redisReliableRetryDelay(result.err))
 		r.logReliableKeyedFailure(subject, result)
 	}
@@ -393,12 +421,17 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 				draining = false
 			}
 		}
+		if ctx.Err() != nil {
+			return
+		}
 		blocked := int64(0)
 		ready := make([]*redisKeyedTask, 0, len(tasks))
 		delay := 100 * time.Millisecond
 		if len(tasks) == 0 && idlePolls >= 3 {
 			if idlePolls == 3 && maxIdleDelay > 150*time.Millisecond {
 				delay = 150 * time.Millisecond
+			} else if idlePolls == 4 && maxIdleDelay > 500*time.Millisecond {
+				delay = 500 * time.Millisecond
 			} else {
 				delay = maxIdleDelay
 			}
@@ -453,8 +486,8 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 				shouldPoll = true
 			}
 		}
-		// 会话内只续约，绝不因租约丢失而重新占用并确认旧工作。
-		if !options.SharedKeys && (shouldPoll || lastRenewAt.IsZero() || time.Since(lastRenewAt) >= 50*time.Millisecond) {
+		// 会话内按租约预算节流续约，绝不因租约丢失而重新占用并确认旧工作。
+		if !options.SharedKeys && (lastRenewAt.IsZero() || time.Since(lastRenewAt) >= renewInterval) {
 			if !r.renewOwner(ctx, subject, options) {
 				return
 			}
@@ -470,12 +503,16 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 					waitDelay = rem
 				}
 			}
-			ok, timedOut := waitRedisKeyed(ctx, results, complete, waitDelay)
+			ok, pollNow, woke := waitRedisKeyed(ctx, results, wakeCh, complete, waitDelay)
 			if !ok {
 				return
 			}
-			if timedOut {
+			if pollNow {
 				dirtyForPoll = true
+				if woke {
+					forceImmediatePoll = true
+					idlePolls = 0
+				}
 			}
 			continue
 		}
@@ -500,9 +537,15 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 			pending, next, err := r.claimReliableKeyedPage(ctx, key, subject, options, cursor, window, skipped, options.SharedKeys)
 			readAt := time.Now()
 			if err != nil {
-				dirtyForPoll = true
-				if ok, _ := waitRedisKeyed(ctx, results, complete, delay); !ok {
+				if !options.SharedKeys && isReliableOwnerLostErr(err) {
 					return
+				}
+				dirtyForPoll = true
+				if ok, pollNow, woke := waitRedisKeyed(ctx, results, wakeCh, complete, delay); !ok {
+					return
+				} else if pollNow && woke {
+					forceImmediatePoll = true
+					idlePolls = 0
 				}
 				continue
 			}
@@ -598,9 +641,15 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 			}
 				metrics.reclaimRead.Add(bodies)
 				if err != nil {
-					dirtyForPoll = true
-					if ok, _ := waitRedisKeyed(ctx, results, complete, delay); !ok {
+					if !options.SharedKeys && isReliableOwnerLostErr(err) {
 						return
+					}
+					dirtyForPoll = true
+					if ok, pollNow, woke := waitRedisKeyed(ctx, results, wakeCh, complete, delay); !ok {
+						return
+					} else if pollNow && woke {
+						forceImmediatePoll = true
+						idlePolls = 0
 					}
 					continue
 				}
@@ -635,6 +684,9 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 		startedAt := time.Now()
 		rows, pendingBefore, wasEmpty, requested, err := r.readReliableKeyedWithPending(ctx, key, subject, options, window)
 		if err != nil {
+			if !options.SharedKeys && isReliableOwnerLostErr(err) {
+				return
+			}
 			pelKnownEmpty = false
 			idlePolls = 0
 		} else {
@@ -734,26 +786,44 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 		if admitted && running < options.KeyConcurrency {
 			continue
 		}
-		ok, timedOut := waitRedisKeyed(ctx, results, complete, delay)
+		ok, pollNow, woke := waitRedisKeyed(ctx, results, wakeCh, complete, delay)
 		if !ok {
 			return
 		}
-		if timedOut {
+		if pollNow {
 			dirtyForPoll = true
+			if woke {
+				forceImmediatePoll = true
+				idlePolls = 0
+			}
 		}
 	}
 }
 
-func waitRedisKeyed(ctx context.Context, results <-chan reliableKeyedFailure, complete func(reliableKeyedFailure), delay time.Duration) (bool, bool) {
+func waitRedisKeyed(ctx context.Context, results <-chan reliableKeyedFailure, wake <-chan struct{}, complete func(reliableKeyedFailure), delay time.Duration) (bool, bool, bool) {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return false, false
+		return false, false, false
 	case result := <-results:
 		complete(result)
-		return true, false
+		return true, false, false
+	case _, ok := <-wake:
+		if !ok {
+			// 唤醒通道已停止时退化为等待本次定时器到期。
+			select {
+			case <-ctx.Done():
+				return false, false, false
+			case result := <-results:
+				complete(result)
+				return true, false, false
+			case <-timer.C:
+				return true, true, false
+			}
+		}
+		return true, true, true
 	case <-timer.C:
-		return true, true
+		return true, true, false
 	}
 }

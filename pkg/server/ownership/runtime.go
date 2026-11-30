@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -288,13 +290,52 @@ func (r *Runtime) runKey(c Credential) (result error) {
 		return r.runGroupWork(groupWork, stage, restore)
 	}
 	var lastRestoreAt time.Time
+	revStore, hasRevStore := r.store.(ReferenceRevisionStore)
+	useRevGate := hasRevStore && strings.TrimSpace(os.Getenv("CORE_MQ_LEGACY_OWNED_REFS")) != "1"
+	var wakeup <-chan struct{}
+	if r.options.SubscribeWakeup != nil {
+		var stopWakeup func()
+		wakeup, stopWakeup = r.options.SubscribeWakeup()
+		if stopWakeup != nil {
+			defer stopWakeup()
+		}
+	}
 	idleStreak := 0
 	for ctx.Err() == nil {
-		if r.options.Restore != nil || lastRestoreAt.IsZero() || time.Since(lastRestoreAt) >= r.options.Manifest.Timing.Renew {
+		if lastRestoreAt.IsZero() || time.Since(lastRestoreAt) >= r.options.Manifest.Timing.Renew {
 			if err := restore(); err != nil {
 				return err
 			}
 			lastRestoreAt = time.Now()
+		} else if r.options.Restore != nil {
+			needFull := !useRevGate || revision <= 0
+			if !needFull {
+				query, stop := context.WithTimeout(ctx, r.options.Manifest.Timing.Renew)
+				seq, seqErr := revStore.ReferenceRevision(query, c.Scope)
+				stop()
+				if seqErr != nil {
+					needFull = true
+				} else if seq < revision {
+					return ErrStaleSnapshot
+				} else if seq != revision {
+					needFull = true
+				}
+			}
+			if needFull {
+				if err := restore(); err != nil {
+					return err
+				}
+				lastRestoreAt = time.Now()
+			}
+		}
+		if wakeup != nil {
+			select {
+			case _, ok := <-wakeup:
+				if !ok {
+					wakeup = nil
+				}
+			default:
+			}
 		}
 		progress := false
 		err := stage(func(ctx context.Context) error { var err error; progress, err = r.options.Step(ctx, c); return err })
@@ -313,12 +354,28 @@ func (r *Runtime) runKey(c Credential) (result error) {
 		} else {
 			idleStreak = 0
 		}
-		// 失败保留原工作，有限退避；不能增加goroutine越过本key屏障。
-		timer := time.NewTimer(ownershipPollDelay(r.options.Manifest.Timing, idleStreak))
+		// 失败保留原工作，有限退避；不能增加goroutine越过本key屏障，也不能被在途唤醒旁路。
+		timer := time.NewTimer(ownershipPollDelayWithWakeup(r.options.Manifest.Timing, idleStreak, wakeup != nil))
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
+		case _, ok := <-wakeup:
+			timer.Stop()
+			if !ok {
+				wakeup = nil
+			} else {
+				idleStreak = 0
+			}
 		case <-timer.C:
 		}
 	}

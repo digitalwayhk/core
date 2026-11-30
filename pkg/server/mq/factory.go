@@ -91,8 +91,20 @@ func buildProvider(ctx context.Context, cfg *config.MQConfig) (MQProvider, error
 		if err := cfg.RedisStream.Validate(); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrProviderConfiguration, err)
 		}
-		provider := NewRedisStreamProviderWithConfig(cfg.RedisStream)
+		var provider MQProvider
+		if len(cfg.RedisStream.Shards) > 0 {
+			var routedErr error
+			provider, routedErr = newRoutedRedisStreamProvider(cfg.RedisStream)
+			if routedErr != nil {
+				return nil, routedErr
+			}
+		} else {
+			provider = NewRedisStreamProviderWithConfig(cfg.RedisStream)
+		}
 		if err := provider.Connect(ctx); err != nil {
+			if errors.Is(err, ErrProviderConfiguration) {
+				return nil, err
+			}
 			return nil, fmt.Errorf("%w: connect redis-stream: %v", ErrProviderUnavailable, err)
 		}
 		return provider, nil

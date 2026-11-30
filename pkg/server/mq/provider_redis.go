@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,8 +27,10 @@ type RedisStreamProvider struct {
 	addr                          string
 	db                            int
 	prefix                        string
+	clientName                    string
 	client                        *redis.Client
 	blockingClient                *redis.Client
+	wakeup                        *redisStreamWakeup
 	commandPoolSize               int
 	blockingReadPoolSize          int
 	closed                        bool
@@ -38,9 +41,12 @@ type RedisStreamProvider struct {
 	reliableMetrics               map[string]*redisReliableSubscriptionMetrics
 	lifecycleMetrics              lifecycleProviderMetrics
 	deliveryMetrics               redisReliableDeliveryMetrics
+	consumerGCAt                  sync.Map
 	scriptCache                   sync.Map
 	wg                            sync.WaitGroup
 }
+
+var redisConsumerSequence atomic.Uint64
 
 type redisReliableSubscriptionMetrics struct {
 	*redisReliableDeliveryMetrics
@@ -285,7 +291,11 @@ func (r *RedisStreamProvider) SubscribeReliable(
 		options.lifecycle = &policy
 	}
 	if options.Consumer == "" {
-		options.Consumer = fmt.Sprintf("consumer-%d", time.Now().UnixNano())
+		baseName := "consumer"
+		if name := strings.TrimSpace(r.clientName); name != "" {
+			baseName = name
+		}
+		options.Consumer = fmt.Sprintf("%s-%d-%d", baseName, time.Now().UnixNano(), redisConsumerSequence.Add(1))
 	}
 	if options.MinIdle <= 0 {
 		options.MinIdle = 30 * time.Second
@@ -485,6 +495,173 @@ func (r *RedisStreamProvider) stillOwner(ctx context.Context, subject string, op
 }
 
 func (r *RedisStreamProvider) runReliableSubscriber(
+	ctx context.Context,
+	key, subject string,
+	options ReliableSubscribeOptions,
+	handler func(*Message) error,
+) {
+	if strings.TrimSpace(os.Getenv("CORE_MQ_LEGACY_SERIAL")) == "1" {
+		r.runReliableSubscriberLegacy(ctx, key, subject, options, handler)
+		return
+	}
+	defer r.releaseOwner(context.Background(), subject, options)
+	ticker := time.NewTicker(options.ClaimInterval)
+	defer ticker.Stop()
+
+	leaseTTL := ownerLeaseTTL(options)
+	refreshInterval := leaseTTL / 10
+	if refreshInterval < 50*time.Millisecond {
+		refreshInterval = 50 * time.Millisecond
+	}
+	if refreshInterval > 5*time.Second {
+		refreshInterval = 5 * time.Second
+	}
+	blockTimeout := leaseTTL / 4
+	if blockTimeout < 200*time.Millisecond {
+		blockTimeout = 200 * time.Millisecond
+	}
+	if blockTimeout > 1500*time.Millisecond {
+		blockTimeout = 1500 * time.Millisecond
+	}
+
+	wasOwner := false
+	needsOwnDrain := false
+	needsTakeoverReclaim := false
+	needsPeriodicReclaim := false
+	var lastRefresh time.Time
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if wasOwner {
+				needsPeriodicReclaim = true
+			}
+		default:
+		}
+
+		if !wasOwner || time.Since(lastRefresh) >= refreshInterval || needsTakeoverReclaim || needsPeriodicReclaim {
+			if !r.refreshOwner(ctx, subject, options) {
+				wasOwner = false
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(50 * time.Millisecond):
+				}
+				continue
+			}
+			lastRefresh = time.Now()
+			if !wasOwner {
+				wasOwner = true
+				needsOwnDrain = true
+				needsTakeoverReclaim = true
+				needsPeriodicReclaim = false
+			}
+		}
+
+		if needsPeriodicReclaim {
+			if delay := r.reclaimPending(ctx, key, subject, options, handler, options.MinIdle); delay > 0 {
+				if !r.stillOwner(ctx, subject, options) {
+					wasOwner = false
+					continue
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(delay):
+				}
+				continue
+			}
+			needsPeriodicReclaim = false
+		}
+
+		if needsOwnDrain {
+			if delay := r.processOwnPending(ctx, key, subject, options, handler); delay > 0 {
+				if !r.stillOwner(ctx, subject, options) {
+					wasOwner = false
+					continue
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(delay):
+				}
+				continue
+			}
+			needsOwnDrain = false
+		}
+
+		if needsTakeoverReclaim {
+			if !r.stillOwner(ctx, subject, options) {
+				wasOwner = false
+				continue
+			}
+			// 接管后必须先回收其他 consumer 的 pending（MinIdle=0），再读新消息，
+			// 避免 failover 时 > 越过旧 owner 未 ACK 的消息导致越序。
+			if delay := r.reclaimPending(ctx, key, subject, options, handler, 0); delay > 0 {
+				if !r.stillOwner(ctx, subject, options) {
+					wasOwner = false
+					continue
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(delay):
+				}
+				continue
+			}
+			needsTakeoverReclaim = false
+			if !r.stillOwner(ctx, subject, options) {
+				wasOwner = false
+				continue
+			}
+		}
+
+		readCount, allowed := r.redisReliableReadCount(ctx, key, options, 1)
+		if !allowed {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(options.ClaimInterval):
+			}
+			continue
+		}
+		readStarted := time.Now()
+		entries, err := r.blockingClient.XReadGroup(ctx, &redis.XReadGroupArgs{
+			Group: options.Group, Consumer: options.Consumer,
+			Streams: []string{key, ">"}, Count: readCount, Block: blockTimeout,
+		}).Result()
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			continue
+		}
+		readAt := time.Now()
+		for _, stream := range entries {
+			observeRedisKeyedRead(ctx, readStarted, readAt, "new", key, options.Group, stream.Messages)
+			for _, item := range stream.Messages {
+				r.deliveryMetrics.newRead.Add(1)
+				r.deliveryMetrics.publishToReadNanos.Add(redisMessageAge(item.ID, readAt).Nanoseconds())
+			}
+			if delay := r.handleReliableMessages(ctx, key, subject, options, stream.Messages, handler); delay > 0 {
+				if !r.stillOwner(ctx, subject, options) {
+					wasOwner = false
+					break
+				}
+				needsOwnDrain = true
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(delay):
+				}
+			}
+		}
+	}
+}
+
+func (r *RedisStreamProvider) runReliableSubscriberLegacy(
 	ctx context.Context,
 	key, subject string,
 	options ReliableSubscribeOptions,

@@ -19,4 +19,6 @@ type Options struct {
 	GroupWork *GroupWorkOptions
 	// Observe完整覆盖本Runtime输入；主计数未知为-1，BlockedDue只接受已核实的非负子集。
 	Observe func(context.Context, Credential) (Observation, error)
+	// SubscribeWakeup 为每个活跃 key 订阅独立的底层新消息唤醒通道，避免多 key 之间抢占信号。
+	SubscribeWakeup func() (<-chan struct{}, func())
 }

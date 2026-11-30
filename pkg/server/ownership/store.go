@@ -29,3 +29,9 @@ type Store interface {
 	// References 返回单键收敛的活跃引用及正revision，未知不能补零。
 	References(context.Context, string, string) (ReferenceSnapshot, error)
 }
+
+// ReferenceRevisionStore 是 Store 的可选轻量修订号探针接口。
+// 支持它的 Store 允许 Runtime 在无变化时用单次顺序读取跳过全量 References 扫描。
+type ReferenceRevisionStore interface {
+	ReferenceRevision(context.Context, string) (int64, error)
+}

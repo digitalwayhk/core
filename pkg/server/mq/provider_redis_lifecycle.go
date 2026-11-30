@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -357,9 +358,15 @@ func (r *RedisStreamProvider) InspectLifecycle(ctx context.Context, policy Lifec
 	if backlogKnown {
 		backlogPtr = &backlog
 	}
+	observedAt := time.Now()
+	if _, coordinated := lifecycleLease(ctx, r, policy.Subject); coordinated && retainedBytesPtr != nil && policy.Reclaim.Interval >= time.Millisecond && strings.TrimSpace(os.Getenv("CORE_MQ_LEGACY_LIFECYCLE_SNAPSHOT")) != "1" {
+		snapshotTTL := 2 * policy.Reclaim.Interval
+		payload := fmt.Sprintf("%s|%d|%d", fingerprint, retained, retainedBytes)
+		_ = r.client.Set(ctx, r.lifecycleCapacitySnapshotKey(policy.Subject), payload, snapshotTTL).Err()
+	}
 	return LifecycleSnapshot{
 		Subject: policy.Subject, PolicyFingerprint: fingerprint,
-		ObservedAt: time.Now(), State: state,
+		ObservedAt: observedAt, State: state,
 		RetainedMessages: &retained, RetainedBytes: retainedBytesPtr,
 		BacklogMessages: backlogPtr, PendingMessages: &pendingTotal,
 		OldestAge: oldestAge, SafeFrontier: safeFrontier, Groups: groupSnapshots,
@@ -426,10 +433,42 @@ func (r *RedisStreamProvider) ReclaimLifecycle(
 	if err != nil {
 		return ReclaimResult{}, fmt.Errorf("%w: Redis reclaim fence: %w", ErrLifecycleStateUncertain, err)
 	}
+	if !policy.NoRequiredGroups && strings.TrimSpace(os.Getenv("CORE_MQ_LEGACY_CONSUMER_GC")) != "1" && ctx.Err() == nil {
+		r.cleanupIdleConsumers(ctx, streamKey, policy)
+	}
 	return ReclaimResult{
 		Reclaimed: count, Duration: time.Since(started),
 		BudgetExhausted: count >= int64(policy.Reclaim.BatchSize),
 	}, nil
+}
+
+func (r *RedisStreamProvider) cleanupIdleConsumers(ctx context.Context, streamKey string, policy LifecyclePolicy) {
+	now := time.Now()
+	if prev, ok := r.consumerGCAt.Load(policy.Subject); ok {
+		if ts, valid := prev.(time.Time); valid && now.Sub(ts) < time.Minute {
+			return
+		}
+	}
+	r.consumerGCAt.Store(policy.Subject, now)
+	r.cleanupIdleConsumersWithCutoff(ctx, streamKey, policy, max(10*time.Minute, 3*policy.Reclaim.Interval))
+}
+
+func (r *RedisStreamProvider) cleanupIdleConsumersWithCutoff(ctx context.Context, streamKey string, policy LifecyclePolicy, idleCutoff time.Duration) {
+	for _, required := range policy.RequiredGroups {
+		if ctx.Err() != nil {
+			return
+		}
+		consumers, err := r.client.XInfoConsumers(ctx, streamKey, required.Name).Result()
+		if err != nil {
+			continue
+		}
+		for _, c := range consumers {
+			// 绝不能删除 pending>0 的 consumer，否则 PEL 丢失会破坏 at-least-once。
+			if c.Pending == 0 && c.Idle >= idleCutoff {
+				_ = r.client.XGroupDelConsumer(ctx, streamKey, required.Name, c.Name).Err()
+			}
+		}
+	}
 }
 
 func (r *RedisStreamProvider) redisLifecycleGroups(ctx context.Context, streamKey string) (map[string]redis.XInfoGroup, error) {
@@ -453,6 +492,10 @@ func (r *RedisStreamProvider) lifecycleMetaKey(subject string) string {
 
 func (r *RedisStreamProvider) lifecycleOwnerKey(subject string) string {
 	return r.prefix + ":lifecycle:" + redisLifecycleSubjectHash(subject) + ":owner"
+}
+
+func (r *RedisStreamProvider) lifecycleCapacitySnapshotKey(subject string) string {
+	return r.prefix + ":lifecycle:" + redisLifecycleSubjectHash(subject) + ":capacity"
 }
 
 func redisLifecycleSubjectHash(subject string) string {

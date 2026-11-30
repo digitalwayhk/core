@@ -129,13 +129,19 @@ func (r *RedisStreamProvider) SubscribeOwnedBatch(ctx context.Context, options O
 		return nil, err
 	}
 	reader := newRedisOwnedReader(r, options, handler, metrics)
-	runtime, err := ownership.StartRuntime(ctx, store, ownership.Options{Manifest: m, InstanceID: options.InstanceID, SessionID: options.SessionID, MaxOwned: options.MaxOwned, Activate: options.Activate, Restore: options.Restore, Step: reader.step, Observe: reader.observe})
+	streamKeys := make([]string, len(m.Subjects))
+	for i, subject := range m.Subjects {
+		streamKeys[i] = r.streamKey(subject)
+	}
+	_, stopWatch := r.watchStreams(streamKeys, reader.onStreamWake)
+	runtime, err := ownership.StartRuntime(ctx, store, ownership.Options{Manifest: m, InstanceID: options.InstanceID, SessionID: options.SessionID, MaxOwned: options.MaxOwned, Activate: options.Activate, Restore: options.Restore, Step: reader.step, Observe: reader.observe, SubscribeWakeup: reader.subscribeWakeup})
 	if err != nil {
+		stopWatch()
 		stop()
 		r.wg.Done()
 		return nil, err
 	}
-	go func() { defer r.wg.Done(); defer stop(); <-runtime.Done() }()
+	go func() { defer r.wg.Done(); defer stop(); defer stopWatch(); <-runtime.Done() }()
 	return runtime, nil
 }
 

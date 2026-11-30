@@ -229,7 +229,7 @@ func (r *RedisStreamProvider) processSharedReliableBatch(ctx context.Context, st
 		return errors.Join(err, work.Err())
 	}
 	useAckRelease := o.releaseSharedOnAck && o.ownerKey != ""
-	if !useAckRelease && !r.renewOwner(ctx, subject, o) {
+	if !useAckRelease && !redisSkipPreAckRenew() && !r.renewOwner(ctx, subject, o) {
 		return errors.New("redis-stream: reliable owner lost before batch ack")
 	}
 	ackArgs := []any{o.Group, o.ownerToken, redisSharedMarker(o)}

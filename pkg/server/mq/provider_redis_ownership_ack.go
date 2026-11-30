@@ -26,20 +26,24 @@ return acked`
 func (r *redisOwnedReader) batchArguments(c ownership.Credential, messages []*Message) ([]string, []any, error) {
 	store := &redisOwnershipStore{r.provider}
 	keys := store.keys(c)
-	for _, subject := range r.options.Manifest.Subjects {
-		keys = append(keys, r.provider.ownerLockKey(subject, r.options.Manifest.Group), r.provider.streamKey(subject))
-	}
 	// Stream和Group只能由已冻结的框架声明提供，不能取自消息正文。
 	allowed := map[string]bool{}
 	for _, subject := range r.options.Manifest.Subjects {
 		allowed[subject] = true
 	}
+	used := map[string]bool{}
 	rows := make([][]string, 0, len(messages))
 	for _, message := range messages {
 		if !allowed[message.Subject] {
 			return nil, nil, ownership.ErrUnknown
 		}
+		used[message.Subject] = true
 		rows = append(rows, []string{r.provider.streamKey(message.Subject), message.ID})
+	}
+	for _, subject := range r.options.Manifest.Subjects {
+		if len(messages) == 0 || used[subject] {
+			keys = append(keys, r.provider.ownerLockKey(subject, r.options.Manifest.Group), r.provider.streamKey(subject))
+		}
 	}
 	data, err := json.Marshal(rows)
 	if err != nil {
