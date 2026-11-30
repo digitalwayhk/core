@@ -153,6 +153,17 @@ func newRoutedRedisStreamProvider(cfg config.RedisStreamMQConfig) (*routedRedisS
 func (r *routedRedisStreamProvider) Name() string        { return "redis-stream" }
 func (r *routedRedisStreamProvider) ComponentName() string { return "mq" }
 
+// IsBuiltinRedisStreamProvider 报告 provider 是否为 Core 内置的 Redis Streams 实现（单分片或多分片路由）。
+// 自定义同名 factory Provider 仍返回 false，防止框架内部通知绕过显式 Broker 能力边界。
+func IsBuiltinRedisStreamProvider(provider MQProvider) bool {
+	switch provider.(type) {
+	case *RedisStreamProvider, *routedRedisStreamProvider:
+		return true
+	default:
+		return false
+	}
+}
+
 func (r *routedRedisStreamProvider) shardForSubject(subject string) (string, *RedisStreamProvider) {
 	if name, ok := r.exact[subject]; ok {
 		return name, r.shards[name]

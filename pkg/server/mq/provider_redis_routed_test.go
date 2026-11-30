@@ -242,3 +242,13 @@ func TestRoutedRedisProviderContractsAndFingerprints(t *testing.T) {
 	snap := mgr.RuntimeMetricSnapshot(ctx)
 	require.GreaterOrEqual(t, snap.Counters["reliable_ack_total"], float64(2))
 }
+
+type customFakeMQProvider struct{ MQProvider }
+
+func TestIsBuiltinRedisStreamProvider(t *testing.T) {
+	require.False(t, IsBuiltinRedisStreamProvider(nil))
+	require.True(t, IsBuiltinRedisStreamProvider(&RedisStreamProvider{}))
+	require.True(t, IsBuiltinRedisStreamProvider(&routedRedisStreamProvider{}))
+	require.False(t, IsBuiltinRedisStreamProvider(&NATSJetStreamProvider{}))
+	require.False(t, IsBuiltinRedisStreamProvider(&customFakeMQProvider{}))
+}

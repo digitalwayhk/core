@@ -4,6 +4,7 @@ package controlnotify
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,8 +26,14 @@ type redisTransport struct {
 }
 
 func openRedis(ctx context.Context, cfg config.RedisStreamMQConfig, channel string) (*redisTransport, error) {
-	client := redis.NewClient(&redis.Options{Addr: cfg.Addr, DB: cfg.DB, Protocol: 2, MaxRetries: -1,
-		DialTimeout: operationTimeout, ReadTimeout: operationTimeout, WriteTimeout: operationTimeout, ContextTimeoutEnabled: true})
+	opts := &redis.Options{
+		Addr: cfg.Addr, DB: cfg.DB, Protocol: 2, MaxRetries: -1,
+		DialTimeout: operationTimeout, ReadTimeout: operationTimeout, WriteTimeout: operationTimeout, ContextTimeoutEnabled: true,
+	}
+	if clientName := strings.TrimSpace(cfg.ClientName); clientName != "" {
+		opts.ClientName = clientName + ":notify"
+	}
+	client := redis.NewClient(opts)
 	sub := client.Subscribe(ctx, channel)
 	first, err := sub.ReceiveTimeout(ctx, operationTimeout)
 	if err == nil {

@@ -76,6 +76,15 @@
 
 - 不序列化任意error，不从错误文字反造结果，不输出payload/身份/凭据或改变SQL事实；不提前确认或扩大重试预算。
 
+## [v1.17.12] - 2026-11-30
+
+### Fixed
+
+- 修复多主分片 Redis Streams（`ServerConfig.MQ.RedisStream.Shards`）启用后，服务初始化认证撤销与路由缓存跨节点内部通知失败（`custom MQ provider does not support framework internal notifications`）：
+  - `pkg/server/config`: 新增 `RedisStreamMQConfig.ResolveHomeShardConfig()`，在配置 `Shards`（即使顶层 `Addr` 为空）时解析 `DefaultShard` 的地址、DB、前缀与 `ClientName`；
+  - `pkg/server/mq`: 导出 `IsBuiltinRedisStreamProvider(MQProvider) bool`，识别 `*RedisStreamProvider` 与内部 `*routedRedisStreamProvider`，同时对自定义注册 factory 保持 fail-closed 拒绝；
+  - `pkg/server/router` 与 `internal/controlnotify`: 通过 `IsBuiltinRedisStreamProvider` 和 `ResolveHomeShardConfig()` 将内部广播通知定向连接到 `home` 分片（连接命名追加 `:notify`），并在单元测试与真实多 Redis 分片回归测试中验证跨副本广播与零历史键留存。
+
 ## [v1.17.11] - 2026-11-30
 
 ### Added

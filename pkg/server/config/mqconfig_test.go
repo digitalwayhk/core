@@ -314,3 +314,82 @@ func TestRedisStreamShardConfigValidationAndFingerprint(t *testing.T) {
 		})
 	}
 }
+
+func TestRedisStreamMQConfigResolveHomeShardConfig(t *testing.T) {
+	t.Run("unsharded returns normalized top-level config", func(t *testing.T) {
+		cfg := RedisStreamMQConfig{
+			Addr:       " 127.0.0.1:6379 ",
+			DB:         2,
+			ClientName: " user ",
+		}
+		got, err := cfg.ResolveHomeShardConfig()
+		require.NoError(t, err)
+		require.Equal(t, "127.0.0.1:6379", got.Addr)
+		require.Equal(t, 2, got.DB)
+		require.Equal(t, "digitalway-core", got.Prefix)
+		require.Equal(t, "user", got.ClientName)
+		require.Nil(t, got.Shards)
+	})
+
+	t.Run("multi-shard resolves home shard even with empty top-level addr", func(t *testing.T) {
+		cfg := RedisStreamMQConfig{
+			Prefix:       " bitzoom:full-e4:event ",
+			ClientName:   "gateway",
+			DefaultShard: "home",
+			Shards: []RedisStreamShardConfig{
+				{Name: "edge", Addr: "127.0.0.1:6382", Subjects: []string{"users.projection.updated"}},
+				{Name: "home", Addr: " 127.0.0.1:6381 ", DB: 3, Prefix: " custom:home ", ClientName: "gateway-home", CommandPoolSize: 32},
+			},
+		}
+		got, err := cfg.ResolveHomeShardConfig()
+		require.NoError(t, err)
+		require.Equal(t, "127.0.0.1:6381", got.Addr)
+		require.Equal(t, 3, got.DB)
+		require.Equal(t, "custom:home", got.Prefix)
+		require.Equal(t, "gateway-home/home", got.ClientName)
+		require.Equal(t, 32, got.CommandPoolSize)
+		require.Nil(t, got.Shards)
+	})
+
+	t.Run("multi-shard falls back to top-level prefix and clientName", func(t *testing.T) {
+		cfg := RedisStreamMQConfig{
+			Prefix:               "app:event",
+			ClientName:           "position",
+			CommandPoolSize:      64,
+			BlockingReadPoolSize: 24,
+			DefaultShard:         "home",
+			Shards: []RedisStreamShardConfig{
+				{Name: "home", Addr: "127.0.0.1:6381"},
+				{Name: "flow", Addr: "127.0.0.1:6383", Subjects: []string{"trades.order.updated"}},
+			},
+		}
+		got, err := cfg.ResolveHomeShardConfig()
+		require.NoError(t, err)
+		require.Equal(t, "127.0.0.1:6381", got.Addr)
+		require.Equal(t, 0, got.DB)
+		require.Equal(t, "app:event", got.Prefix)
+		require.Equal(t, "position/home", got.ClientName)
+		require.Equal(t, 64, got.CommandPoolSize)
+		require.Equal(t, 24, got.BlockingReadPoolSize)
+	})
+
+	t.Run("single shard defaults defaultShard", func(t *testing.T) {
+		cfg := RedisStreamMQConfig{
+			Shards: []RedisStreamShardConfig{{Name: "solo", Addr: "127.0.0.1:6381"}},
+		}
+		got, err := cfg.ResolveHomeShardConfig()
+		require.NoError(t, err)
+		require.Equal(t, "127.0.0.1:6381", got.Addr)
+		require.Equal(t, "digitalway-core", got.Prefix)
+		require.Equal(t, "", got.ClientName)
+	})
+
+	t.Run("invalid config returns error", func(t *testing.T) {
+		cfg := RedisStreamMQConfig{
+			DefaultShard: "missing",
+			Shards:       []RedisStreamShardConfig{{Name: "home", Addr: "127.0.0.1:6381"}},
+		}
+		_, err := cfg.ResolveHomeShardConfig()
+		require.Error(t, err)
+	})
+}

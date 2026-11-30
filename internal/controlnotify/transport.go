@@ -52,10 +52,17 @@ func Open(ctx context.Context, cfg config.MQConfig, service, kind string) (Trans
 	defer cancel()
 	switch cfg.Provider {
 	case "redis-stream":
-		if len(cfg.RedisStream.Prefix) > 256 {
+		homeCfg, err := cfg.RedisStream.ResolveHomeShardConfig()
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(homeCfg.Addr) == "" {
+			return nil, errors.New("internal notification redis address required")
+		}
+		if len(homeCfg.Prefix) > 256 {
 			return nil, errors.New("internal notification prefix too long")
 		}
-		return openRedis(ctx, cfg.RedisStream, channelName(cfg, service, kind))
+		return openRedis(ctx, homeCfg, channelName(cfg, service, kind))
 	case "nats-jetstream":
 		if len(cfg.NATSJetStream.StreamPrefix) > 256 {
 			return nil, errors.New("internal notification prefix too long")
@@ -70,8 +77,13 @@ func channelName(cfg config.MQConfig, service, kind string) string {
 	prefix := cfg.NATSJetStream.StreamPrefix
 	db := "nats"
 	if cfg.Provider == "redis-stream" {
-		prefix = cfg.RedisStream.Prefix
-		db = "db" + strconv.Itoa(cfg.RedisStream.DB)
+		if homeCfg, err := cfg.RedisStream.ResolveHomeShardConfig(); err == nil {
+			prefix = homeCfg.Prefix
+			db = "db" + strconv.Itoa(homeCfg.DB)
+		} else {
+			prefix = cfg.RedisStream.Prefix
+			db = "db" + strconv.Itoa(cfg.RedisStream.DB)
+		}
 	}
 	// 编码防止分隔符/通配符注入；Redis Pub/Sub 本身不按 DB 隔离。
 	return "_core.notify.v1." + hex.EncodeToString([]byte(prefix)) + "." + db + "." + hex.EncodeToString([]byte(service)) + "." + kind

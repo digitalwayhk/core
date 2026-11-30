@@ -82,16 +82,19 @@ func (sc *ServiceContext) buildInternalNotificationBridge(kind string) (*interna
 		return nil, errors.New("shared internal notification requires MQ event-stream")
 	}
 	// 自定义同名工厂可能并非配置中的原生 Broker，不能绕过实际能力偷偷另建连接。
-	switch sc.MQManager.Current().(type) {
-	case *mq.RedisStreamProvider:
+	current := sc.MQManager.Current()
+	switch {
+	case mq.IsBuiltinRedisStreamProvider(current):
 		if sc.Config.MQ.Provider != "redis-stream" {
 			return nil, errors.New("internal notification provider configuration mismatch")
 		}
-	case *mq.NATSJetStreamProvider:
-		if sc.Config.MQ.Provider != "nats-jetstream" {
-			return nil, errors.New("internal notification provider configuration mismatch")
-		}
 	default:
+		if _, ok := current.(*mq.NATSJetStreamProvider); ok {
+			if sc.Config.MQ.Provider != "nats-jetstream" {
+				return nil, errors.New("internal notification provider configuration mismatch")
+			}
+			break
+		}
 		return nil, errors.New("custom MQ provider does not support framework internal notifications")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

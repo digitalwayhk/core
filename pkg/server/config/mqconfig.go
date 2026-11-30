@@ -168,6 +168,61 @@ func (r RedisStreamMQConfig) ResolveDefaultShard() string {
 	return ""
 }
 
+// ResolveHomeShardConfig 解析用于单端辅助连接（如控制面内部通知）的主分片配置；
+// 未启用多主分片时返回规范化后的顶层 RedisStreamMQConfig。
+func (r RedisStreamMQConfig) ResolveHomeShardConfig() (RedisStreamMQConfig, error) {
+	if err := r.Validate(); err != nil {
+		return RedisStreamMQConfig{}, err
+	}
+	basePrefix := strings.TrimSpace(r.Prefix)
+	if basePrefix == "" {
+		basePrefix = "digitalway-core"
+	}
+	if len(r.Shards) == 0 {
+		out := r
+		out.Addr = strings.TrimSpace(r.Addr)
+		out.Prefix = basePrefix
+		out.ClientName = strings.TrimSpace(r.ClientName)
+		out.DefaultShard = ""
+		out.Shards = nil
+		return out, nil
+	}
+	homeName := r.ResolveDefaultShard()
+	for _, s := range r.Shards {
+		if strings.TrimSpace(s.Name) != homeName {
+			continue
+		}
+		prefix := strings.TrimSpace(s.Prefix)
+		if prefix == "" {
+			prefix = basePrefix
+		}
+		cmdPool := s.CommandPoolSize
+		if cmdPool == 0 {
+			cmdPool = r.CommandPoolSize
+		}
+		blkPool := s.BlockingReadPoolSize
+		if blkPool == 0 {
+			blkPool = r.BlockingReadPoolSize
+		}
+		clientName := strings.TrimSpace(s.ClientName)
+		if clientName == "" {
+			clientName = strings.TrimSpace(r.ClientName)
+		}
+		if clientName != "" {
+			clientName = clientName + "/" + homeName
+		}
+		return RedisStreamMQConfig{
+			Addr:                 strings.TrimSpace(s.Addr),
+			DB:                   s.DB,
+			Prefix:               prefix,
+			CommandPoolSize:      cmdPool,
+			BlockingReadPoolSize: blkPool,
+			ClientName:           clientName,
+		}, nil
+	}
+	return RedisStreamMQConfig{}, fmt.Errorf("mq.redisStream.defaultShard %q not found in shards", homeName)
+}
+
 // RoutingFingerprint 计算规范化后的分片路由表 SHA256 指纹，用于跨进程一致性和 fail-closed 校验。
 // 注意：ClientName 与池大小不改变数据路由拓扑，不计入指纹；Addr/DB/Prefix/Subjects/SubjectPrefixes/DefaultShard 计入指纹。
 func (r RedisStreamMQConfig) RoutingFingerprint() string {

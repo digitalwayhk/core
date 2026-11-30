@@ -134,3 +134,73 @@ func TestInternalNotificationsReachEveryReplica(t *testing.T) {
 		}
 	})
 }
+
+func TestInternalNotificationsWithRoutedRedisShards(t *testing.T) {
+	raw := strings.TrimSpace(os.Getenv("CORE_TEST_REDIS_SHARD_ADDRS"))
+	if raw == "" {
+		t.Skip("NOT RUN: CORE_TEST_REDIS_SHARD_ADDRS not configured")
+	}
+	parts := strings.Split(raw, ",")
+	if len(parts) < 2 {
+		t.Fatalf("CORE_TEST_REDIS_SHARD_ADDRS needs >= 2 shards, got %q", raw)
+	}
+	homeAddr := strings.TrimSpace(parts[0])
+	edgeAddr := strings.TrimSpace(parts[1])
+	prefix := fmt.Sprintf("notifyrouted%d", time.Now().UnixNano())
+	cfg := config.MQConfig{
+		Mode:     "on",
+		Provider: "redis-stream",
+		Usage:    []string{"event-stream"},
+		RedisStream: config.RedisStreamMQConfig{
+			// 刻意留空顶层 Addr，验证多主分片仅按 home 分片连接控制面通知。
+			Prefix:       prefix,
+			ClientName:   "gateway",
+			DefaultShard: "home",
+			Shards: []config.RedisStreamShardConfig{
+				{Name: "home", Addr: homeAddr},
+				{Name: "edge", Addr: edgeAddr, Subjects: []string{"users.projection.updated"}},
+			},
+		},
+	}
+	cfg.ApplyDefaults()
+
+	a := testOpen(t, cfg, prefix, "cache")
+	b := testOpen(t, cfg, prefix, "cache")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	homeClient := redis.NewClient(&redis.Options{Addr: homeAddr})
+	defer homeClient.Close()
+	clients, err := homeClient.ClientList(ctx).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(clients, "name=gateway/home:notify") {
+		t.Fatalf("expected home notify client name in CLIENT LIST, got:\n%s", clients)
+	}
+
+	if err := a.Publish(ctx, []byte("routed-invalidate")); err != nil {
+		t.Fatal(err)
+	}
+	for index, x := range []Transport{a, b} {
+		data, err := x.Receive(ctx)
+		if err != nil {
+			t.Fatalf("replica %d did not receive broadcast: %v", index, err)
+		}
+		if string(data) != "routed-invalidate" {
+			t.Fatalf("unexpected notification: %q", data)
+		}
+	}
+
+	for _, addr := range []string{homeAddr, edgeAddr} {
+		c := redis.NewClient(&redis.Options{Addr: addr})
+		keys, err := c.Keys(ctx, "*"+prefix+"*").Result()
+		_ = c.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(keys) != 0 {
+			t.Fatalf("internal notifications persisted keys on %s: %v", addr, keys)
+		}
+	}
+}
