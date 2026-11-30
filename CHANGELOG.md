@@ -63,6 +63,12 @@
 - 展示编号不改变服务端认证 UID、Casdoor 在线校验、撤销、WS 或秘密 Claim 加密身份；Manage/ServerManage 禁止设置。启用前先升级全部验证端，不能与旧验证端混用，详见 `docs/codex/TOKEN_DISPLAY_UID_2026-11-04.md`。
 - 不序列化任意error，不从错误文字反造结果，不输出payload/身份/凭据或改变SQL事实；不提前确认或扩大重试预算。
 
+## [v1.18.2] - 2026-11-30
+
+### Fixed
+
+- 修复 `WebServer` 优雅停机顺序：`runServiceGroup` 与 `WebServer.Stop` 现通过 `proc.AddWrapUpListener` 与 `beforeStopService` 在任何传输层调用 `SetRunState(false)` 禁用稳定身份发号器与执行 `ReleaseBoot` 之前先排空所有 `types.IStopService` 业务协程，避免停机窗口触发 `stable generator unavailable: generator is closed` panic 并导致重启遭遇 `identity: boot owner conflict`。
+
 ## [v1.18.1] - 2026-11-28
 
 ### Added
