@@ -106,6 +106,7 @@ func (p *PrefixedBadgerDB[T]) applyWriteOperationBatch(
 ) (int, error) {
 	newQueueCount := 0
 	err := p.updateWriteBehindTransactionKind(localCommitForeground, len(operations), func(txn *badger.Txn) error {
+		newQueueCount = 0
 		// 每次实际事务（含TooBig二分重试）独立收集，不跨回滚/已提交前缀复用。
 		var groups map[string]struct{}
 		if p.disposition != nil {

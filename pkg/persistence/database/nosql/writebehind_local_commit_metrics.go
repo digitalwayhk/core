@@ -2,6 +2,7 @@
 package nosql
 
 import (
+	"errors"
 	"time"
 
 	"github.com/dgraph-io/badger/v4"
@@ -54,9 +55,19 @@ func (p *PrefixedBadgerDB[T]) updateLocalTransactionDirect(kind localCommitKind,
 		if p.disposition != nil {
 			p.disposition.storageMu.Lock()
 			defer p.disposition.storageMu.Unlock()
+		} else {
+			// 未启用 disposition 时仍需串行同 prefix 的前台写入与后台确认/清理，避免 BadgerDB ErrConflict。
+			p.localStorageMu.Lock()
+			defer p.localStorageMu.Unlock()
 		}
 		locked = time.Now()
-		err = p.manager.db.Update(fn)
+		const maxConflictRetries = 5
+		for attempt := 0; ; attempt++ {
+			err = p.manager.db.Update(fn)
+			if p.disposition != nil || !errors.Is(err, badger.ErrConflict) || attempt >= maxConflictRetries {
+				break
+			}
+		}
 	}()
 	duration := time.Since(locked)
 	p.syncMetricsMu.Lock()

@@ -208,6 +208,7 @@ type PrefixedBadgerDB[T types.IModel] struct {
 	syncList       *entity.ModelList[T]
 	syncTarget     WriteBehindTarget[T]
 	disposition    *writeBehindDispositionRuntime[T]
+	localStorageMu sync.Mutex // 当未启用 disposition 时串行本 prefix 本地写事务
 	syncBindErr    error
 	syncLock       sync.RWMutex
 	syncMutex      sync.Mutex

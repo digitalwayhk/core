@@ -205,3 +205,40 @@ func TestRebuildDispositionSyncQueueSkipsConcurrentlyDeletedKey(t *testing.T) {
 		}
 	}
 }
+
+// TestPlainStoreConcurrentBatchWritesAndSyncAfterDeleteNoConflict 验证未启用 disposition 时，
+// 前台 DeleteBatch 与后台 syncAfterDelete/confirm 并发触发不会产生 BadgerDB ErrConflict。
+func TestPlainStoreConcurrentBatchWritesAndSyncAfterDeleteNoConflict(t *testing.T) {
+	cfg := testReliableConfig(t)
+	cfg.Badger.AutoSync = true
+	cfg.Badger.SyncBatchSize = 64
+	cfg.Badger.SyncBatchDelay = time.Millisecond
+	cfg.Badger.SyncFlushThreshold = 16
+	cfg.Badger.SyncMaxCollectDelay = 2 * time.Millisecond
+	store, _, err := NewReliableWriteStore[testFund](testReliableIdentity(), cfg)
+	require.NoError(t, err)
+	cleanupReliableStore(t, store)
+	require.NoError(t, store.UseWriteBehind(confirmAllFundTarget{}))
+	if store.db.disposition != nil {
+		t.Fatal("expected plain store without disposition")
+	}
+
+	ctx := context.Background()
+	for round := 0; round < 16; round++ {
+		const batchSize = 128
+		items := make([]*testFund, batchSize)
+		for i := range batchSize {
+			items[i] = newFund(fmt.Sprintf("plain-%02d-%03d", round, i), "HK", float64(round+1))
+		}
+		res, err := store.SaveBatch(ctx, items)
+		require.NoError(t, err)
+		require.Equal(t, batchSize, res.Committed)
+		_, err = store.ForceSyncAll(ctx)
+		require.NoError(t, err)
+		delRes, err := store.DeleteBatch(ctx, items)
+		require.NoError(t, err)
+		require.Equal(t, batchSize, delRes.Committed)
+		_, err = store.ForceSyncAll(ctx)
+		require.NoError(t, err)
+	}
+}
