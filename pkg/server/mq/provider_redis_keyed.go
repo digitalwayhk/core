@@ -255,6 +255,10 @@ func (r *RedisStreamProvider) claimReliableKeyedPage(ctx context.Context, key, s
 
 // claimReliableKeyedPageMode 的 identityOnly 仅用于无 scope 的 keyed 订阅循环：新PEL项只返回 ordering_key 提示，正文延迟到候选准入时读取。
 func (r *RedisStreamProvider) claimReliableKeyedPageMode(ctx context.Context, key, subject string, options ReliableSubscribeOptions, cursor string, count int64, skipped []string, includeKnown, identityOnly bool) ([]redis.XMessage, string, error) {
+	return r.claimReliableKeyedPageModeWithOwner(ctx, key, subject, options, cursor, count, skipped, includeKnown, identityOnly, redisKeyedSharedStealIdleMs() > 0)
+}
+
+func (r *RedisStreamProvider) claimReliableKeyedPageModeWithOwner(ctx context.Context, key, subject string, options ReliableSubscribeOptions, cursor string, count int64, skipped []string, includeKnown, identityOnly, includeOwner bool) ([]redis.XMessage, string, error) {
 	script := redisKeyedClaimScript
 	args := []interface{}{options.Group, options.Consumer, cursor, count}
 	if options.SharedKeys {
@@ -263,6 +267,9 @@ func (r *RedisStreamProvider) claimReliableKeyedPageMode(ctx context.Context, ke
 			script = redisSharedPendingHintScript
 			if identityOnly && options.scopeMarker == "" {
 				script = redisSharedPendingOrderingScript
+				if includeOwner {
+					script = redisSharedPendingOrderingWithOwnerScript
+				}
 			}
 		}
 		args = []interface{}{options.Group, cursor, count, redisSharedMarker(options), len(skipped)}
@@ -563,7 +570,7 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 					skipped = append(skipped, id)
 				}
 			}
-			pending, next, err := r.claimReliableKeyedPageMode(ctx, key, subject, options, cursor, window, skipped, options.SharedKeys, true)
+			pending, next, err := r.claimReliableKeyedPageModeWithOwner(ctx, key, subject, options, cursor, window, skipped, options.SharedKeys, true, sharedStealIdleMs > 0)
 			readAt := time.Now()
 			if err != nil {
 				if !options.SharedKeys && isReliableOwnerLostErr(err) {
@@ -643,8 +650,6 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 					if tasks[ordering] != nil {
 						continue
 					}
-					owner := string(redisMessageData(row.Values["__core_pending_owner"]))
-					idleMs, idleErr := strconv.ParseInt(string(redisMessageData(row.Values["__core_pending_idle"])), 10, 64)
 					if candidate[ordering] {
 						if skippedOrdering[ordering] {
 							continue
@@ -678,10 +683,14 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 						}
 						continue
 					}
-					if sharedStealIdleMs > 0 && owner != "" && owner != options.Consumer && idleErr == nil && idleMs >= 0 && idleMs < sharedStealIdleMs {
-						candidate[ordering] = true
-						skippedOrdering[ordering] = true
-						continue
+					if sharedStealIdleMs > 0 {
+						owner := string(redisMessageData(row.Values["__core_pending_owner"]))
+						idleMs, idleErr := strconv.ParseInt(string(redisMessageData(row.Values["__core_pending_idle"])), 10, 64)
+						if owner != "" && owner != options.Consumer && idleErr == nil && idleMs >= 0 && idleMs < sharedStealIdleMs {
+							candidate[ordering] = true
+							skippedOrdering[ordering] = true
+							continue
+						}
 					}
 					if redisPendingHint(row) {
 						if prefetchBodyCache {
