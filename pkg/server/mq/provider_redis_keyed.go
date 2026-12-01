@@ -23,6 +23,19 @@ func redisKeyedMinPollInterval() time.Duration {
 	return 4 * time.Millisecond
 }
 
+func redisKeyedSharedStealIdleMs() int64 {
+	if raw := strings.TrimSpace(os.Getenv("CORE_MQ_SHARED_STEAL_IDLE_MS")); raw != "" {
+		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed >= 0 {
+			return parsed
+		}
+	}
+	return 0
+}
+
+func redisKeyedSharedPrefetchBodyCache() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("CORE_MQ_SHARED_PREFETCH_BODY_CACHE")), "true")
+}
+
 func redisKeyedMaxIdlePollInterval(wakeupEnabled bool) time.Duration {
 	if raw := strings.TrimSpace(os.Getenv("CORE_MQ_IDLE_MAX_POLL_MS")); raw != "" {
 		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 50 && parsed <= 5000 {
@@ -369,6 +382,8 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 	minPoll := redisKeyedMinPollInterval()
 	maxIdleDelay := redisKeyedMaxIdlePollInterval(wakeCh != nil)
 	renewInterval := redisKeyedRenewInterval(options)
+	sharedStealIdleMs := redisKeyedSharedStealIdleMs()
+	prefetchBodyCache := redisKeyedSharedPrefetchBodyCache()
 	pelKnownEmpty := false
 	idlePolls := 0
 	knownCap := window
@@ -384,12 +399,16 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 	running := 0
 	var sequence uint64
 	// 只缓存ID→ordering key；不缓存正文，原PEL每页仍是权威。
+	// 若显式开启 prefetchBodyCache，仅在会话内按流ID缓存本轮 XREADGROUP 已取回的不可变正文。
 	known := make(map[string]string)
+	prefetchedBodies := make(map[string]redis.XMessage)
 	forget := func(key string) {
 		if task := tasks[key]; task != nil {
 			delete(known, task.work.id)
+			delete(prefetchedBodies, task.work.id)
 			for _, tid := range task.work.tailIDs {
 				delete(known, tid)
+				delete(prefetchedBodies, tid)
 				delete(readTimes, tid)
 			}
 			delete(tasks, key)
@@ -518,8 +537,10 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 			if pollNow {
 				dirtyForPoll = true
 				if woke {
-					forceImmediatePoll = true
 					idlePolls = 0
+					if minPoll <= 0 || lastPollAt.IsZero() || time.Since(lastPollAt) >= minPoll {
+						forceImmediatePoll = true
+					}
 				}
 			}
 			continue
@@ -552,8 +573,10 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 				if ok, pollNow, woke := waitRedisKeyed(ctx, results, wakeCh, complete, delay); !ok {
 					return
 				} else if pollNow && woke {
-					forceImmediatePoll = true
 					idlePolls = 0
+					if minPoll <= 0 || lastPollAt.IsZero() || time.Since(lastPollAt) >= minPoll {
+						forceImmediatePoll = true
+					}
 				}
 				continue
 			}
@@ -572,6 +595,14 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 				for id := range known {
 					if streamIDCompare(id, cursor) > 0 && (next == "0-0" || streamIDCompare(id, next) <= 0) && !seen[id] {
 						delete(known, id)
+						delete(prefetchedBodies, id)
+					}
+				}
+				if prefetchBodyCache {
+					for id := range prefetchedBodies {
+						if streamIDCompare(id, cursor) > 0 && (next == "0-0" || streamIDCompare(id, next) <= 0) && !seen[id] {
+							delete(prefetchedBodies, id)
+						}
 					}
 				}
 
@@ -586,6 +617,7 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 					}
 				}
 				candidate := make(map[string]bool)
+				skippedOrdering := make(map[string]bool)
 				tailHasHint := make(map[string]bool)
 				readyRows := make([]redis.XMessage, 0, len(pending))
 				var hintIDs []string
@@ -611,7 +643,12 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 					if tasks[ordering] != nil {
 						continue
 					}
+					owner := string(redisMessageData(row.Values["__core_pending_owner"]))
+					idleMs, idleErr := strconv.ParseInt(string(redisMessageData(row.Values["__core_pending_idle"])), 10, 64)
 					if candidate[ordering] {
+						if skippedOrdering[ordering] {
+							continue
+						}
 						if candidateTails != nil {
 							entry := candidateTails[ordering]
 							if entry == nil {
@@ -621,8 +658,19 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 							if 1+len(entry.ids) < options.batchLimit {
 								entry.ids = append(entry.ids, row.ID)
 								if redisPendingHint(row) {
-									tailHasHint[ordering] = true
-									entry.data = nil
+									if prefetchBodyCache {
+										if cached, ok := prefetchedBodies[row.ID]; ok && string(redisMessageData(cached.Values["ordering_key"])) == ordering {
+											if !tailHasHint[ordering] {
+												entry.data = append(entry.data, redisMessageData(cached.Values["data"]))
+											}
+										} else {
+											tailHasHint[ordering] = true
+											entry.data = nil
+										}
+									} else {
+										tailHasHint[ordering] = true
+										entry.data = nil
+									}
 								} else if !tailHasHint[ordering] {
 									entry.data = append(entry.data, redisMessageData(row.Values["data"]))
 								}
@@ -630,9 +678,23 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 						}
 						continue
 					}
+					if sharedStealIdleMs > 0 && owner != "" && owner != options.Consumer && idleErr == nil && idleMs >= 0 && idleMs < sharedStealIdleMs {
+						candidate[ordering] = true
+						skippedOrdering[ordering] = true
+						continue
+					}
 					if redisPendingHint(row) {
-						hintIDs = append(hintIDs, row.ID)
-						hintPositions = append(hintPositions, len(readyRows))
+						if prefetchBodyCache {
+							if cached, ok := prefetchedBodies[row.ID]; ok && string(redisMessageData(cached.Values["ordering_key"])) == ordering {
+								row = cached
+							} else {
+								hintIDs = append(hintIDs, row.ID)
+								hintPositions = append(hintPositions, len(readyRows))
+							}
+						} else {
+							hintIDs = append(hintIDs, row.ID)
+							hintPositions = append(hintPositions, len(readyRows))
+						}
 					}
 					candidate[ordering] = true
 					readyRows = append(readyRows, row)
@@ -746,6 +808,9 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 								if int64(len(known)) < knownCap && len(k) <= redisPendingHintMaxKeyBytes {
 									known[extra.ID] = k
 								}
+								if options.SharedKeys && prefetchBodyCache && int64(len(prefetchedBodies)) < knownCap {
+									prefetchedBodies[extra.ID] = extra
+								}
 								if int64(len(readTimes)) < knownCap {
 									readTimes[extra.ID] = readAt
 								}
@@ -780,10 +845,23 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 						if int64(len(readTimes)) < knownCap {
 							readTimes[message.ID] = readAt
 						}
+						if options.SharedKeys && prefetchBodyCache {
+							ord := string(redisMessageData(message.Values["ordering_key"]))
+							if ord != "" && len(ord) <= redisPendingHintMaxKeyBytes && int64(len(known)) < knownCap {
+								known[message.ID] = ord
+							}
+							if int64(len(prefetchedBodies)) < knownCap {
+								prefetchedBodies[message.ID] = message
+							}
+						}
 					}
 					// 新消息也先进入 PEL，只有最早消息可准入，不能绕过旧 pending。
 					cursor = "0-0"
-					forceImmediatePoll = true
+					if minPoll > 0 && running >= options.KeyConcurrency {
+						dirtyForPoll = true
+					} else {
+						forceImmediatePoll = true
+					}
 					continue
 				}
 			} else if skippedClaimScan && !wasEmpty {
@@ -807,8 +885,10 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 		if pollNow {
 			dirtyForPoll = true
 			if woke {
-				forceImmediatePoll = true
 				idlePolls = 0
+				if minPoll <= 0 || lastPollAt.IsZero() || time.Since(lastPollAt) >= minPoll {
+					forceImmediatePoll = true
+				}
 			}
 		}
 	}

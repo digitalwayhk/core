@@ -33,6 +33,7 @@ type BadgerDBConfig struct {
 	NumLevelZeroStall  int   `json:"num_level_zero_stall" yaml:"num_level_zero_stall"`   // L0 阻塞数量（默认 8）
 	ValueThreshold     int64 `json:"value_threshold" yaml:"value_threshold"`             // 值阈值（默认 1024）
 	EnableLogger       bool  `json:"enable_logger" yaml:"enable_logger"`                 // 启用日志（默认 true）
+	DisableCompression bool  `json:"disable_compression" yaml:"disable_compression"`     // 禁用 BadgerDB Snappy/ZSTD 压缩（默认 false）
 
 	// 同步配置
 	AutoSync                     bool                          `json:"auto_sync" yaml:"auto_sync"`                                                                 // 是否自动同步到其他DB（默认 false）

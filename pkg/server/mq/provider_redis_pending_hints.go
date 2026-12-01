@@ -30,7 +30,8 @@ if #pending==tonumber(ARGV[3]) then next=pending[#pending][1] end
 return {next,messages,{}}
 `
 
-// redisSharedPendingOrderingScript 与上一脚本相同，但对本次未持有的新PEL项只返回身份提示(ordering_key)而非完整正文。
+// redisSharedPendingOrderingScript 与上一脚本相同，但对本次未持有的新PEL项只返回身份提示(ordering_key)而非完整正文，
+// 并附加当前PEL归属consumer与空闲毫秒数以便调用方跳过活跃持锁项的重复拉取。
 // 正文只在该项真正成为准入候选时由 pendingBodies 取回，积压期 PEL 扫描的出站流量因此与正文大小无关。
 const redisSharedPendingOrderingScript = `
 if redis.call("GET",KEYS[2])~=ARGV[4] then return redis.error_reply("SHARED_GROUP_MODE_LOST") end
@@ -40,14 +41,14 @@ local pending=redis.call("XPENDING",KEYS[1],ARGV[1],start,"+",ARGV[3])
 local messages={};local skip={};local skipCount=tonumber(ARGV[5]) or 0
 for i=1,skipCount do skip[ARGV[5+i]]=true end
 for _,entry in ipairs(pending) do
- if skip[entry[1]] then table.insert(messages,{entry[1],{"__core_pending_hint","1"}})
+ if skip[entry[1]] then table.insert(messages,{entry[1],{"__core_pending_hint","1","__core_pending_owner",entry[2],"__core_pending_idle",tostring(entry[3])}})
  else
   local rows=redis.call("XRANGE",KEYS[1],entry[1],entry[1],"COUNT",1)
   if #rows==0 then return redis.error_reply("SHARED_PENDING_BODY_MISSING") end
   local values=rows[1][2];local ordering=false
   for i=1,#values,2 do if values[i]=="ordering_key" then ordering=values[i+1];break end end
-  if ordering then table.insert(messages,{entry[1],{"__core_pending_hint","1","ordering_key",ordering}})
-  else table.insert(messages,{entry[1],{"__core_pending_hint","1"}}) end
+  if ordering then table.insert(messages,{entry[1],{"__core_pending_hint","1","ordering_key",ordering,"__core_pending_owner",entry[2],"__core_pending_idle",tostring(entry[3])}})
+  else table.insert(messages,{entry[1],{"__core_pending_hint","1","__core_pending_owner",entry[2],"__core_pending_idle",tostring(entry[3])}}) end
  end
 end
 local next="0-0"
