@@ -360,8 +360,9 @@ func (r *RedisStreamProvider) InspectLifecycle(ctx context.Context, policy Lifec
 	}
 	observedAt := time.Now()
 	if _, coordinated := lifecycleLease(ctx, r, policy.Subject); coordinated && retainedBytesPtr != nil && policy.Reclaim.Interval >= time.Millisecond && strings.TrimSpace(os.Getenv("CORE_MQ_LEGACY_LIFECYCLE_SNAPSHOT")) != "1" {
-		snapshotTTL := 2 * policy.Reclaim.Interval
-		payload := fmt.Sprintf("%s|%d|%d", fingerprint, retained, retainedBytes)
+		// TTL 放宽到 4*Interval，真实新鲜度由读取侧按 2*Interval 校验；这样 standby 在 owner 刷新前不会因 TTL 余量耗尽而误判 stale。
+		snapshotTTL := lifecycleSnapshotTTL(policy.Reclaim.Interval)
+		payload := fmt.Sprintf("%s|%d|%d|%d", fingerprint, retained, retainedBytes, observedAt.UnixMilli())
 		_ = r.client.Set(ctx, r.lifecycleCapacitySnapshotKey(policy.Subject), payload, snapshotTTL).Err()
 	}
 	return LifecycleSnapshot{
@@ -555,3 +556,9 @@ func streamIDSuccessor(id string) string {
 	}
 	return fmt.Sprintf("%d-%d", millis, sequence+1)
 }
+
+// lifecycleSnapshotTTL 是容量快照键 TTL；新鲜度预算仍为 2*Interval，参见 lifecycleSnapshotFreshness。
+func lifecycleSnapshotTTL(interval time.Duration) time.Duration { return 4 * interval }
+
+// lifecycleSnapshotFreshness 是容量快照可被 standby 采信的最大年龄。
+func lifecycleSnapshotFreshness(interval time.Duration) time.Duration { return 2 * interval }

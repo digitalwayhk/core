@@ -76,6 +76,18 @@
 
 - 不序列化任意error，不从错误文字反造结果，不输出payload/身份/凭据或改变SQL事实；不提前确认或扩大重试预算。
 
+## [1.17.13] - 2026-12-01
+
+### Fixed
+
+- Redis 生命周期容量快照：standby 发布不再因快照"陈旧"返回 `ErrLifecycleCapacityUnknown`（reason=stale）。快照值新增第 4 段 `observedAtUnixMs`（读取侧仍兼容旧 3 段），键 TTL 放宽为 `4*Interval`，年龄 = 总 TTL − PTTL（单一 Redis 时钟），仍按 `2*Interval` 校验新鲜度，超限则回退直接探测；standby 命中快照后以约 `Interval/4~3/8` 的轻量周期重读（owner 间隔抖动最长约 `1.25*Interval`，叠加后恒小于 `2*Interval`）。不再需要设置 `CORE_MQ_LEGACY_LIFECYCLE_SNAPSHOT=1`（该开关语义保持）。滚动升级期间旧 owner 写的 3 段值仍可被新 standby 解析。
+- 积压期 SharedKeys keyed 订阅的 PEL 扫描（`redisSharedPendingScript` 热路径）不再为每个未持有的 PEL 项返回完整消息正文（如 ~3.9KB 的 `funds.settlement.applied`，积压时曾造成单 Redis 268GB 出站）。新增 `redisSharedPendingOrderingScript`：未持有项只返回 `ordering_key` 身份提示，正文在该项成为准入候选时才用既有 `pendingBodies` 取回；fence、至少一次、同 key 顺序和 ACK 语义不变，带 scope 的 ownership 读取保持原脚本。实测每次 32 项扫描出站从约 134KB 降至约 2.9KB。
+- ownership 预期流程不再产生 Redis `error_reply`：声明键已被持有（原 `OWNER_BUSY`）、Ready 未公布（`Validate(ready=true)` / `Resolve` 的 `OWNER_NOT_READY`）改为脚本返回码，Go 调用方仍得到 `ownership.ErrBusy` / `ErrNotReady`，不再计入 EVALSHA `failed_calls`。其余 `OWNER_UNKNOWN`/`OWNER_FENCED`/`OWNER_MODE_CONFLICT`/`SHARED_GROUP_MODE_LOST` 等表示真实元数据/模式/fence 异常，保持错误。
+
+### Notes
+
+- 调查 mq-redis-c ~15% EVALSHA failed_calls：热路径来源为 ownership Acquire 竞争（`OWNER_BUSY`）及恢复期 Validate/Resolve（`OWNER_NOT_READY`），已转为返回码；若升级后仍有失败率，请用 `INFO errorstats` 区分剩余类型（`SHARED_GROUP_MODE_LOST`、`OWNER_UNKNOWN` 为需排查的真实异常）。
+
 ## [v1.17.12] - 2026-11-30
 
 ### Fixed

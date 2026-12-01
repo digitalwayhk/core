@@ -297,7 +297,7 @@ func TestSharedPendingKnownTailMissingAfterBarrier(t *testing.T) {
 	stop, err := p.SubscribeReliable(ctx, "lost-tail", ReliableSubscribeOptions{Group: "g", Consumer: "one", SharedKeys: true, Count: 4, KeyConcurrency: 1}, func(*Message) error { calls.Add(1); <-hold; return nil })
 	require.NoError(t, err)
 	defer stop()
-	require.Eventually(t, func() bool { hook.mu.Lock(); defer hook.mu.Unlock(); return calls.Load() == 1 && len(hook.byID) == 3 }, 3*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { hook.mu.Lock(); defer hook.mu.Unlock(); return calls.Load() == 1 }, 3*time.Second, time.Millisecond)
 	rows, err := p.client.XRange(ctx, key, "-", "+").Result()
 	require.NoError(t, err)
 	require.Len(t, rows, 3)

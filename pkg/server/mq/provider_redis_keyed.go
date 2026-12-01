@@ -237,12 +237,20 @@ func (r *RedisStreamProvider) claimReliableKeyedSkipping(ctx context.Context, ke
 
 // claimReliableKeyedPage可返回已知PEL的纯ID占位；原XPENDING页仍完整返回，提示不能冒充ACK。
 func (r *RedisStreamProvider) claimReliableKeyedPage(ctx context.Context, key, subject string, options ReliableSubscribeOptions, cursor string, count int64, skipped []string, includeKnown bool) ([]redis.XMessage, string, error) {
+	return r.claimReliableKeyedPageMode(ctx, key, subject, options, cursor, count, skipped, includeKnown, false)
+}
+
+// claimReliableKeyedPageMode 的 identityOnly 仅用于无 scope 的 keyed 订阅循环：新PEL项只返回 ordering_key 提示，正文延迟到候选准入时读取。
+func (r *RedisStreamProvider) claimReliableKeyedPageMode(ctx context.Context, key, subject string, options ReliableSubscribeOptions, cursor string, count int64, skipped []string, includeKnown, identityOnly bool) ([]redis.XMessage, string, error) {
 	script := redisKeyedClaimScript
 	args := []interface{}{options.Group, options.Consumer, cursor, count}
 	if options.SharedKeys {
 		script = redisSharedPendingScript
 		if includeKnown {
 			script = redisSharedPendingHintScript
+			if identityOnly && options.scopeMarker == "" {
+				script = redisSharedPendingOrderingScript
+			}
 		}
 		args = []interface{}{options.Group, cursor, count, redisSharedMarker(options), len(skipped)}
 		for _, id := range skipped {
@@ -534,7 +542,7 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 					skipped = append(skipped, id)
 				}
 			}
-			pending, next, err := r.claimReliableKeyedPage(ctx, key, subject, options, cursor, window, skipped, options.SharedKeys)
+			pending, next, err := r.claimReliableKeyedPageMode(ctx, key, subject, options, cursor, window, skipped, options.SharedKeys, true)
 			readAt := time.Now()
 			if err != nil {
 				if !options.SharedKeys && isReliableOwnerLostErr(err) {
@@ -581,11 +589,17 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 				tailHasHint := make(map[string]bool)
 				readyRows := make([]redis.XMessage, 0, len(pending))
 				var hintIDs []string
+				hintOrdering := make(map[string]string)
 				var hintPositions []int
 				for _, row := range pending {
 					ordering := known[row.ID]
 					if !redisPendingHint(row) {
 						ordering = string(redisMessageData(row.Values["ordering_key"]))
+					} else if ordering == "" {
+						ordering = string(redisMessageData(row.Values["ordering_key"]))
+					}
+					if redisPendingHint(row) {
+						hintOrdering[row.ID] = ordering
 					}
 					if ordering == "" {
 						err = errors.New("redis-stream: pending hint identity missing")
@@ -629,7 +643,7 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 					bodies += int64(len(restored))
 					if err == nil {
 						for i, row := range restored {
-							if string(redisMessageData(row.Values["ordering_key"])) != known[row.ID] {
+							if string(redisMessageData(row.Values["ordering_key"])) != hintOrdering[row.ID] {
 								err = errors.New("redis-stream: pending identity changed")
 								break
 							}

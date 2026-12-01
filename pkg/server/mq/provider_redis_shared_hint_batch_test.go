@@ -49,7 +49,7 @@ func (h *sharedHintRoundTripHook) body(n int) {
 func (h *sharedHintRoundTripHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
 		a := cmd.Args()
-		if len(a) > 1 && (a[1] == redisSharedPendingHintScript || a[1] == redisScriptSHA1(redisSharedPendingHintScript)) {
+		if len(a) > 1 && (a[1] == redisSharedPendingHintScript || a[1] == redisScriptSHA1(redisSharedPendingHintScript) || a[1] == redisSharedPendingOrderingScript || a[1] == redisScriptSHA1(redisSharedPendingOrderingScript)) {
 			h.mu.Lock()
 			h.current = 0
 			h.mu.Unlock()

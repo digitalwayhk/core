@@ -79,3 +79,9 @@ func lifecycleWorkerDelay(interval time.Duration, startup bool) time.Duration {
 	// 每次完成后重新计时，避免慢轮次追赶 tick，也避免固定同相位。
 	return interval*3/4 + time.Duration(rand.Int64N(max(1, int64(interval/2))))
 }
+
+// lifecycleStandbyDelay 让 standby 以约 Interval/4~3/8 的轻量周期重读共享容量快照。
+// owner 轮次间隔最长约 1.25*Interval，standby 再叠加最长 0.375*Interval，证据年龄恒小于发布闸门的 2*Interval。
+func lifecycleStandbyDelay(interval time.Duration) time.Duration {
+	return interval/4 + time.Duration(rand.Int64N(max(1, int64(interval/8))))
+}

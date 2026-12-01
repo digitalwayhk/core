@@ -11,12 +11,14 @@ import (
 )
 
 type lifecycleEntry struct {
-	policy      LifecyclePolicy
-	provider    LifecycleMQProvider
-	snapshot    LifecycleSnapshot
-	capacity    *LifecycleSnapshot
-	running     atomic.Bool
-	diagnostics lifecycleDiagnostics
+	policy   LifecyclePolicy
+	provider LifecycleMQProvider
+	snapshot LifecycleSnapshot
+	capacity *LifecycleSnapshot
+	running  atomic.Bool
+	// standbyCached 表示上一轮是 standby 且读到共享容量证据；worker 据此缩短下一轮间隔，保证发布闸门的 2*Interval 新鲜度预算不被 owner 抖动耗尽。
+	standbyCached atomic.Bool
+	diagnostics   lifecycleDiagnostics
 }
 
 // lifecycleController 持有已冻结的 Subject 策略、快照和有界回收 worker。
@@ -142,7 +144,14 @@ func (c *lifecycleController) runWorker(subject string, interval time.Duration) 
 			return
 		case <-timer.C:
 			_ = c.runOnce(c.ctx, subject)
-			timer.Reset(lifecycleWorkerDelay(interval, false))
+			c.mu.RLock()
+			entry := c.entries[subject]
+			c.mu.RUnlock()
+			if entry != nil && entry.standbyCached.Load() {
+				timer.Reset(lifecycleStandbyDelay(interval))
+			} else {
+				timer.Reset(lifecycleWorkerDelay(interval, false))
+			}
 		}
 	}
 }
@@ -161,6 +170,7 @@ func (c *lifecycleController) runOnce(ctx context.Context, subject string) (runE
 		return nil
 	}
 	defer entry.running.Store(false)
+	entry.standbyCached.Store(false)
 	defer func() {
 		if runErr != nil && policy.Mode == LifecycleModeEnforce {
 			c.reclaimFailed.Add(1)
@@ -210,6 +220,7 @@ func (c *lifecycleController) runOnce(ctx context.Context, subject string) (runE
 			}
 			entry.capacity = &capacity
 			c.mu.Unlock()
+			entry.standbyCached.Store(true)
 			return nil
 		}
 		c.beginLifecycleRound(subject, entry, "owner")

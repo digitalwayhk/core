@@ -156,7 +156,7 @@ var (
 	redisOwnershipAcquireScript = redis.NewScript(redisOwnershipMetadataGuard + `
 if redis.call("HGET",KEYS[1],"service")~=ARGV[6] or redis.call("HGET",KEYS[1],"lease")~=ARGV[4] then return redis.error_reply("OWNER_UNKNOWN") end
 if redis.call("HGET",KEYS[1],"enabled")~="1" then return redis.error_reply("OWNER_NOT_READY") end
-if redis.call("EXISTS",KEYS[3])~=0 then return redis.error_reply("OWNER_BUSY") end
+if redis.call("EXISTS",KEYS[3])~=0 then return "OWNER_BUSY" end
 redis.call("INCR",KEYS[2]);local epoch=redis.call("GET",KEYS[2])
 redis.call("HSET",KEYS[3],"scope",ARGV[5],"key",ARGV[2],"token",ARGV[3],"epoch",epoch,"service",ARGV[6],"instance",ARGV[7],"session",ARGV[8],"ready","0")
 redis.call("PEXPIRE",KEYS[3],ARGV[4]);return epoch`)
@@ -168,13 +168,13 @@ return redis.call("PEXPIRE",KEYS[3],ARGV[8])`)
 	redisOwnershipReadyScript = redis.NewScript(redisOwnershipCredentialGuard + `return redis.call("HSET",KEYS[3],"ready","1")`)
 
 	redisOwnershipValidateScript = redis.NewScript(redisOwnershipCredentialGuard + `
-if ARGV[8]=="1" and redis.call("HGET",KEYS[3],"ready")~="1" then return redis.error_reply("OWNER_NOT_READY") end
+if ARGV[8]=="1" and redis.call("HGET",KEYS[3],"ready")~="1" then return 0 end
 return 1`)
 
 	redisOwnershipReleaseScript = redis.NewScript(redisOwnershipCredentialGuard + `return redis.call("DEL",KEYS[3])`)
 
 	redisOwnershipResolveScript = redis.NewScript(redisOwnershipMetadataGuard + `
-if redis.call("HGET",KEYS[3],"ready")~="1" then return redis.error_reply("OWNER_NOT_READY") end
+if redis.call("HGET",KEYS[3],"ready")~="1" then return {} end
 return redis.call("HMGET",KEYS[3],"service","instance","session","epoch","token")`)
 )
 
@@ -198,6 +198,10 @@ func (s *redisOwnershipStore) Acquire(ctx context.Context, c ownership.Credentia
 	epoch, err := redisOwnershipAcquireScript.Run(ctx, s.provider.client, s.keys(c), args...).Text()
 	if err != nil {
 		return ownership.Credential{}, ownershipRedisError(err)
+	}
+	// 声明键已被持有是预期竞争，脚本以普通返回码表达，避免计入 Redis failed_calls；调用方仍得到 ErrBusy。
+	if epoch == "OWNER_BUSY" {
+		return ownership.Credential{}, ownership.ErrBusy
 	}
 	c.Epoch, err = strconv.ParseInt(epoch, 10, 64)
 	if err != nil || c.Validate() != nil {
@@ -233,7 +237,15 @@ func (s *redisOwnershipStore) Validate(ctx context.Context, c ownership.Credenti
 		want = 1
 	}
 	args := append(ownershipCredentialArgs(c), want)
-	return ownershipRedisError(redisOwnershipValidateScript.Run(ctx, s.provider.client, s.keys(c), args...).Err())
+	ok, err := redisOwnershipValidateScript.Run(ctx, s.provider.client, s.keys(c), args...).Int()
+	if err != nil {
+		return ownershipRedisError(err)
+	}
+	if ok != 1 {
+		// Ready 尚未公布是预期恢复期状态，以返回码表达，调用方仍得到 ErrNotReady。
+		return ownership.ErrNotReady
+	}
+	return nil
 }
 
 // Release 只删除当前完整凭据匹配的租约。
@@ -250,6 +262,9 @@ func (s *redisOwnershipStore) Resolve(ctx context.Context, scope, key string) (o
 	values, err := redisOwnershipResolveScript.Run(ctx, s.provider.client, s.keys(c), "key:"+ownershipDigest(key), key).Slice()
 	if err != nil {
 		return c, ownershipRedisError(err)
+	}
+	if len(values) == 0 {
+		return c, ownership.ErrNotReady
 	}
 	if len(values) != 5 {
 		return c, ownership.ErrUnknown

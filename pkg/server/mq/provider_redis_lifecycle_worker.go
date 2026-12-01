@@ -91,7 +91,7 @@ func (r *RedisStreamProvider) readCachedLifecycleCapacity(ctx context.Context, p
 		return LifecycleSnapshot{}, false
 	}
 	parts := strings.Split(raw, "|")
-	if len(parts) != 3 || parts[0] != policy.Fingerprint() {
+	if (len(parts) != 3 && len(parts) != 4) || parts[0] != policy.Fingerprint() {
 		return LifecycleSnapshot{}, false
 	}
 	retained, err := strconv.ParseInt(parts[1], 10, 64)
@@ -102,10 +102,22 @@ func (r *RedisStreamProvider) readCachedLifecycleCapacity(ctx context.Context, p
 	if err != nil || bytes < 0 {
 		return LifecycleSnapshot{}, false
 	}
-	budget := 2 * policy.Reclaim.Interval
-	age := budget - remaining
+	// 年龄 = 写入时的总 TTL - 剩余 PTTL，只依赖 Redis 单一时钟，避免 owner/standby 主机时钟偏差。
+	// 4 段新格式由 owner 以 4*Interval 写入；3 段旧格式（滚动升级中的旧 owner）以 2*Interval 写入。
+	total := lifecycleSnapshotFreshness(policy.Reclaim.Interval)
+	if len(parts) == 4 {
+		if _, err := strconv.ParseInt(parts[3], 10, 64); err != nil {
+			return LifecycleSnapshot{}, false
+		}
+		total = lifecycleSnapshotTTL(policy.Reclaim.Interval)
+	}
+	age := total - remaining
 	if age < 0 {
 		age = 0
+	}
+	if age > lifecycleSnapshotFreshness(policy.Reclaim.Interval) {
+		// 超过新鲜度预算：回退到直接探测（fail-closed），不把陈旧值交给发布闸门。
+		return LifecycleSnapshot{}, false
 	}
 	return LifecycleSnapshot{
 		Subject:           policy.Subject,
