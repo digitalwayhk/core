@@ -66,6 +66,13 @@ type BatchMQProvider interface {
 	PublishBatch(ctx context.Context, items []BatchPublishItem) []error
 }
 
+// AtomicKeyedBatchMQProvider 声明 provider 在 PublishBatch 中对同一 OrderingKey 具备原生原子有序保障：
+// 一旦某条同 key 消息失败，后续同 key 消息绝不会写入 broker。
+type AtomicKeyedBatchMQProvider interface {
+	BatchMQProvider
+	SupportsAtomicKeyedBatch() bool
+}
+
 // OrderedReliableCapability 描述 provider 的 ordered-reliable 行为声明。
 // 仅声明不够，必须通过 conformance suite 证明实际行为。
 type OrderedReliableCapability struct {

@@ -271,10 +271,48 @@ func (r *routedRedisStreamProvider) Publish(ctx context.Context, subject string,
 	return p.Publish(ctx, subject, data, opts)
 }
 
+// SupportsAtomicKeyedBatch 声明路由型 Redis provider 在单分片与跨分片波次下均满足同 key 有序原子屏障。
+func (r *routedRedisStreamProvider) SupportsAtomicKeyedBatch() bool { return true }
+
 func (r *routedRedisStreamProvider) PublishBatch(ctx context.Context, items []BatchPublishItem) []error {
 	if len(items) == 0 {
 		return nil
 	}
+	itemShards := make([]string, len(items))
+	itemProviders := make([]*RedisStreamProvider, len(items))
+	firstShard := make(map[string]string)
+	hasCrossShardKey := false
+	for i, item := range items {
+		name, p := r.shardForSubject(item.Subject)
+		itemShards[i] = name
+		itemProviders[i] = p
+		key := ""
+		if item.Options != nil {
+			key = item.Options.OrderingKey
+		}
+		if key == "" {
+			continue
+		}
+		if prev, seen := firstShard[key]; seen {
+			if prev != name {
+				hasCrossShardKey = true
+			}
+		} else {
+			firstShard[key] = name
+		}
+	}
+	if !hasCrossShardKey {
+		return r.publishBatchFlatParallel(ctx, items, itemShards, itemProviders)
+	}
+	return r.publishBatchCrossShardWaves(ctx, items, itemShards, itemProviders)
+}
+
+func (r *routedRedisStreamProvider) publishBatchFlatParallel(
+	ctx context.Context,
+	items []BatchPublishItem,
+	itemShards []string,
+	itemProviders []*RedisStreamProvider,
+) []error {
 	type batchGroup struct {
 		provider *RedisStreamProvider
 		items    []BatchPublishItem
@@ -282,10 +320,10 @@ func (r *routedRedisStreamProvider) PublishBatch(ctx context.Context, items []Ba
 	}
 	groups := make(map[string]*batchGroup, len(r.shardNames))
 	for i, item := range items {
-		name, p := r.shardForSubject(item.Subject)
+		name := itemShards[i]
 		g := groups[name]
 		if g == nil {
-			g = &batchGroup{provider: p}
+			g = &batchGroup{provider: itemProviders[i]}
 			groups[name] = g
 		}
 		g.items = append(g.items, item)
@@ -311,6 +349,127 @@ func (r *routedRedisStreamProvider) PublishBatch(ctx context.Context, items []Ba
 		}(g)
 	}
 	wg.Wait()
+	return errs
+}
+
+func (r *routedRedisStreamProvider) publishBatchCrossShardWaves(
+	ctx context.Context,
+	items []BatchPublishItem,
+	itemShards []string,
+	itemProviders []*RedisStreamProvider,
+) []error {
+	errs := make([]error, len(items))
+	keyWave := make(map[string]int)
+	keyShard := make(map[string]string)
+	maxWave := 0
+	itemWaves := make([]int, len(items))
+	for i, item := range items {
+		key := ""
+		if item.Options != nil {
+			key = item.Options.OrderingKey
+		}
+		if key == "" {
+			continue
+		}
+		shard := itemShards[i]
+		if prevShard, seen := keyShard[key]; seen {
+			if prevShard != shard {
+				w := keyWave[key] + 1
+				keyWave[key] = w
+				keyShard[key] = shard
+				if w > maxWave {
+					maxWave = w
+				}
+			}
+		} else {
+			keyShard[key] = shard
+		}
+		itemWaves[i] = keyWave[key]
+	}
+
+	waves := make([][]int, maxWave+1)
+	for i, w := range itemWaves {
+		waves[w] = append(waves[w], i)
+	}
+
+	blocked := make(map[string]error)
+	for _, waveIndices := range waves {
+		type batchGroup struct {
+			provider *RedisStreamProvider
+			items    []BatchPublishItem
+			indices  []int
+		}
+		groups := make(map[string]*batchGroup, len(r.shardNames))
+		sendIndices := make([]int, 0, len(waveIndices))
+		for _, origIdx := range waveIndices {
+			item := items[origIdx]
+			key := ""
+			if item.Options != nil {
+				key = item.Options.OrderingKey
+			}
+			if key != "" {
+				if prevErr, isBlocked := blocked[key]; isBlocked {
+					errs[origIdx] = fmt.Errorf("mq: same-key prior item failed: %w", prevErr)
+					continue
+				}
+			}
+			if ctx.Err() != nil {
+				err := ctx.Err()
+				errs[origIdx] = err
+				if key != "" {
+					blocked[key] = err
+				}
+				continue
+			}
+			name := itemShards[origIdx]
+			g := groups[name]
+			if g == nil {
+				g = &batchGroup{provider: itemProviders[origIdx]}
+				groups[name] = g
+			}
+			g.items = append(g.items, item)
+			g.indices = append(g.indices, origIdx)
+			sendIndices = append(sendIndices, origIdx)
+		}
+		if len(groups) == 0 {
+			continue
+		}
+		if len(groups) == 1 {
+			for _, g := range groups {
+				subErrs := g.provider.PublishBatch(ctx, g.items)
+				for i, origIdx := range g.indices {
+					if i < len(subErrs) {
+						errs[origIdx] = subErrs[i]
+					}
+				}
+			}
+		} else {
+			var wg sync.WaitGroup
+			for _, g := range groups {
+				wg.Add(1)
+				go func(g *batchGroup) {
+					defer wg.Done()
+					subErrs := g.provider.PublishBatch(ctx, g.items)
+					for i, origIdx := range g.indices {
+						if i < len(subErrs) {
+							errs[origIdx] = subErrs[i]
+						}
+					}
+				}(g)
+			}
+			wg.Wait()
+		}
+		for _, origIdx := range sendIndices {
+			if errs[origIdx] == nil {
+				continue
+			}
+			if opts := items[origIdx].Options; opts != nil && opts.OrderingKey != "" {
+				if _, exists := blocked[opts.OrderingKey]; !exists {
+					blocked[opts.OrderingKey] = errs[origIdx]
+				}
+			}
+		}
+	}
 	return errs
 }
 

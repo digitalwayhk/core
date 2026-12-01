@@ -87,6 +87,11 @@ func (b *MQBridge) Publish(ctx context.Context, subject string, env *Envelope) e
 	return b.manager.Publish(ctx, subject, item.Data, item.Options)
 }
 
+// SupportsAtomicKeyedBatch 报告底层 MQManager 是否具备同 OrderingKey 原子有序批量发布能力。
+func (b *MQBridge) SupportsAtomicKeyedBatch() bool {
+	return b != nil && b.manager != nil && b.manager.SupportsAtomicKeyedBatch()
+}
+
 // PublishBatch 使用一次批量发布提交通过基础校验的消息，按 input 顺序返回独立错误。
 func (b *MQBridge) PublishBatch(ctx context.Context, requests []PublishRequest) []error {
 	errs := make([]error, len(requests))
@@ -99,12 +104,26 @@ func (b *MQBridge) PublishBatch(ctx context.Context, requests []PublishRequest) 
 		}
 		return errs
 	}
+	blockedKeys := make(map[string]error)
 	indices := make([]int, 0, len(requests))
 	items := make([]mq.BatchPublishItem, 0, len(requests))
 	for i, req := range requests {
+		key := ""
+		if req.Envelope != nil {
+			key = req.Envelope.ShardKey
+		}
+		if key != "" {
+			if prevErr, blocked := blockedKeys[key]; blocked {
+				errs[i] = prevErr
+				continue
+			}
+		}
 		item, err := b.buildMQItem(req.Subject, req.Envelope)
 		if err != nil {
 			errs[i] = err
+			if key != "" {
+				blockedKeys[key] = err
+			}
 			continue
 		}
 		indices = append(indices, i)

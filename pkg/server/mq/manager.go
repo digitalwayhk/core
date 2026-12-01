@@ -182,8 +182,24 @@ func (m *MQManager) Health(ctx context.Context) error {
 	return m.current.Health(ctx)
 }
 
+// SupportsAtomicKeyedBatch 报告当前激活的单一底层 provider 是否在 PublishBatch 中提供同 OrderingKey 原子有序屏障。
+// 双写切换期或未实现 AtomicKeyedBatchMQProvider 时返回 false，驱动上层走单波次隔离。
+func (m *MQManager) SupportsAtomicKeyedBatch() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.closed || m.current == nil || m.switcher != nil {
+		return false
+	}
+	atomicProvider, ok := m.current.(AtomicKeyedBatchMQProvider)
+	return ok && atomicProvider.SupportsAtomicKeyedBatch()
+}
+
 // PublishBatch 逐条执行生命周期发布准入，并在未处于双写切换期且当前 Provider
 // 实现 BatchMQProvider 时通过单次批量接口提交；否则透明回退逐条 Publish。
+// 同 OrderingKey 一旦在前序检查或逐条回退中失败，后续同 key 消息绝不继续下发。
 func (m *MQManager) PublishBatch(ctx context.Context, items []BatchPublishItem) []error {
 	if len(items) == 0 {
 		return nil
@@ -193,12 +209,32 @@ func (m *MQManager) PublishBatch(ctx context.Context, items []BatchPublishItem) 
 		errs[0] = m.Publish(ctx, items[0].Subject, items[0].Data, items[0].Options)
 		return errs
 	}
+	subjectAllowed := make(map[string]error, 8)
+	blockedKeys := make(map[string]error)
 	allowedIndices := make([]int, 0, len(items))
 	allowedItems := make([]BatchPublishItem, 0, len(items))
 	for i, item := range items {
-		if err := m.lifecycle.allowPublish(item.Subject); err != nil {
+		key := ""
+		if item.Options != nil {
+			key = item.Options.OrderingKey
+		}
+		if key != "" {
+			if prevErr, blocked := blockedKeys[key]; blocked {
+				errs[i] = fmt.Errorf("mq: same-key prior item failed: %w", prevErr)
+				continue
+			}
+		}
+		allowErr, cached := subjectAllowed[item.Subject]
+		if !cached {
+			allowErr = m.lifecycle.allowPublish(item.Subject)
+			subjectAllowed[item.Subject] = allowErr
+		}
+		if allowErr != nil {
 			m.lifecycle.recordPublishRejected(item.Subject)
-			errs[i] = err
+			errs[i] = allowErr
+			if key != "" {
+				blockedKeys[key] = allowErr
+			}
 			continue
 		}
 		allowedIndices = append(allowedIndices, i)
@@ -240,9 +276,22 @@ func (m *MQManager) PublishBatch(ctx context.Context, items []BatchPublishItem) 
 
 	for k, origIdx := range allowedIndices {
 		item := allowedItems[k]
+		key := ""
+		if item.Options != nil {
+			key = item.Options.OrderingKey
+		}
+		if key != "" {
+			if prevErr, blocked := blockedKeys[key]; blocked {
+				errs[origIdx] = fmt.Errorf("mq: same-key prior item failed: %w", prevErr)
+				continue
+			}
+		}
 		if err := m.publishAdmitted(ctx, item.Subject, item.Data, item.Options); err != nil {
 			m.lifecycle.recordPublishRejected(item.Subject)
 			errs[origIdx] = err
+			if key != "" {
+				blockedKeys[key] = err
+			}
 		}
 	}
 	return errs

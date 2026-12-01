@@ -439,6 +439,8 @@ type outboxPreparedItem struct {
 	req  PublishRequest
 }
 
+const defaultAtomicOutboxPerLaneWaveCap = 256
+
 func (p *outboxPublisher) publishKeyedWaveThenMarkBatch(
 	ctx context.Context,
 	items []OutboxMessage,
@@ -460,19 +462,44 @@ func (p *outboxPublisher) publishKeyedWaveThenMarkBatch(
 		admissionErr = p.admission()
 	}
 
-	failedKeys := make(map[string]bool, len(lanes))
-	prepared := make([]outboxPreparedItem, 0, len(items))
-	extRequests := make([]PublishRequest, 0, len(items))
-	attempts := uint64(0)
+	perLaneWaveCap := 1
+	if p.bridge.hasAtomicKeyedBatchExternal() {
+		perLaneWaveCap = defaultAtomicOutboxPerLaneWaveCap
+	}
 
-	// Strictly preserve persisted earliest-first order per OrderingKey so
-	// Redis Pipelined XADD appends same-key events in sequence in one RTT,
-	// while halting a key immediately on any pre-check or local failure.
+	laneSeq := make(map[string]int, len(lanes))
+	maxWave := 0
+	itemWaves := make([]int, 0, len(items))
+	activeItems := make([]OutboxMessage, 0, len(items))
+	activeKeys := make([]string, 0, len(items))
 	for _, item := range items {
 		key := outboxOrderingKey(item)
-		if _, skip := blocked[key]; skip || failedKeys[key] {
+		if _, skip := blocked[key]; skip {
 			continue
 		}
+		idx := laneSeq[key]
+		laneSeq[key] = idx + 1
+		w := idx / perLaneWaveCap
+		if w > maxWave {
+			maxWave = w
+		}
+		activeItems = append(activeItems, item)
+		activeKeys = append(activeKeys, key)
+		itemWaves = append(itemWaves, w)
+	}
+
+	waves := make([][]int, maxWave+1)
+	for i, w := range itemWaves {
+		waves[w] = append(waves[w], i)
+	}
+
+	failedKeys := make(map[string]bool, len(lanes))
+	attempts := uint64(0)
+	published := make([]OutboxMessage, 0, len(activeItems))
+
+	// 仅当底层 BatchExternalPublisher 显式声明原子有序能力时才允许同 OrderingKey 最多 perLaneWaveCap 条
+	// 合并入同一 Pipeline；否则退回单波次（每 key 每波 1 条），杜绝前驱失败后后继越序写入 broker。
+	for _, waveIdxs := range waves {
 		if ctx.Err() != nil {
 			for _, remKey := range keys {
 				if !failedKeys[remKey] {
@@ -481,53 +508,67 @@ func (p *outboxPublisher) publishKeyedWaveThenMarkBatch(
 			}
 			break
 		}
-		attempts++
-		var env *Envelope
-		var err error
-		if admissionErr != nil {
-			err = admissionErr
-		} else {
-			env, err = p.buildEnvelope(item)
-			if err == nil {
-				var req PublishRequest
-				req, err = p.bridge.prepareOutboxPublish(ctx, PublishRequest{
-					Class:    ControlDelivery,
-					External: p.external,
-					Subject:  item.Subject,
-					Envelope: env,
-				})
+		prepared := make([]outboxPreparedItem, 0, len(waveIdxs))
+		extRequests := make([]PublishRequest, 0, len(waveIdxs))
+		for _, pos := range waveIdxs {
+			key := activeKeys[pos]
+			if _, skip := blocked[key]; skip || failedKeys[key] {
+				continue
+			}
+			if ctx.Err() != nil {
+				for _, remKey := range keys {
+					if !failedKeys[remKey] {
+						blocked[remKey] = struct{}{}
+					}
+				}
+				break
+			}
+			item := activeItems[pos]
+			attempts++
+			var env *Envelope
+			var err error
+			if admissionErr != nil {
+				err = admissionErr
+			} else {
+				env, err = p.buildEnvelope(item)
 				if err == nil {
-					prepared = append(prepared, outboxPreparedItem{
-						item: item,
-						env:  req.Envelope,
-						key:  key,
-						req:  req,
+					var req PublishRequest
+					req, err = p.bridge.prepareOutboxPublish(ctx, PublishRequest{
+						Class:    ControlDelivery,
+						External: p.external,
+						Subject:  item.Subject,
+						Envelope: env,
 					})
-					extRequests = append(extRequests, req)
-					continue
+					if err == nil {
+						prepared = append(prepared, outboxPreparedItem{
+							item: item,
+							env:  req.Envelope,
+							key:  key,
+							req:  req,
+						})
+						extRequests = append(extRequests, req)
+						continue
+					}
 				}
 			}
+			p.recordPublishOutcome(item, env, err)
+			p.failures.Add(1)
+			logx.Errorw("event_outbox_publish_failed",
+				logx.Field("service", p.source),
+				logx.Field("event_type", item.EventType),
+				logx.Field("event_id", item.EventID),
+				logx.Field("ordering_key", key),
+				logx.Field("error", err),
+			)
+			failedKeys[key] = true
+			blocked[key] = struct{}{}
 		}
-		p.recordPublishOutcome(item, env, err)
-		p.failures.Add(1)
-		logx.Errorw("event_outbox_publish_failed",
-			logx.Field("service", p.source),
-			logx.Field("event_type", item.EventType),
-			logx.Field("event_id", item.EventID),
-			logx.Field("ordering_key", key),
-			logx.Field("error", err),
-		)
-		failedKeys[key] = true
-		blocked[key] = struct{}{}
-	}
-	p.publishAttempts.Add(attempts)
-
-	published := make([]OutboxMessage, 0, len(prepared))
-	if len(extRequests) > 0 {
+		if len(extRequests) == 0 {
+			continue
+		}
 		extErrs := p.bridge.publishExternalBatch(ctx, extRequests)
 		for i, entry := range prepared {
 			if failedKeys[entry.key] {
-				// Prior item for this OrderingKey failed in this batch; preserve barrier.
 				continue
 			}
 			var err error
@@ -553,6 +594,7 @@ func (p *outboxPublisher) publishKeyedWaveThenMarkBatch(
 			published = append(published, entry.item)
 		}
 	}
+	p.publishAttempts.Add(attempts)
 	p.publishNanos.Add(uint64(time.Since(start)))
 	p.endOutboxWorker()
 

@@ -15,6 +15,10 @@ import (
 )
 
 func dispositionHash(v string) string { s := sha256.Sum256([]byte(v)); return hex.EncodeToString(s[:]) }
+func dispositionHashBytes(v []byte) string {
+	s := sha256.Sum256(v)
+	return hex.EncodeToString(s[:])
+}
 func (p *PrefixedBadgerDB[T]) dispositionPrefix() string {
 	return "\x00wb2:" + dispositionHash(p.prefix) + ":"
 }
@@ -107,7 +111,7 @@ func (p *PrefixedBadgerDB[T]) ensureDispositionSnapshot(txn *badger.Txn, key str
 			return err
 		}
 	}
-	fp := dispositionHash(string(b))
+	fp := dispositionHashBytes(b)
 	id := dispositionHash(rt.policy.StoreID + "\x00" + p.prefix + "\x00" + key + "\x00" + fp)
 	base := p.dispositionPrefix()
 	if _, err = txn.Get([]byte(base + "r:" + id)); err == nil {
@@ -326,7 +330,7 @@ func (p *PrefixedBadgerDB[T]) completeDisposition(txn *badger.Txn, r *WriteBehin
 		if e != nil {
 			return false, e
 		}
-		if dispositionHash(string(b)) == r.Fingerprint {
+		if dispositionHashBytes(b) == r.Fingerprint {
 			current.IsSynced = state == WriteBehindCompleted
 			current.HandedOff = state == WriteBehindHandedOff
 			if current.IsSynced {

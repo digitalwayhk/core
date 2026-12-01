@@ -43,7 +43,13 @@ func (e *recordingWaveExternal) PublishBatch(_ context.Context, requests []event
 	return errs
 }
 
-func TestOutboxKeyedWaveBatchPublishesSinglePipelineAndPreservesBarrier(t *testing.T) {
+type atomicWaveExternal struct {
+	recordingWaveExternal
+}
+
+func (*atomicWaveExternal) SupportsAtomicKeyedBatch() bool { return true }
+
+func TestOutboxKeyedWaveBatchUsesSinglePerKeyWaveForNonAtomicExternal(t *testing.T) {
 	t.Setenv("CORE_OUTBOX_BATCH_SIZE", "32")
 	t.Setenv("CORE_EVENT_CONTROL_SHARDS", "16")
 	bridge := event.NewServiceEventBridge(event.NewStream(), event.ServiceEventBridgeOptions{SubscriberID: "svc"})
@@ -74,12 +80,14 @@ func TestOutboxKeyedWaveBatchPublishesSinglePipelineAndPreservesBarrier(t *testi
 	}, time.Second, 10*time.Millisecond)
 
 	external.mu.Lock()
-	require.Len(t, external.waves, 1, "同一 Pending 批应合并为一次 PublishBatch 调用")
-	require.Equal(t, []string{"a1", "a2", "b1", "b2", "c1"}, external.waves[0])
+	require.Equal(t, [][]string{
+		{"a1", "b1", "c1"},
+		{"b2"},
+	}, external.waves, "未声明原子有序的 BatchExternalPublisher 必须每波每 key 仅发 1 条，a1 失败后绝不能下发 a2")
 	external.mu.Unlock()
 
 	store.mu.Lock()
-	require.Equal(t, []string{"b1", "b2", "c1"}, store.marked)
+	require.ElementsMatch(t, []string{"b1", "b2", "c1"}, store.marked)
 	require.Equal(t, []string{"a1", "a2"}, pendingIDs(store.pending), "a1 失败后 a2 不得被标记确认")
 	store.mu.Unlock()
 }
@@ -95,7 +103,7 @@ func TestOutboxKeyedBatchStopsKeyBeforeExternalPublishOnLocalError(t *testing.T)
 		return nil
 	})
 	require.NoError(t, err)
-	external := &recordingWaveExternal{}
+	external := &atomicWaveExternal{}
 	bridge.SetExternalPublisher(external)
 
 	store := &batchMarkStore{pending: []event.OutboxMessage{
@@ -135,7 +143,7 @@ func TestOutboxKeyedBatchPublishesHotKeyAndUsersInOneRTT(t *testing.T) {
 	t.Setenv("CORE_OUTBOX_BATCH_SIZE", "250")
 	bridge := event.NewServiceEventBridge(event.NewStream(), event.ServiceEventBridgeOptions{SubscriberID: "svc"})
 	t.Cleanup(func() { require.NoError(t, bridge.Close(context.Background())) })
-	external := &recordingWaveExternal{}
+	external := &atomicWaveExternal{}
 	bridge.SetExternalPublisher(external)
 
 	pending := make([]event.OutboxMessage, 0, 250)
@@ -167,7 +175,55 @@ func TestOutboxKeyedBatchPublishesHotKeyAndUsersInOneRTT(t *testing.T) {
 	}, time.Second, 10*time.Millisecond)
 
 	external.mu.Lock()
-	require.Len(t, external.waves, 1, "200 条同热点键 + 50 个用户键应在单次 PublishBatch 内发完")
+	require.Len(t, external.waves, 1, "声明原子能力的 external 下 200 条同热点键 + 50 个用户键应在单次 PublishBatch 内发完")
 	require.Equal(t, expectedOrder, external.waves[0])
 	external.mu.Unlock()
+}
+
+func TestOutboxKeyedBatchSplitsOverCapHotKeyAndStopsLaterWaveOnFailure(t *testing.T) {
+	t.Setenv("CORE_OUTBOX_BATCH_SIZE", "300")
+	bridge := event.NewServiceEventBridge(event.NewStream(), event.ServiceEventBridgeOptions{SubscriberID: "svc"})
+	t.Cleanup(func() { require.NoError(t, bridge.Close(context.Background())) })
+	external := &atomicWaveExternal{recordingWaveExternal: recordingWaveExternal{failID: "h-005"}}
+	bridge.SetExternalPublisher(external)
+
+	pending := make([]event.OutboxMessage, 0, 271)
+	for i := 0; i < 270; i++ {
+		id := fmt.Sprintf("h-%03d", i)
+		pending = append(pending, event.OutboxMessage{EventID: id, EventType: "mkt", Subject: "mkt", ShardKey: "SOLUSDT", Payload: []byte(id)})
+	}
+	pending = append(pending, event.OutboxMessage{EventID: "u-01", EventType: "ord", Subject: "ord", ShardKey: "user:1", Payload: []byte("u-01")})
+
+	store := &batchMarkStore{pending: pending}
+	require.NoError(t, bridge.UseOutbox(event.OutboxOptions{
+		SourceService:  "trades",
+		Store:          store,
+		Interval:       time.Hour,
+		KeyConcurrency: 16,
+		External:       true,
+	}))
+	bridge.NotifyOutbox()
+
+	require.Eventually(t, func() bool {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		return store.batchCalls == 1
+	}, time.Second, 10*time.Millisecond)
+
+	external.mu.Lock()
+	require.Len(t, external.waves, 1, "Wave 0 的 h-005 失败后，同一 key SOLUSDT 的 Wave 1 (h-256..h-269) 不得再下发")
+	require.Len(t, external.waves[0], 257)
+	external.mu.Unlock()
+
+	store.mu.Lock()
+	markedSet := make(map[string]bool, len(store.marked))
+	for _, id := range store.marked {
+		markedSet[id] = true
+	}
+	require.True(t, markedSet["u-01"])
+	require.True(t, markedSet["h-004"])
+	require.False(t, markedSet["h-005"])
+	require.False(t, markedSet["h-006"])
+	require.False(t, markedSet["h-256"])
+	store.mu.Unlock()
 }

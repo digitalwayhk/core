@@ -56,6 +56,12 @@ type BatchExternalPublisher interface {
 	PublishBatch(ctx context.Context, requests []PublishRequest) []error
 }
 
+// AtomicKeyedBatchExternalPublisher 声明外部批量发布器在 PublishBatch 内对同 ShardKey 提供原生原子有序屏障。
+type AtomicKeyedBatchExternalPublisher interface {
+	BatchExternalPublisher
+	SupportsAtomicKeyedBatch() bool
+}
+
 // OutboxLeaderElector 是可选扩展：在 CORE_OUTBOX_SINGLE_ACTIVE 启用时由外部适配层协调单活 Outbox 租约。
 type OutboxLeaderElector interface {
 	TryHoldOutboxLeader(ctx context.Context, service, holder string, ttl time.Duration) (bool, error)
@@ -741,6 +747,14 @@ func (b *ServiceEventBridge) hasBatchExternal() bool {
 	return ok
 }
 
+func (b *ServiceEventBridge) hasAtomicKeyedBatchExternal() bool {
+	if b == nil {
+		return false
+	}
+	atomicExt, ok := b.externalPublisher().(AtomicKeyedBatchExternalPublisher)
+	return ok && atomicExt.SupportsAtomicKeyedBatch()
+}
+
 func (b *ServiceEventBridge) tryHoldOutboxLeader(ctx context.Context, service, holder string, ttl time.Duration) (bool, error) {
 	if b == nil {
 		return true, nil
@@ -823,14 +837,34 @@ func (b *ServiceEventBridge) publishExternalBatch(ctx context.Context, requests 
 			}
 		}
 	}
+	blockedKeys := make(map[string]error)
 	extIndices := make([]int, 0, len(requests))
 	extReqs := make([]PublishRequest, 0, len(requests))
 	for i, req := range requests {
-		if errs[i] != nil || !req.External {
+		if !req.External {
 			continue
+		}
+		key := ""
+		if req.Envelope != nil {
+			key = req.Envelope.ShardKey
+		}
+		if errs[i] != nil {
+			if key != "" {
+				blockedKeys[key] = errs[i]
+			}
+			continue
+		}
+		if key != "" {
+			if prevErr, blocked := blockedKeys[key]; blocked {
+				errs[i] = prevErr
+				continue
+			}
 		}
 		if extPub == nil {
 			errs[i] = ErrExternalProviderUnavailable
+			if key != "" {
+				blockedKeys[key] = ErrExternalProviderUnavailable
+			}
 			continue
 		}
 		extIndices = append(extIndices, i)
@@ -857,9 +891,22 @@ func (b *ServiceEventBridge) publishExternalBatch(ctx context.Context, requests 
 	}
 	for k, origIdx := range extIndices {
 		req := extReqs[k]
+		key := ""
+		if req.Envelope != nil {
+			key = req.Envelope.ShardKey
+		}
+		if key != "" {
+			if prevErr, blocked := blockedKeys[key]; blocked {
+				errs[origIdx] = prevErr
+				continue
+			}
+		}
 		if err := extPub.Publish(ctx, req.Subject, req.Envelope); err != nil {
 			b.publishFailures.Add(1)
 			errs[origIdx] = err
+			if key != "" {
+				blockedKeys[key] = err
+			}
 		}
 	}
 	return errs

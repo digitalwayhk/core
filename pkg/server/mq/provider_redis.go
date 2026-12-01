@@ -153,47 +153,10 @@ func (r *RedisStreamProvider) Publish(ctx context.Context, subject string, data 
 	return err
 }
 
-// PublishBatch 使用一次 Redis Pipeline 批量追加多条消息，按输入顺序返回每条独立错误。
+// PublishBatch 使用一次 Redis Pipeline 批量追加多条消息，按输入顺序返回每条独立错误；
+// 对同一 OrderingKey 多条消息自动通过同管道单脚本顺序 XADD，防止部分失败造成乱序。
 func (r *RedisStreamProvider) PublishBatch(ctx context.Context, items []BatchPublishItem) []error {
-	if len(items) == 0 {
-		return nil
-	}
-	errs := make([]error, len(items))
-	if r.client == nil {
-		for i := range errs {
-			errs[i] = ErrNotConnected
-		}
-		return errs
-	}
-	if len(items) == 1 {
-		errs[0] = r.Publish(ctx, items[0].Subject, items[0].Data, items[0].Options)
-		return errs
-	}
-	ctx, span := otel.Tracer("github.com/digitalwayhk/core/mq").Start(ctx, "redis.publish_batch")
-	span.SetAttributes(attribute.Int("messaging.batch.message_count", len(items)))
-	defer span.End()
-	cmds := make([]*redis.StringCmd, len(items))
-	_, pipelineErr := r.client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
-		for i, item := range items {
-			cmds[i] = pipe.XAdd(ctx, r.xaddArgs(item.Subject, item.Data, item.Options))
-		}
-		return nil
-	})
-	hasFailure := false
-	for i, cmd := range cmds {
-		err := cmd.Err()
-		if err == nil && pipelineErr != nil && cmd.Val() == "" {
-			err = pipelineErr
-		}
-		if err != nil {
-			hasFailure = true
-		}
-		errs[i] = err
-	}
-	if hasFailure {
-		span.SetStatus(codes.Error, "publish_batch_partial_or_failed")
-	}
-	return errs
+	return r.publishBatchOrdered(ctx, items)
 }
 
 // Subscribe starts a consumer goroutine that reads from the Redis Stream.
