@@ -3,7 +3,10 @@ package types
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/schema"
@@ -65,37 +68,162 @@ func (own *SearchItem) GetColumnName(name string) string {
 	}
 	return own.getcol(name)
 }
-func (own *SearchItem) getcol(col string) string {
+type searchNilModelMarker struct{}
+
+var searchNilModelType = reflect.TypeOf((*searchNilModelMarker)(nil))
+
+type searchStrategyCols struct {
+	dialect  string
+	prefix   string
+	singular bool
+	noLower  bool
+	maxLen   int
+	cols     atomic.Pointer[map[string]string]
+}
+
+type searchModelColEntry struct {
+	mu         sync.Mutex
+	strategies atomic.Pointer[[]*searchStrategyCols]
+}
+
+var searchModelColCache sync.Map // reflect.Type -> *searchModelColEntry
+
+func extractSearchNamingKey(db *gorm.DB, namer schema.Namer) (dialect, prefix string, singular, noLower bool, maxLen int, ok bool) {
+	if db == nil || db.Dialector == nil {
+		return "", "", false, false, 0, false
+	}
+	dialect = db.Dialector.Name()
+	switch dialect {
+	case "mysql", "sqlite", "postgres":
+	default:
+		return "", "", false, false, 0, false
+	}
+	switch ns := namer.(type) {
+	case schema.NamingStrategy:
+		if ns.NameReplacer != nil {
+			return "", "", false, false, 0, false
+		}
+		return dialect, ns.TablePrefix, ns.SingularTable, ns.NoLowerCase, ns.IdentifierMaxLength, true
+	case *schema.NamingStrategy:
+		if ns == nil {
+			return dialect, "", false, false, 0, true
+		}
+		if ns.NameReplacer != nil {
+			return "", "", false, false, 0, false
+		}
+		return dialect, ns.TablePrefix, ns.SingularTable, ns.NoLowerCase, ns.IdentifierMaxLength, true
+	default:
+		return "", "", false, false, 0, false
+	}
+}
+
+func findSearchStrategy(entry *searchModelColEntry, dialect, prefix string, singular, noLower bool, maxLen int) *searchStrategyCols {
+	if strats := entry.strategies.Load(); strats != nil {
+		for _, s := range *strats {
+			if s.dialect == dialect && s.prefix == prefix && s.singular == singular && s.noLower == noLower && s.maxLen == maxLen {
+				return s
+			}
+		}
+	}
+	return nil
+}
+
+func (own *SearchItem) resolveColumn(col string, parsed *bool, parsedStmt **gorm.Statement) string {
 	if own.db == nil {
 		return col
 	}
-	var namer schema.Namer
-	if own.db.NamingStrategy != nil {
-		namer = own.db.NamingStrategy
-	} else {
+	namer := own.db.NamingStrategy
+	if namer == nil {
 		namer = &schema.NamingStrategy{}
 	}
+	modelType := searchNilModelType
+	if own.Model != nil {
+		modelType = reflect.TypeOf(own.Model)
+	}
+	dialect, prefix, singular, noLower, maxLen, cacheable := extractSearchNamingKey(own.db, namer)
+	var entry *searchModelColEntry
+	if cacheable {
+		if cached, ok := searchModelColCache.Load(modelType); ok {
+			entry = cached.(*searchModelColEntry)
+		} else {
+			created := &searchModelColEntry{}
+			actual, _ := searchModelColCache.LoadOrStore(modelType, created)
+			entry = actual.(*searchModelColEntry)
+		}
+		if strat := findSearchStrategy(entry, dialect, prefix, singular, noLower, maxLen); strat != nil {
+			if cols := strat.cols.Load(); cols != nil {
+				if quoted, hit := (*cols)[col]; hit {
+					return quoted
+				}
+			}
+		}
+	}
+	if !*parsed {
+		*parsed = true
+		stmt := &gorm.Statement{DB: own.db}
+		if own.Model != nil && stmt.Parse(own.Model) != nil {
+			stmt.Schema = nil
+		}
+		*parsedStmt = stmt
+	}
+	stmt := *parsedStmt
 	column := namer.ColumnName("", col)
-	stmt := &gorm.Statement{DB: own.db}
-	if own.Model != nil && stmt.Parse(own.Model) == nil && stmt.Schema != nil {
+	if stmt.Schema != nil {
 		if field := stmt.Schema.LookUpField(col); field != nil && field.DBName != "" {
 			column = field.DBName
 		}
 	}
-	return stmt.Quote(column)
+	quoted := stmt.Quote(column)
+	if cacheable {
+		entry.mu.Lock()
+		strat := findSearchStrategy(entry, dialect, prefix, singular, noLower, maxLen)
+		if strat == nil {
+			strat = &searchStrategyCols{
+				dialect: dialect, prefix: prefix, singular: singular, noLower: noLower, maxLen: maxLen,
+			}
+			var next []*searchStrategyCols
+			if cur := entry.strategies.Load(); cur != nil {
+				next = make([]*searchStrategyCols, len(*cur), len(*cur)+1)
+				copy(next, *cur)
+			}
+			next = append(next, strat)
+			entry.strategies.Store(&next)
+		}
+		var nextCols map[string]string
+		if curCols := strat.cols.Load(); curCols != nil {
+			nextCols = make(map[string]string, len(*curCols)+1)
+			for k, v := range *curCols {
+				nextCols[k] = v
+			}
+		} else {
+			nextCols = make(map[string]string, 4)
+		}
+		nextCols[col] = quoted
+		strat.cols.Store(&nextCols)
+		entry.mu.Unlock()
+	}
+	return quoted
+}
+
+func (own *SearchItem) getcol(col string) string {
+	var parsed bool
+	var parsedStmt *gorm.Statement
+	return own.resolveColumn(col, &parsed, &parsedStmt)
 }
 
 func (own *SearchItem) Where(db *gorm.DB) (string, []interface{}) {
-	w := ""
+	var b strings.Builder
 	own.db = db
-	values := make([]interface{}, 0)
+	var parsed bool
+	var parsedStmt *gorm.Statement
+	values := make([]interface{}, 0, len(own.WhereList))
 
 	for i, item := range own.WhereList {
 		if item == nil {
 			continue
 		}
 
-		col := own.getcol(item.Column)
+		col := own.resolveColumn(item.Column, &parsed, &parsedStmt)
 
 		// 🔧 标准化符号
 		if item.Symbol == "" {
@@ -117,109 +245,111 @@ func (own *SearchItem) Where(db *gorm.DB) (string, []interface{}) {
 			switch symbolLower {
 			case SymbolIsNull, SymbolIsNotNull:
 				// IS NULL / IS NOT NULL 不需要值
-				w = own.buildWhereClause(w, col, item, mappedSymbol, false)
+				writeWhereClause(&b, col, item, mappedSymbol, false)
 
 			case SymbolLike, SymbolNotLike:
 				// LIKE 查询,值不变
-				w = own.buildWhereClause(w, col, item, mappedSymbol, true)
+				writeWhereClause(&b, col, item, mappedSymbol, true)
 				values = append(values, item.Value)
 
 			case SymbolLeft:
 				// 左模糊: value%
-				w = own.buildWhereClause(w, col, item, " LIKE", true)
+				writeWhereClause(&b, col, item, " LIKE", true)
 				values = append(values, fmt.Sprintf("%s%%", item.Value))
 
 			case SymbolRight:
 				// 右模糊: %value
-				w = own.buildWhereClause(w, col, item, " LIKE", true)
+				writeWhereClause(&b, col, item, " LIKE", true)
 				values = append(values, fmt.Sprintf("%%%s", item.Value))
 
 			case SymbolIn, SymbolNotIn:
 				// IN / NOT IN 查询
-				w = own.buildWhereClause(w, col, item, mappedSymbol, true)
+				writeWhereClause(&b, col, item, mappedSymbol, true)
 				values = append(values, item.Value)
 
 			case SymbolBetween:
 				// BETWEEN 查询
-				w = own.buildBetweenClause(w, col, item)
+				writeBetweenClause(&b, col, item)
 				if betweenValues, ok := item.Value.([]interface{}); ok && len(betweenValues) == 2 {
 					values = append(values, betweenValues[0], betweenValues[1])
 				}
 
 			default:
-				w = own.buildWhereClause(w, col, item, mappedSymbol, true)
+				writeWhereClause(&b, col, item, mappedSymbol, true)
 				values = append(values, item.Value)
 			}
 		} else {
 			// 🔧 普通符号: =, !=, >, <, >=, <=
-			w = own.buildWhereClause(w, col, item, " "+strings.ToUpper(item.Symbol), true)
+			writeWhereClause(&b, col, item, " "+strings.ToUpper(item.Symbol), true)
 			values = append(values, item.Value)
 		}
 	}
 
-	return w, values
+	return b.String(), values
 }
 
-// 🔧 新增：构建 WHERE 子句
-func (own *SearchItem) buildWhereClause(w, col string, item *WhereItem, symbol string, needPlaceholder bool) string {
-	if w == "" {
-		w = item.Prefix + col + symbol
-	} else {
-		w += " " + item.Relation + " " + item.Prefix + col + symbol
+func writeWhereClause(b *strings.Builder, col string, item *WhereItem, symbol string, needPlaceholder bool) {
+	if b.Len() > 0 {
+		b.WriteByte(' ')
+		b.WriteString(item.Relation)
+		b.WriteByte(' ')
 	}
-
+	b.WriteString(item.Prefix)
+	b.WriteString(col)
+	b.WriteString(symbol)
 	if needPlaceholder {
-		w += " ?"
+		b.WriteString(" ?")
 	}
-
-	w += item.Suffix
-	return w
+	b.WriteString(item.Suffix)
 }
 
-// 🔧 新增：构建 BETWEEN 子句
-func (own *SearchItem) buildBetweenClause(w, col string, item *WhereItem) string {
-	if w == "" {
-		w = item.Prefix + col + " BETWEEN ? AND ?"
-	} else {
-		w += " " + item.Relation + " " + item.Prefix + col + " BETWEEN ? AND ?"
+func writeBetweenClause(b *strings.Builder, col string, item *WhereItem) {
+	if b.Len() > 0 {
+		b.WriteByte(' ')
+		b.WriteString(item.Relation)
+		b.WriteByte(' ')
 	}
-	w += item.Suffix
-	return w
+	b.WriteString(item.Prefix)
+	b.WriteString(col)
+	b.WriteString(" BETWEEN ? AND ?")
+	b.WriteString(item.Suffix)
 }
 
 func (own *SearchItem) Order() string {
-	var order string
+	var b strings.Builder
+	var parsed bool
+	var parsedStmt *gorm.Statement
 	for _, item := range own.SortList {
 		if item == nil {
 			continue
 		}
-		col := own.getcol(item.Column)
-		if order == "" {
-			order = col
-		} else {
-			order += "," + col
+		col := own.resolveColumn(item.Column, &parsed, &parsedStmt)
+		if b.Len() > 0 {
+			b.WriteByte(',')
 		}
+		b.WriteString(col)
 		if item.IsDesc {
-			order += " DESC"
+			b.WriteString(" DESC")
 		}
 	}
-	if order == "" {
-		order = "id DESC"
+	if b.Len() == 0 {
+		return "id DESC"
 	}
-	return order
+	return b.String()
 }
 
 func (own *SearchItem) Group() string {
-	var group string
+	var b strings.Builder
+	var parsed bool
+	var parsedStmt *gorm.Statement
 	for _, item := range own.groupFields {
-		col := own.getcol(item)
-		if group == "" {
-			group = col
-		} else {
-			group += "," + col
+		col := own.resolveColumn(item, &parsed, &parsedStmt)
+		if b.Len() > 0 {
+			b.WriteByte(',')
 		}
+		b.WriteString(col)
 	}
-	return group
+	return b.String()
 }
 
 func (own *SearchItem) AddGroup(name ...string) *SearchItem {

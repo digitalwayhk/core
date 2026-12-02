@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/dgraph-io/badger/v4"
+	"github.com/dgraph-io/badger/v4/options"
 	"github.com/digitalwayhk/core/internal/badgeropen"
 	"github.com/digitalwayhk/core/pkg/server/types"
 )
@@ -61,7 +62,18 @@ func OpenBadgerStore(path string) (*BadgerStore, error) {
 	if err := os.Chmod(path, 0o700); err != nil {
 		return nil, fmt.Errorf("设置Badger撤销存储权限失败: %w", err)
 	}
-	db, err := badgeropen.Open(badger.DefaultOptions(path).WithLogger(nil))
+	opts := badger.DefaultOptions(path).
+		WithLogger(nil).
+		WithCompression(options.None).
+		WithBlockCacheSize(0).
+		WithIndexCacheSize(0).
+		WithMemTableSize(4 << 20).
+		WithNumMemtables(2).
+		WithBaseTableSize(2 << 20).
+		WithValueThreshold(1 << 16).
+		WithValueLogFileSize(1 << 20).
+		WithNumCompactors(2)
+	db, err := badgeropen.Open(opts)
 	if err != nil {
 		return nil, fmt.Errorf("打开Badger撤销存储失败: %w", err)
 	}

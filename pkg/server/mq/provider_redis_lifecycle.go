@@ -513,19 +513,50 @@ func redisLifecycleCompletedField(group string) string {
 }
 
 func parseStreamID(id string) (int64, uint64, error) {
-	parts := strings.SplitN(id, "-", 2)
-	if len(parts) != 2 {
+	dash := strings.IndexByte(id, '-')
+	if dash <= 0 || dash+1 >= len(id) {
 		return 0, 0, fmt.Errorf("invalid Redis stream ID %q", id)
 	}
-	millis, err := strconv.ParseInt(parts[0], 10, 64)
+	millis, err := strconv.ParseInt(id[:dash], 10, 64)
 	if err != nil {
 		return 0, 0, err
 	}
-	sequence, err := strconv.ParseUint(parts[1], 10, 64)
+	sequence, err := strconv.ParseUint(id[dash+1:], 10, 64)
 	if err != nil {
 		return 0, 0, err
 	}
 	return millis, sequence, nil
+}
+
+type parsedStreamID struct {
+	raw      string
+	millis   int64
+	sequence uint64
+	valid    bool
+}
+
+func parseStreamIDMaybe(id string) parsedStreamID {
+	m, seq, err := parseStreamID(id)
+	return parsedStreamID{raw: id, millis: m, sequence: seq, valid: err == nil}
+}
+
+func compareParsedStreamID(leftRaw string, leftValid bool, leftMillis int64, leftSequence uint64, right parsedStreamID) int {
+	if !leftValid || !right.valid {
+		return strings.Compare(leftRaw, right.raw)
+	}
+	if leftMillis < right.millis {
+		return -1
+	}
+	if leftMillis > right.millis {
+		return 1
+	}
+	if leftSequence < right.sequence {
+		return -1
+	}
+	if leftSequence > right.sequence {
+		return 1
+	}
+	return 0
 }
 
 func streamIDCompare(left, right string) int {

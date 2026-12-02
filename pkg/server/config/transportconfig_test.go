@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -268,6 +269,19 @@ func TestTransportConfigFallbackDefaultsToEmpty(t *testing.T) {
 	tr.ApplyDefaults()
 
 	assert.Empty(t, tr.Fallback)
+}
+
+func TestTransportConfigGRPCOptionalTuningValidation(t *testing.T) {
+	require.NoError(t, (&TransportConfig{GRPC: GRPCTransportConfig{
+		RPCTimeout:     2 * time.Second,
+		ClientPoolSize: 4,
+		HealthCacheTTL: 2 * time.Second,
+	}}).Validate())
+	require.NoError(t, (&TransportConfig{GRPC: GRPCTransportConfig{ClientPoolSize: 64}}).Validate())
+	require.ErrorContains(t, (&TransportConfig{GRPC: GRPCTransportConfig{RPCTimeout: -time.Millisecond}}).Validate(), "RPCTimeout")
+	require.ErrorContains(t, (&TransportConfig{GRPC: GRPCTransportConfig{ClientPoolSize: -1}}).Validate(), "ClientPoolSize")
+	require.ErrorContains(t, (&TransportConfig{GRPC: GRPCTransportConfig{ClientPoolSize: 65}}).Validate(), "ClientPoolSize")
+	require.ErrorContains(t, (&TransportConfig{GRPC: GRPCTransportConfig{HealthCacheTTL: -time.Millisecond}}).Validate(), "HealthCacheTTL")
 }
 
 func TestTransportConfigGRPCPortBoundaries(t *testing.T) {

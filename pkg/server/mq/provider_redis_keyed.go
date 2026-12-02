@@ -36,6 +36,16 @@ func redisKeyedSharedPrefetchBodyCache() bool {
 	return strings.EqualFold(strings.TrimSpace(os.Getenv("CORE_MQ_SHARED_PREFETCH_BODY_CACHE")), "true")
 }
 
+func redisKeyedSharedPrefetchBodyMaxBytes() int64 {
+	const defaultMaxBytes int64 = 8 << 20
+	if raw := strings.TrimSpace(os.Getenv("CORE_MQ_SHARED_PREFETCH_BODY_MAX_BYTES")); raw != "" {
+		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 {
+			return parsed
+		}
+	}
+	return defaultMaxBytes
+}
+
 func redisKeyedMaxIdlePollInterval(wakeupEnabled bool) time.Duration {
 	if raw := strings.TrimSpace(os.Getenv("CORE_MQ_IDLE_MAX_POLL_MS")); raw != "" {
 		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 50 && parsed <= 5000 {
@@ -391,8 +401,10 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 	renewInterval := redisKeyedRenewInterval(options)
 	sharedStealIdleMs := redisKeyedSharedStealIdleMs()
 	prefetchBodyCache := redisKeyedSharedPrefetchBodyCache()
+	prefetchBodyMaxBytes := redisKeyedSharedPrefetchBodyMaxBytes()
 	pelKnownEmpty := false
 	idlePolls := 0
+	emptyPages := 0
 	knownCap := window
 	if options.SharedKeys && options.batchLimit > 1 {
 		knownCap = 2 * window
@@ -409,13 +421,42 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 	// 若显式开启 prefetchBodyCache，仅在会话内按流ID缓存本轮 XREADGROUP 已取回的不可变正文。
 	known := make(map[string]string)
 	prefetchedBodies := make(map[string]redis.XMessage)
+	var prefetchedBodyBytes int64
+	estimateMessageBytes := func(msg redis.XMessage) int64 {
+		n := int64(len(msg.ID))
+		for mk, mv := range msg.Values {
+			n += int64(len(mk)) + int64(len(redisMessageData(mv)))
+		}
+		return n
+	}
+	deletePrefetchedBody := func(id string) {
+		if old, exists := prefetchedBodies[id]; exists {
+			prefetchedBodyBytes -= estimateMessageBytes(old)
+			if prefetchedBodyBytes < 0 {
+				prefetchedBodyBytes = 0
+			}
+			delete(prefetchedBodies, id)
+		}
+	}
+	storePrefetchedBody := func(msg redis.XMessage) {
+		if !options.SharedKeys || !prefetchBodyCache || int64(len(prefetchedBodies)) >= knownCap {
+			return
+		}
+		sz := estimateMessageBytes(msg)
+		deletePrefetchedBody(msg.ID)
+		if prefetchBodyMaxBytes > 0 && prefetchedBodyBytes+sz > prefetchBodyMaxBytes {
+			return
+		}
+		prefetchedBodies[msg.ID] = msg
+		prefetchedBodyBytes += sz
+	}
 	forget := func(key string) {
 		if task := tasks[key]; task != nil {
 			delete(known, task.work.id)
-			delete(prefetchedBodies, task.work.id)
+			deletePrefetchedBody(task.work.id)
 			for _, tid := range task.work.tailIDs {
 				delete(known, tid)
-				delete(prefetchedBodies, tid)
+				deletePrefetchedBody(tid)
 				delete(readTimes, tid)
 			}
 			delete(tasks, key)
@@ -429,6 +470,7 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 	complete := func(result reliableKeyedFailure) {
 		pelKnownEmpty = false
 		idlePolls = 0
+		emptyPages = 0
 		task := tasks[result.work.key]
 		running--
 		task.running = false
@@ -599,23 +641,37 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 				for _, row := range pending {
 					seen[row.ID] = true
 				}
+				cursorParsed := parseStreamIDMaybe(cursor)
+				hasUpperBound := next != "0-0"
+				nextParsed := parseStreamIDMaybe(next)
+				inScannedWindow := func(id string) bool {
+					if seen[id] {
+						return false
+					}
+					m, seq, parseErr := parseStreamID(id)
+					valid := parseErr == nil
+					if compareParsedStreamID(id, valid, m, seq, cursorParsed) <= 0 {
+						return false
+					}
+					return !hasUpperBound || compareParsedStreamID(id, valid, m, seq, nextParsed) <= 0
+				}
 				for id := range known {
-					if streamIDCompare(id, cursor) > 0 && (next == "0-0" || streamIDCompare(id, next) <= 0) && !seen[id] {
+					if inScannedWindow(id) {
 						delete(known, id)
-						delete(prefetchedBodies, id)
+						deletePrefetchedBody(id)
 					}
 				}
 				if prefetchBodyCache {
 					for id := range prefetchedBodies {
-						if streamIDCompare(id, cursor) > 0 && (next == "0-0" || streamIDCompare(id, next) <= 0) && !seen[id] {
-							delete(prefetchedBodies, id)
+						if inScannedWindow(id) {
+							deletePrefetchedBody(id)
 						}
 					}
 				}
 
 				if options.batchLimit > 0 {
 					for id := range readTimes {
-						if streamIDCompare(id, cursor) > 0 && (next == "0-0" || streamIDCompare(id, next) <= 0) && !seen[id] {
+						if inScannedWindow(id) {
 							delete(readTimes, id)
 						}
 					}
@@ -817,8 +873,8 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 								if int64(len(known)) < knownCap && len(k) <= redisPendingHintMaxKeyBytes {
 									known[extra.ID] = k
 								}
-								if options.SharedKeys && prefetchBodyCache && int64(len(prefetchedBodies)) < knownCap {
-									prefetchedBodies[extra.ID] = extra
+								if options.SharedKeys && prefetchBodyCache {
+									storePrefetchedBody(extra)
 								}
 								if int64(len(readTimes)) < knownCap {
 									readTimes[extra.ID] = readAt
@@ -859,17 +915,15 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 							if ord != "" && len(ord) <= redisPendingHintMaxKeyBytes && int64(len(known)) < knownCap {
 								known[message.ID] = ord
 							}
-							if int64(len(prefetchedBodies)) < knownCap {
-								prefetchedBodies[message.ID] = message
-							}
+							storePrefetchedBody(message)
 						}
 					}
 					// 新消息也先进入 PEL，只有最早消息可准入，不能绕过旧 pending。
 					cursor = "0-0"
-					if minPoll > 0 && running >= options.KeyConcurrency {
-						dirtyForPoll = true
-					} else {
+					if len(tasks) == 0 && running < options.KeyConcurrency {
 						forceImmediatePoll = true
+					} else {
+						dirtyForPoll = true
 					}
 					continue
 				}
@@ -881,8 +935,34 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 			}
 		}
 		if morePending && int64(len(tasks)) < window {
-			forceImmediatePoll = true
+			if admitted && running < options.KeyConcurrency {
+				emptyPages = 0
+				forceImmediatePoll = true
+				continue
+			}
+			dirtyForPoll = true
+			emptyPages++
+			backoff := minPoll
+			if backoff <= 0 {
+				backoff = 4 * time.Millisecond
+			}
+			for shift := 1; shift < emptyPages && backoff < delay; shift++ {
+				backoff *= 2
+			}
+			if backoff > delay {
+				backoff = delay
+			}
+			ok, pollNow, woke := waitRedisKeyed(ctx, results, wakeCh, complete, backoff)
+			if !ok {
+				return
+			}
+			if pollNow && woke {
+				idlePolls = 0
+			}
 			continue
+		}
+		if admitted {
+			emptyPages = 0
 		}
 		if admitted && running < options.KeyConcurrency {
 			continue

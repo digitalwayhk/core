@@ -140,6 +140,54 @@ func TestConsistentHash_AddNodeOnlyMovesKeysToNewNode(t *testing.T) {
 	}
 }
 
+func TestConsistentHash_ZeroAllocationsAndUniformity(t *testing.T) {
+	b := cluster.NewConsistentHashBalancer()
+	ctx := testCtx()
+
+	nodesByID := makeNodes("a", "b", "c")
+	allocs := testing.AllocsPerRun(100, func() {
+		n, err := b.Pick(ctx, nodesByID, cluster.BalanceHint{HashKey: "user:42"})
+		if err != nil || n == nil {
+			t.Fatal(err)
+		}
+	})
+	assert.Zero(t, allocs, "ConsistentHashBalancer.Pick must be zero-alloc")
+
+	nodesByIP := []*cluster.NodeInfo{
+		{ID: "n1", ServiceName: "users", Address: "10.0.0.1", Port: 18080, GRPCPort: 28080},
+		{ID: "n2", ServiceName: "users", Address: "10.0.0.2", Port: 18080, GRPCPort: 28080},
+		{ID: "n3", ServiceName: "users", Address: "10.0.0.3", Port: 18080, GRPCPort: 28080},
+	}
+	endpointAllocs := testing.AllocsPerRun(100, func() {
+		n, err := b.Pick(ctx, nodesByIP, cluster.BalanceHint{HashKey: "user:42"})
+		if err != nil || n == nil {
+			t.Fatal(err)
+		}
+	})
+	assert.Zero(t, endpointAllocs, "ConsistentHashBalancer.Pick with endpoints must be zero-alloc")
+
+	idCounts := map[string]int{}
+	ipCounts := map[string]int{}
+	for i := 1; i <= 600; i++ {
+		hint := cluster.BalanceHint{HashKey: fmt.Sprintf("user:%d", i)}
+		n1, err := b.Pick(ctx, nodesByID, hint)
+		require.NoError(t, err)
+		idCounts[n1.ID]++
+
+		n2, err := b.Pick(ctx, nodesByIP, hint)
+		require.NoError(t, err)
+		ipCounts[n2.Address]++
+	}
+	for _, id := range []string{"a", "b", "c"} {
+		assert.GreaterOrEqual(t, idCounts[id], 120, "id %s skew too low: %v", id, idCounts)
+		assert.LessOrEqual(t, idCounts[id], 280, "id %s skew too high: %v", id, idCounts)
+	}
+	for _, addr := range []string{"10.0.0.1", "10.0.0.2", "10.0.0.3"} {
+		assert.GreaterOrEqual(t, ipCounts[addr], 120, "addr %s skew too low: %v", addr, ipCounts)
+		assert.LessOrEqual(t, ipCounts[addr], 280, "addr %s skew too high: %v", addr, ipCounts)
+	}
+}
+
 // ---- Weighted ----
 
 func TestWeighted_HigherWeightPickedMore(t *testing.T) {

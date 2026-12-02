@@ -242,8 +242,20 @@ type PrefixedBadgerDB[T types.IModel] struct {
 	closeErr  error
 	closeMu   sync.RWMutex
 
-	syncMetricsMu sync.RWMutex
-	syncMetrics   SyncMetrics
+	syncMetricsMu       sync.RWMutex
+	syncMetrics         SyncMetrics
+	onSyncAfterDeleteMu sync.RWMutex
+	onSyncAfterDeleteFn func(items []*T)
+}
+
+// SetOnSyncAfterDelete 注册本地同步清理删键事务成功提交后的回调；仅在事务提交成功后触发。
+func (p *PrefixedBadgerDB[T]) SetOnSyncAfterDelete(fn func(items []*T)) {
+	if p == nil {
+		return
+	}
+	p.onSyncAfterDeleteMu.Lock()
+	p.onSyncAfterDeleteFn = fn
+	p.onSyncAfterDeleteMu.Unlock()
 }
 
 // SyncMetrics 记录写后同步的真实收敛情况，与本地 Badger 提交 TPS 分开观察。
@@ -2330,8 +2342,10 @@ func (p *PrefixedBadgerDB[T]) deleteSyncedKeysBatch(candidates []syncAfterDelete
 		return 0
 	}
 	deleted := 0
+	var deletedItems []*T
 	err := p.updateWriteBehindTransactionKind(localCommitMetadata, len(candidates), func(txn *badger.Txn) error {
 		deleted = 0
+		deletedItems = deletedItems[:0]
 		for _, candidate := range candidates {
 			if _, sqErr := txn.Get([]byte(p.syncQueueKey(candidate.Key))); sqErr == nil {
 				continue
@@ -2364,6 +2378,9 @@ func (p *PrefixedBadgerDB[T]) deleteSyncedKeysBatch(candidates []syncAfterDelete
 				return err
 			}
 			deleted++
+			if candidate.Item != nil {
+				deletedItems = append(deletedItems, candidate.Item)
+			}
 		}
 		return nil
 	})
@@ -2375,6 +2392,21 @@ func (p *PrefixedBadgerDB[T]) deleteSyncedKeysBatch(candidates []syncAfterDelete
 		}
 		logx.Errorf("异步删除本地同步缓存失败 [%s]: %v", candidates[0].Key, err)
 		return 0
+	}
+	if len(deletedItems) > 0 {
+		p.onSyncAfterDeleteMu.RLock()
+		fn := p.onSyncAfterDeleteFn
+		p.onSyncAfterDeleteMu.RUnlock()
+		if fn != nil {
+			func() {
+				defer func() {
+					if recovered := recover(); recovered != nil {
+						logx.Errorf("执行 OnSyncAfterDelete 回调发生恐慌 [model=%T]: %v", *new(T), recovered)
+					}
+				}()
+				fn(deletedItems)
+			}()
+		}
 	}
 	return deleted
 }

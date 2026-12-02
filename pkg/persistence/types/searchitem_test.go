@@ -4,6 +4,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
 )
 
 // TestSymbolConstants_Values 验证常量值与预期字符串完全匹配。
@@ -81,4 +85,45 @@ func TestWhereItem_IsNotNullSetsSymbol(t *testing.T) {
 	w := &WhereItem{}
 	w.IsNotNull()
 	assert.Equal(t, SymbolIsNotNull, w.Symbol)
+}
+
+type searchItemTestModel struct {
+	UserID   uint   `gorm:"column:user_id"`
+	Custom   string `gorm:"column:custom_col_name"`
+	Created  int64
+	Sequence uint64
+}
+
+func TestSearchItem_WhereOrderGroupAndColumnCache(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+		NamingStrategy: schema.NamingStrategy{SingularTable: true},
+	})
+	require.NoError(t, err)
+
+	si := (&SearchItem{Model: &searchItemTestModel{}}).SetDB(db)
+	si.AddWhereN("UserID", 42)
+	si.AddWhereNS("Custom", SymbolIn, []string{"a", "b"})
+	si.AddWhereNS("Sequence", SymbolBetween, []interface{}{1, 10})
+	si.OrWhereN("Created", 99)
+	si.AddSortN("Created", true)
+	si.AddSortN("UserID", false)
+	si.AddGroup("UserID", "Custom")
+
+	assert.Equal(t, "`user_id`", si.GetColumnName("UserID"))
+	assert.Equal(t, "`custom_col_name`", si.GetColumnName("Custom"))
+
+	whereSQL, args := si.Where(db)
+	assert.Equal(t, "`user_id` = ? AND `custom_col_name` IN ? AND `sequence` BETWEEN ? AND ? OR `created` = ?", whereSQL)
+	assert.Equal(t, []interface{}{42, []string{"a", "b"}, 1, 10, 99}, args)
+	assert.Equal(t, "`created` DESC,`user_id`", si.Order())
+	assert.Equal(t, "`user_id`,`custom_col_name`", si.Group())
+
+	// Cached column lookups in hot paths should avoid repeating GORM statement parses.
+	allocs := testing.AllocsPerRun(50, func() {
+		col := si.GetColumnName("Custom")
+		if col != "`custom_col_name`" {
+			t.Fatal(col)
+		}
+	})
+	assert.Zero(t, allocs)
 }

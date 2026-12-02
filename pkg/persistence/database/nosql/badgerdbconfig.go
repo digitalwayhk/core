@@ -3,6 +3,9 @@ package nosql
 import (
 	"fmt"
 	"time"
+
+	"github.com/dgraph-io/badger/v4"
+	"github.com/dgraph-io/badger/v4/options"
 )
 
 type CorruptionPolicy string
@@ -34,6 +37,12 @@ type BadgerDBConfig struct {
 	ValueThreshold     int64 `json:"value_threshold" yaml:"value_threshold"`             // 值阈值（默认 1024）
 	EnableLogger       bool  `json:"enable_logger" yaml:"enable_logger"`                 // 启用日志（默认 true）
 	DisableCompression bool  `json:"disable_compression" yaml:"disable_compression"`     // 禁用 BadgerDB Snappy/ZSTD 压缩（默认 false）
+	NumMemtables       int   `json:"num_memtables" yaml:"num_memtables"`                 // MemTable 数量（0=沿用 Badger 默认）
+	BaseTableSize      int64 `json:"base_table_size" yaml:"base_table_size"`             // L0 基础 SSTable 大小（0=沿用 Badger 默认）
+	BlockCacheSize     int64 `json:"block_cache_size" yaml:"block_cache_size"`           // BlockCache 大小（0=未显式指定）
+	IndexCacheSize     int64 `json:"index_cache_size" yaml:"index_cache_size"`           // IndexCache 大小（0=未显式指定）
+	DisableBlockCache  bool  `json:"disable_block_cache" yaml:"disable_block_cache"`     // 仅在 DisableCompression=true 时显式禁用 BlockCache
+	DisableIndexCache  bool  `json:"disable_index_cache" yaml:"disable_index_cache"`     // 显式禁用 IndexCache
 
 	// 同步配置
 	AutoSync                     bool                          `json:"auto_sync" yaml:"auto_sync"`                                                                 // 是否自动同步到其他DB（默认 false）
@@ -211,10 +220,46 @@ func (c *BadgerDBConfig) Validate() error {
 	if c.GCDiscardRatio <= 0 || c.GCDiscardRatio > 1 {
 		c.GCDiscardRatio = 0.5
 	}
+	if c.NumMemtables < 0 {
+		return fmt.Errorf("num_memtables=%d 无效，必须 >= 0", c.NumMemtables)
+	}
+	if c.BaseTableSize < 0 {
+		return fmt.Errorf("base_table_size=%d 无效，必须 >= 0", c.BaseTableSize)
+	}
+	if c.BlockCacheSize < 0 {
+		return fmt.Errorf("block_cache_size=%d 无效，必须 >= 0", c.BlockCacheSize)
+	}
+	if c.IndexCacheSize < 0 {
+		return fmt.Errorf("index_cache_size=%d 无效，必须 >= 0", c.IndexCacheSize)
+	}
 
 	return nil
 }
 
 func shouldResetCorruptedCache(config BadgerDBConfig) bool {
 	return config.CorruptionPolicy == CorruptionPolicyResetCache
+}
+
+func applyBadgerTuningOptions(opts badger.Options, cfg BadgerDBConfig) badger.Options {
+	if cfg.NumMemtables > 0 {
+		opts = opts.WithNumMemtables(cfg.NumMemtables)
+	}
+	if cfg.BaseTableSize > 0 {
+		opts = opts.WithBaseTableSize(cfg.BaseTableSize)
+	}
+	if cfg.DisableCompression {
+		opts = opts.WithCompression(options.None)
+	}
+	if cfg.BlockCacheSize > 0 {
+		opts = opts.WithBlockCacheSize(cfg.BlockCacheSize)
+	} else if cfg.DisableBlockCache && cfg.DisableCompression {
+		// Badger v4 panics when Compression != None and BlockCacheSize == 0.
+		opts = opts.WithBlockCacheSize(0)
+	}
+	if cfg.IndexCacheSize > 0 {
+		opts = opts.WithIndexCacheSize(cfg.IndexCacheSize)
+	} else if cfg.DisableIndexCache {
+		opts = opts.WithIndexCacheSize(0)
+	}
+	return opts
 }

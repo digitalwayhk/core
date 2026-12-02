@@ -13,7 +13,6 @@ import (
 	"github.com/digitalwayhk/core/pkg/json"
 
 	"github.com/dgraph-io/badger/v4"
-	"github.com/dgraph-io/badger/v4/options"
 	"github.com/digitalwayhk/core/internal/badgeropen"
 	"github.com/digitalwayhk/core/pkg/persistence/types"
 	"github.com/zeromicro/go-zero/core/logx"
@@ -167,9 +166,7 @@ func NewBadgerDBWithConfig[T any](config BadgerDBConfig) (*BadgerDB[T], error) {
 		WithValueLogFileSize(config.ValueLogFileSize).
 		WithMemTableSize(config.MemTableSize).
 		WithValueThreshold(config.ValueThreshold)
-	if config.DisableCompression {
-		opts = opts.WithCompression(options.None)
-	}
+	opts = applyBadgerTuningOptions(opts, config)
 
 	// 配置日志
 	if config.EnableLogger {

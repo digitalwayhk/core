@@ -376,6 +376,12 @@ func (s *Server) Call(ctx context.Context, req *pb.PayloadRequest) (response *pb
 		if resultClass == observability.ResultUnavailable {
 			resultClass = observability.ResultServerError
 		}
+		if errors.Is(err, context.Canceled) {
+			return nil, status.Error(codes.Canceled, "request canceled")
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, status.Error(codes.DeadlineExceeded, "request deadline exceeded")
+		}
 		return nil, status.Error(codes.Internal, "internal server error")
 	}
 	return &pb.PayloadResponse{Data: data}, nil

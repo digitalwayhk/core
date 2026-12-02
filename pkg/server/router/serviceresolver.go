@@ -102,8 +102,8 @@ func (r *ServiceResolver) ResolveInstance(ctx context.Context, serviceName, inst
 		return nil, err
 	}
 	r.mu.RLock()
-	nodes := cloneResolverNodes(entry.nodes)
-	protocols := cloneProtocolSet(r.protocols)
+	nodes := entry.nodes
+	protocols := r.protocols
 	r.mu.RUnlock()
 	for _, node := range nodes {
 		if node != nil && node.ServiceInstanceID == instanceID && node.Status == cluster.NodeStatusRunning && node.Address != "" && nodeSupportsProtocols(node, protocols) {
@@ -167,8 +167,8 @@ func (r *ServiceResolver) resolve(ctx context.Context, serviceName, hashKey stri
 		return nil, err
 	}
 	r.mu.RLock()
-	nodes := cloneResolverNodes(entry.nodes)
-	protocols := cloneProtocolSet(r.protocols)
+	nodes := entry.nodes
+	protocols := r.protocols
 	r.mu.RUnlock()
 	healthy := make([]*cluster.NodeInfo, 0, len(nodes))
 	for _, node := range nodes {
@@ -202,14 +202,6 @@ func (r *ServiceResolver) resolve(ctx context.Context, serviceName, hashKey stri
 		},
 		Endpoints: serviceTransportEndpoints(node.Address, node.Port, node.GRPCPort),
 	}, nil
-}
-
-func cloneProtocolSet(source map[string]struct{}) map[string]struct{} {
-	result := make(map[string]struct{}, len(source))
-	for protocol := range source {
-		result[protocol] = struct{}{}
-	}
-	return result
 }
 
 func nodeSupportsProtocols(node *cluster.NodeInfo, protocols map[string]struct{}) bool {

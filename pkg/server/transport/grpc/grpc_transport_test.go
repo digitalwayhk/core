@@ -482,3 +482,138 @@ func TestGRPCTransport_CancelledContextDoesNotReachServer(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Zero(t, calls.Load())
 }
+
+type countingHealthServer struct {
+	grpc_health_v1.UnimplementedHealthServer
+	checks atomic.Int64
+}
+
+func (s *countingHealthServer) Check(context.Context, *grpc_health_v1.HealthCheckRequest) (*grpc_health_v1.HealthCheckResponse, error) {
+	s.checks.Add(1)
+	return &grpc_health_v1.HealthCheckResponse{Status: grpc_health_v1.HealthCheckResponse_SERVING}, nil
+}
+
+type toggleCoreServer struct {
+	pb.UnimplementedCoreTransportServer
+	fail atomic.Bool
+}
+
+func (s *toggleCoreServer) Call(context.Context, *pb.PayloadRequest) (*pb.PayloadResponse, error) {
+	if s.fail.Load() {
+		return nil, errors.New("backend failure")
+	}
+	return &pb.PayloadResponse{Data: []byte("ok")}, nil
+}
+
+func TestGRPCTransport_HealthPayloadCachesWithinTTLAndInvalidatesOnError(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := grpc.NewServer()
+	hs := &countingHealthServer{}
+	cs := &toggleCoreServer{}
+	grpc_health_v1.RegisterHealthServer(srv, hs)
+	pb.RegisterCoreTransportServer(srv, cs)
+	go srv.Serve(lis)
+	defer srv.GracefulStop()
+
+	tr := grpctransport.New(config.GRPCTransportConfig{
+		HealthCacheTTL: 300 * time.Millisecond,
+		Security:       config.GRPCSecurityConfig{Mode: "insecure"},
+	})
+	defer tr.Stop(context.Background())
+
+	payload := &coretypes.PayLoad{TargetService: "users"}
+	addr := lis.Addr().String()
+	for i := 0; i < 5; i++ {
+		require.NoError(t, tr.HealthPayload(context.Background(), payload, addr))
+	}
+	assert.Equal(t, int64(1), hs.checks.Load())
+
+	// Direct Health() remains live and bypasses the cache.
+	require.NoError(t, tr.Health(context.Background(), addr))
+	assert.Equal(t, int64(2), hs.checks.Load())
+
+	// Non-canceled Send error invalidates cached health for that target.
+	cs.fail.Store(true)
+	_, err = tr.Send(context.Background(), payload, addr)
+	require.Error(t, err)
+	require.NoError(t, tr.HealthPayload(context.Background(), payload, addr))
+	assert.Equal(t, int64(3), hs.checks.Load())
+
+	// Cache expires after TTL.
+	time.Sleep(350 * time.Millisecond)
+	require.NoError(t, tr.HealthPayload(context.Background(), payload, addr))
+	assert.Equal(t, int64(4), hs.checks.Load())
+}
+
+func TestGRPCTransport_ClientPoolSizeDistributesAcrossSlots(t *testing.T) {
+	addr, stop := startTestServer(t, func(_ context.Context, _ *coretypes.PayLoad) ([]byte, error) {
+		return []byte("ok"), nil
+	})
+	defer stop()
+
+	tr := grpctransport.New(config.GRPCTransportConfig{
+		ClientPoolSize: 4,
+		Security:       config.GRPCSecurityConfig{Mode: "insecure"},
+	})
+	defer tr.Stop(context.Background())
+
+	for i := 0; i < 8; i++ {
+		_, err := tr.Send(context.Background(), &coretypes.PayLoad{TraceID: "pool"}, addr)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, 4, tr.PooledConns())
+}
+
+func TestGRPCTransport_ExplicitDeadlineExceedsConfiguredDefaultTimeout(t *testing.T) {
+	addr, stop := startTestServer(t, func(ctx context.Context, _ *coretypes.PayLoad) ([]byte, error) {
+		select {
+		case <-time.After(150 * time.Millisecond):
+			return []byte("slow-ok"), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	defer stop()
+
+	tr := grpctransport.New(config.GRPCTransportConfig{
+		RPCTimeout: 50 * time.Millisecond,
+		Security:   config.GRPCSecurityConfig{Mode: "insecure"},
+	})
+	defer tr.Stop(context.Background())
+
+	_, err := tr.Send(context.Background(), &coretypes.PayLoad{}, addr)
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	data, err := tr.Send(ctx, &coretypes.PayLoad{}, addr)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("slow-ok"), data)
+}
+
+func TestGRPCTransport_ServerMapsCanceledAndDeadlineExceededStatus(t *testing.T) {
+	var mode atomic.Int32
+	addr, stop := startTestServer(t, func(ctx context.Context, _ *coretypes.PayLoad) ([]byte, error) {
+		switch mode.Load() {
+		case 1:
+			return nil, context.Canceled
+		default:
+			return nil, context.DeadlineExceeded
+		}
+	})
+	defer stop()
+
+	tr := newInsecureTransport()
+	defer tr.Stop(context.Background())
+
+	mode.Store(1)
+	_, err := tr.Send(context.Background(), &coretypes.PayLoad{}, addr)
+	assert.Equal(t, codes.Canceled, status.Code(err))
+	assert.Equal(t, "request canceled", status.Convert(err).Message())
+
+	mode.Store(2)
+	_, err = tr.Send(context.Background(), &coretypes.PayLoad{}, addr)
+	assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	assert.Equal(t, "request deadline exceeded", status.Convert(err).Message())
+}

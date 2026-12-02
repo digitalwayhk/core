@@ -50,6 +50,9 @@ type GRPCTransportConfig struct {
 	Port           int                `json:",optional"`
 	MaxRecvMsgSize int                `json:",optional"`
 	MaxSendMsgSize int                `json:",optional"`
+	RPCTimeout     time.Duration      `json:",optional,omitempty"`
+	ClientPoolSize int                `json:",optional,omitempty"`
+	HealthCacheTTL time.Duration      `json:",optional,omitempty"`
 	Security       GRPCSecurityConfig `json:",optional"`
 }
 
@@ -124,6 +127,15 @@ func (t *TransportConfig) Validate() error {
 	}
 	if t.GRPC.Port < 0 || t.GRPC.Port > 65535 {
 		return fmt.Errorf("Transport.GRPC.Port must be 0 or between 1 and 65535, got %d", t.GRPC.Port)
+	}
+	if t.GRPC.RPCTimeout < 0 {
+		return errors.New("Transport.GRPC.RPCTimeout must be >= 0")
+	}
+	if t.GRPC.ClientPoolSize < 0 || t.GRPC.ClientPoolSize > 64 {
+		return fmt.Errorf("Transport.GRPC.ClientPoolSize must be between 0 and 64, got %d", t.GRPC.ClientPoolSize)
+	}
+	if t.GRPC.HealthCacheTTL < 0 {
+		return errors.New("Transport.GRPC.HealthCacheTTL must be >= 0")
 	}
 	if err := t.GRPC.Security.validate(); err != nil {
 		return err

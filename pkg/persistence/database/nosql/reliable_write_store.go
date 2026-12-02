@@ -139,6 +139,14 @@ func (store *ReliableWriteStore[T]) UseWriteBehindWithFailureHandlerOptions(targ
 	return nil
 }
 
+// SetOnSyncAfterDelete 注册本地同步清理删键事务成功提交后的回调。
+func (store *ReliableWriteStore[T]) SetOnSyncAfterDelete(fn func(items []*T)) {
+	if store == nil || store.db == nil {
+		return
+	}
+	store.db.SetOnSyncAfterDelete(fn)
+}
+
 // ListWriteBehindFailures 分页读取受应用权限保护的原失败记录，不提供管理页面或匿名API。
 func (store *ReliableWriteStore[T]) ListWriteBehindFailures(after string, limit int) ([]WriteBehindFailureRecord[T], string, error) {
 	if store == nil || store.db == nil {

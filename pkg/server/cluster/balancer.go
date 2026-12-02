@@ -3,7 +3,7 @@ package cluster
 import (
 	"context"
 	"fmt"
-	"hash/fnv"
+	"strconv"
 	"sync"
 	"sync/atomic"
 )
@@ -76,6 +76,62 @@ type ConsistentHashBalancer struct{}
 
 func NewConsistentHashBalancer() *ConsistentHashBalancer { return &ConsistentHashBalancer{} }
 
+const (
+	fnvOffset64 uint64 = 14695981039346656037
+	fnvPrime64  uint64 = 1099511628211
+)
+
+func fnvMixString(h uint64, s string) uint64 {
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= fnvPrime64
+	}
+	return h
+}
+
+func fnvMixByte(h uint64, b byte) uint64 {
+	h ^= uint64(b)
+	h *= fnvPrime64
+	return h
+}
+
+func fnvMixInt(h uint64, v int) uint64 {
+	var buf [20]byte
+	digits := strconv.AppendInt(buf[:0], int64(v), 10)
+	for i := 0; i < len(digits); i++ {
+		h ^= uint64(digits[i])
+		h *= fnvPrime64
+	}
+	return h
+}
+
+func fmix64(k uint64) uint64 {
+	k ^= k >> 33
+	k *= 0xff51afd7ed558ccd
+	k ^= k >> 33
+	k *= 0xc4ceb9fe1a85ec53
+	k ^= k >> 33
+	return k
+}
+
+func consistentHashScore(hashKey string, candidate *NodeInfo) uint64 {
+	h := fnvOffset64
+	h = fnvMixString(h, hashKey)
+	h = fnvMixByte(h, 0)
+	if candidate.Address == "" && candidate.Port == 0 && candidate.GRPCPort == 0 {
+		h = fnvMixString(h, candidate.ID)
+	} else {
+		h = fnvMixString(h, candidate.ServiceName)
+		h = fnvMixByte(h, 0)
+		h = fnvMixString(h, candidate.Address)
+		h = fnvMixByte(h, 0)
+		h = fnvMixInt(h, candidate.Port)
+		h = fnvMixByte(h, 0)
+		h = fnvMixInt(h, candidate.GRPCPort)
+	}
+	return fmix64(h)
+}
+
 func (b *ConsistentHashBalancer) Pick(_ context.Context, candidates []*NodeInfo, hint BalanceHint) (*NodeInfo, error) {
 	if len(candidates) == 0 {
 		return nil, ErrEmptyCandidates
@@ -86,11 +142,8 @@ func (b *ConsistentHashBalancer) Pick(_ context.Context, candidates []*NodeInfo,
 		if candidate == nil {
 			continue
 		}
-		h := fnv.New64a()
-		identity := consistentHashNodeIdentity(candidate)
-		fmt.Fprint(h, hint.HashKey, "\x00", identity)
-		score := h.Sum64()
-		if selected == nil || score > selectedScore || score == selectedScore && identity < consistentHashNodeIdentity(selected) {
+		score := consistentHashScore(hint.HashKey, candidate)
+		if selected == nil || score > selectedScore || (score == selectedScore && consistentHashNodeIdentity(candidate) < consistentHashNodeIdentity(selected)) {
 			selected = candidate
 			selectedScore = score
 		}

@@ -242,3 +242,58 @@ func TestPlainStoreConcurrentBatchWritesAndSyncAfterDeleteNoConflict(t *testing.
 		require.NoError(t, err)
 	}
 }
+
+func TestReliableWriteStoreOnSyncAfterDeleteCallbackAfterCommit(t *testing.T) {
+	store := openCleanupTestStore(t, t.TempDir(), false, true, &cleanupTestTarget{})
+	store.db.manager.config.SyncBatchSize = 32
+	store.db.disposition.policy.ScanLimit = 32
+
+	var mu sync.Mutex
+	seen := make(map[string]int)
+	var callbackCalls atomic.Int32
+	store.SetOnSyncAfterDelete(func(items []*cleanupTestRecord) {
+		callbackCalls.Add(1)
+		mu.Lock()
+		for _, item := range items {
+			seen[item.Key]++
+		}
+		mu.Unlock()
+		panic("test recover guard")
+	})
+
+	ctx := context.Background()
+	const total = 8
+	records := make([]*cleanupTestRecord, total)
+	for i := 0; i < total; i++ {
+		records[i] = newCleanupTestRecord(t, fmt.Sprintf("cb-%02d", i), 1, i%2 == 0, &cleanupTestProbe{})
+	}
+	_, err := store.SaveBatch(ctx, records)
+	require.NoError(t, err)
+	res, err := store.ForceSyncBatch(ctx, total)
+	require.NoError(t, err)
+	require.Equal(t, total, res.Confirmed)
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(seen) == total/2
+	}, 2*time.Second, time.Millisecond)
+
+	// Verify only DeleteAfter=true items fired and callback executed after Badger deletion committed.
+	mu.Lock()
+	for i := 0; i < total; i++ {
+		key := fmt.Sprintf("cb-%02d", i)
+		if i%2 == 0 {
+			require.Equal(t, 1, seen[key], key)
+			_, getErr := store.GetLocal(ctx, key)
+			require.ErrorIs(t, getErr, badger.ErrKeyNotFound)
+		} else {
+			require.Zero(t, seen[key], key)
+			got, getErr := store.GetLocal(ctx, key)
+			require.NoError(t, getErr)
+			require.NotNil(t, got)
+		}
+	}
+	mu.Unlock()
+	require.Greater(t, callbackCalls.Load(), int32(0))
+}

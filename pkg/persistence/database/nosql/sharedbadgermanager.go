@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/dgraph-io/badger/v4"
-	"github.com/dgraph-io/badger/v4/options"
 	"github.com/digitalwayhk/core/internal/badgeropen"
 	"github.com/digitalwayhk/core/pkg/persistence/types"
 	"github.com/zeromicro/go-zero/core/logx"
@@ -146,9 +145,7 @@ func GetSharedManager(basePath string, config ...BadgerDBConfig) (*SharedBadgerM
 		WithValueLogFileSize(cfg.ValueLogFileSize). // 共享模式增大 vlog
 		WithMemTableSize(cfg.MemTableSize).         // 共享模式增大内存
 		WithValueThreshold(cfg.ValueThreshold)
-	if cfg.DisableCompression {
-		opts = opts.WithCompression(options.None)
-	}
+	opts = applyBadgerTuningOptions(opts, cfg)
 
 	// 配置日志
 	if cfg.EnableLogger {

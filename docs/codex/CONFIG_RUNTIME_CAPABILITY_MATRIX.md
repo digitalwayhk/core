@@ -189,6 +189,9 @@
 | `ServerConfig.Transport.GRPC.Port` | supported | gRPC server、NodeInfo、ServiceResolver | 0 按 HTTP Port 派生；显式值允许 1..65535 |
 | `ServerConfig.Transport.GRPC.MaxRecvMsgSize` | supported | gRPC transport | ApplyDefaults 保留自定义值并透传构造器 |
 | `ServerConfig.Transport.GRPC.MaxSendMsgSize` | supported | gRPC transport | ApplyDefaults 保留自定义值并透传构造器 |
+| `ServerConfig.Transport.GRPC.RPCTimeout` | supported | gRPC client | 未设 ctx.Deadline 时覆盖默认 RPC 超时（默认 2s） |
+| `ServerConfig.Transport.GRPC.ClientPoolSize` | supported | gRPC client pool | 每端点连接槽位数（0=环境变量或1，最大64） |
+| `ServerConfig.Transport.GRPC.HealthCacheTTL` | supported | gRPC HealthPayload | 服务健康检查正向结果缓存 TTL（0=环境变量或2s） |
 | `ServerConfig.Transport.GRPC.Security` | supported | gRPC client/server | 按 Mode 构造标准 transport credentials 或委托 mesh |
 | `ServerConfig.Transport.GRPC.Security.Mode` | supported | TransportConfig.Validate、gRPC client/server | insecure/tls/mtls/mesh；外部发现默认 mtls |
 | `ServerConfig.Transport.GRPC.Security.CAFile` | supported | gRPC client/server TLS | tls/mtls 加载 CA；缺失或无效时启动失败 |

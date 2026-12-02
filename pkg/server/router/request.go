@@ -144,7 +144,7 @@ func (own *Request) setRouterInfo(routers *ServiceRouter) {
 					logx.Errorf("Auth required but no user info found for api: %s", own.apiPath)
 					return
 				}
-				logx.Infof("Auth required for api: %s", own.apiPath)
+				logx.Debugf("Auth required for api: %s", own.apiPath)
 			}
 		} else {
 			own.userID = ""

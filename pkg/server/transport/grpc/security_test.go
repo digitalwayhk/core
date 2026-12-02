@@ -428,6 +428,30 @@ func TestGRPCTransport_DifferentEndpointsInitializeInParallel(t *testing.T) {
 	require.NoError(t, transport.Stop(context.Background()))
 }
 
+func TestGRPCTransport_HealthPayloadCacheIsolatesTargetServiceServerName(t *testing.T) {
+	files := createTestCertificateFiles(t)
+	addr, stop := startSecureTestServer(t, files, false)
+	defer stop()
+
+	transport := New(config.GRPCTransportConfig{
+		HealthCacheTTL: time.Second,
+		Security: config.GRPCSecurityConfig{
+			Mode:       "tls",
+			CAFile:     files.caFile,
+			CertFile:   files.clientCertFile,
+			KeyFile:    files.clientKeyFile,
+			ServerName: config.GRPCServerNameTargetService,
+		},
+	})
+	defer transport.Stop(context.Background())
+
+	require.NoError(t, transport.HealthPayload(context.Background(), &coretypes.PayLoad{TargetService: "core.test"}, addr))
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err := transport.HealthPayload(ctx, &coretypes.PayLoad{TargetService: "wrong.test"}, addr)
+	require.Error(t, err)
+}
+
 func TestGRPCTransport_EmptyEndpointFailsBeforeClientCreation(t *testing.T) {
 	transport := New(config.GRPCTransportConfig{Security: config.GRPCSecurityConfig{Mode: "insecure"}})
 	var calls atomic.Int64

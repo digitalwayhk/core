@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zeromicro/go-zero/zrpc"
@@ -22,8 +25,10 @@ import (
 )
 
 const (
-	defaultMessageSize = 4 * 1024 * 1024
-	defaultRPCTimeout  = 2 * time.Second
+	defaultMessageSize    = 4 * 1024 * 1024
+	defaultRPCTimeout     = 2 * time.Second
+	defaultHealthCacheTTL = 2 * time.Second
+	maxClientPoolSize     = 64
 )
 
 var (
@@ -36,11 +41,17 @@ type zrpcClientFactory func(zrpc.RpcClientConf, ...zrpc.ClientOption) (zrpc.Clie
 // GRPCTransport implements transport.Transport using go-zero zrpc clients.
 type GRPCTransport struct {
 	config config.GRPCTransportConfig
-	pool   sync.Map // endpoint -> zrpc.Client
+	pool   sync.Map // clientPoolKey -> zrpc.Client
 	init   singleflight.Group
 
 	lifecycleMu sync.RWMutex
 	stopped     bool
+
+	rpcTimeout     time.Duration
+	poolSize       int
+	healthCacheTTL time.Duration
+	rr             atomic.Uint64
+	healthCache    sync.Map // healthCacheKey -> int64 (UnixNano expiry)
 
 	newClient zrpcClientFactory
 }
@@ -48,6 +59,57 @@ type GRPCTransport struct {
 type clientPoolKey struct {
 	endpoint   string
 	serverName string
+	slot       int
+}
+
+type healthCacheKey struct {
+	endpoint   string
+	serverName string
+}
+
+func resolveGRPCRPCTimeout(configured time.Duration) time.Duration {
+	if configured > 0 {
+		return configured
+	}
+	if raw := strings.TrimSpace(os.Getenv("CORE_GRPC_CLIENT_TIMEOUT_MS")); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
+			return time.Duration(ms) * time.Millisecond
+		}
+	}
+	return defaultRPCTimeout
+}
+
+func resolveGRPCClientPoolSize(configured int) int {
+	size := configured
+	if size <= 0 {
+		if raw := strings.TrimSpace(os.Getenv("CORE_GRPC_CLIENT_POOL_SIZE")); raw != "" {
+			if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+				size = parsed
+			}
+		}
+	}
+	if size < 1 {
+		return 1
+	}
+	if size > maxClientPoolSize {
+		return maxClientPoolSize
+	}
+	return size
+}
+
+func resolveGRPCHealthCacheTTL(configured time.Duration) time.Duration {
+	if configured > 0 {
+		return configured
+	}
+	if raw := strings.TrimSpace(os.Getenv("CORE_GRPC_HEALTH_CACHE_TTL_MS")); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil {
+			if ms <= 0 {
+				return 0
+			}
+			return time.Duration(ms) * time.Millisecond
+		}
+	}
+	return defaultHealthCacheTTL
 }
 
 // New returns a gRPC transport configured with the framework transport contract.
@@ -58,7 +120,13 @@ func New(cfg config.GRPCTransportConfig) *GRPCTransport {
 	if cfg.MaxSendMsgSize <= 0 {
 		cfg.MaxSendMsgSize = defaultMessageSize
 	}
-	return &GRPCTransport{config: cfg, newClient: zrpc.NewClient}
+	return &GRPCTransport{
+		config:         cfg,
+		rpcTimeout:     resolveGRPCRPCTimeout(cfg.RPCTimeout),
+		poolSize:       resolveGRPCClientPoolSize(cfg.ClientPoolSize),
+		healthCacheTTL: resolveGRPCHealthCacheTTL(cfg.HealthCacheTTL),
+		newClient:      zrpc.NewClient,
+	}
 }
 
 func (g *GRPCTransport) Name() string { return "grpc" }
@@ -81,6 +149,10 @@ func (g *GRPCTransport) Stop(_ context.Context) error {
 	}
 	g.stopped = true
 	var firstErr error
+	g.healthCache.Range(func(key, _ any) bool {
+		g.healthCache.Delete(key)
+		return true
+	})
 	g.pool.Range(func(key, value any) bool {
 		g.pool.Delete(key)
 		if client, ok := value.(zrpc.Client); ok && client.Conn() != nil {
@@ -107,6 +179,36 @@ func (g *GRPCTransport) Supports(_ context.Context, _ *coretypes.PayLoad, target
 	return target != "" && !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://")
 }
 
+func (g *GRPCTransport) callTimeoutOption(ctx context.Context) googlegrpc.CallOption {
+	if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			remaining = time.Nanosecond
+		}
+		return zrpc.WithCallTimeout(remaining)
+	}
+	return zrpc.WithCallTimeout(g.rpcTimeout)
+}
+
+func (g *GRPCTransport) isStopped() bool {
+	g.lifecycleMu.RLock()
+	stopped := g.stopped
+	g.lifecycleMu.RUnlock()
+	return stopped
+}
+
+func (g *GRPCTransport) touchHealthCache(target, serverName string) {
+	if g.healthCacheTTL <= 0 || g.isStopped() {
+		return
+	}
+	key := healthCacheKey{endpoint: target, serverName: serverName}
+	g.healthCache.Store(key, time.Now().Add(g.healthCacheTTL).UnixNano())
+}
+
+func (g *GRPCTransport) invalidateHealthCache(target, serverName string) {
+	g.healthCache.Delete(healthCacheKey{endpoint: target, serverName: serverName})
+}
+
 func (g *GRPCTransport) Send(ctx context.Context, payload *coretypes.PayLoad, target string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -115,21 +217,31 @@ func (g *GRPCTransport) Send(ctx context.Context, payload *coretypes.PayLoad, ta
 	if err != nil {
 		return nil, err
 	}
-	client, err := g.getClient(target, serverName)
+	slot := 0
+	if g.poolSize > 1 {
+		slot = int((g.rr.Add(1) - 1) % uint64(g.poolSize))
+	}
+	client, err := g.getClientSlot(target, serverName, slot)
 	if err != nil {
+		g.invalidateHealthCache(target, serverName)
 		return nil, err
 	}
 	request, err := payloadToPB(payload)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := pb.NewCoreTransportClient(client.Conn()).Call(ctx, request)
+	resp, err := pb.NewCoreTransportClient(client.Conn()).Call(ctx, request, g.callTimeoutOption(ctx))
 	if err != nil {
+		if !errors.Is(err, context.Canceled) && status.Code(err) != codes.Canceled {
+			g.invalidateHealthCache(target, serverName)
+		}
 		return nil, err
 	}
 	if resp.Error != "" {
+		g.invalidateHealthCache(target, serverName)
 		return nil, status.Error(codes.Internal, "internal server error")
 	}
+	g.touchHealthCache(target, serverName)
 	return resp.Data, nil
 }
 
@@ -145,22 +257,45 @@ func (g *GRPCTransport) Health(ctx context.Context, target string) error {
 // HealthPayload verifies the target using the service identity carried by the
 // payload when Security.ServerName is configured as {service}.
 func (g *GRPCTransport) HealthPayload(ctx context.Context, payload *coretypes.PayLoad, target string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(target) == "" {
+		return errEmptyEndpoint
+	}
 	serverName, err := g.serverName(payload)
 	if err != nil {
 		return err
 	}
-	return g.health(ctx, target, serverName)
+	if g.isStopped() {
+		return errTransportStopped
+	}
+	if g.healthCacheTTL > 0 {
+		key := healthCacheKey{endpoint: target, serverName: serverName}
+		if cachedUntil, ok := g.healthCache.Load(key); ok {
+			if expiry, valid := cachedUntil.(int64); valid && time.Now().UnixNano() < expiry {
+				return nil
+			}
+			g.healthCache.Delete(key)
+		}
+	}
+	if err := g.health(ctx, target, serverName); err != nil {
+		g.invalidateHealthCache(target, serverName)
+		return err
+	}
+	g.touchHealthCache(target, serverName)
+	return nil
 }
 
 func (g *GRPCTransport) health(ctx context.Context, target, serverName string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	client, err := g.getClient(target, serverName)
+	client, err := g.getClientSlot(target, serverName, 0)
 	if err != nil {
 		return err
 	}
-	resp, err := grpc_health_v1.NewHealthClient(client.Conn()).Check(ctx, &grpc_health_v1.HealthCheckRequest{})
+	resp, err := grpc_health_v1.NewHealthClient(client.Conn()).Check(ctx, &grpc_health_v1.HealthCheckRequest{}, g.callTimeoutOption(ctx))
 	if err != nil {
 		return err
 	}
@@ -171,23 +306,27 @@ func (g *GRPCTransport) health(ctx context.Context, target, serverName string) e
 }
 
 func (g *GRPCTransport) getClient(endpoint string, serverNames ...string) (zrpc.Client, error) {
-	if strings.TrimSpace(endpoint) == "" {
-		return nil, errEmptyEndpoint
-	}
 	serverName := ""
 	if len(serverNames) > 0 {
 		serverName = serverNames[0]
+	}
+	return g.getClientSlot(endpoint, serverName, 0)
+}
+
+func (g *GRPCTransport) getClientSlot(endpoint, serverName string, slot int) (zrpc.Client, error) {
+	if strings.TrimSpace(endpoint) == "" {
+		return nil, errEmptyEndpoint
 	}
 	g.lifecycleMu.RLock()
 	defer g.lifecycleMu.RUnlock()
 	if g.stopped {
 		return nil, errTransportStopped
 	}
-	key := clientPoolKey{endpoint: endpoint, serverName: serverName}
+	key := clientPoolKey{endpoint: endpoint, serverName: serverName, slot: slot}
 	if cached, ok := g.pool.Load(key); ok {
 		return cached.(zrpc.Client), nil
 	}
-	result := <-g.initializeClient(endpoint, serverName)
+	result := <-g.initializeClientSlot(endpoint, serverName, slot)
 	if result.Err != nil {
 		return nil, result.Err
 	}
@@ -199,8 +338,12 @@ func (g *GRPCTransport) initializeClient(endpoint string, serverNames ...string)
 	if len(serverNames) > 0 {
 		serverName = serverNames[0]
 	}
-	key := clientPoolKey{endpoint: endpoint, serverName: serverName}
-	flightKey := key.endpoint + "\x00" + key.serverName
+	return g.initializeClientSlot(endpoint, serverName, 0)
+}
+
+func (g *GRPCTransport) initializeClientSlot(endpoint, serverName string, slot int) <-chan singleflight.Result {
+	key := clientPoolKey{endpoint: endpoint, serverName: serverName, slot: slot}
+	flightKey := key.endpoint + "\x00" + key.serverName + "\x00" + strconv.Itoa(slot)
 	return g.init.DoChan(flightKey, func() (any, error) {
 		if cached, ok := g.pool.Load(key); ok {
 			return cached.(zrpc.Client), nil
@@ -212,7 +355,7 @@ func (g *GRPCTransport) initializeClient(endpoint string, serverNames ...string)
 		rpcConf := zrpc.RpcClientConf{
 			Endpoints: []string{key.endpoint},
 			NonBlock:  true,
-			Timeout:   defaultRPCTimeout.Milliseconds(),
+			Timeout:   g.rpcTimeout.Milliseconds(),
 			Middlewares: zrpc.ClientMiddlewaresConf{
 				Trace: true, Duration: true, Prometheus: true, Breaker: true, Timeout: true,
 			},
