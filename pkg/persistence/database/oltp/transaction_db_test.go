@@ -2,6 +2,7 @@
 package oltp
 
 import (
+	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -79,4 +80,27 @@ func TestSQLiteTransactionDoesNotBorrowAnotherConnection(t *testing.T) {
 		require.NoError(t, <-done)
 		t.Error("活动事务额外借用连接，单连接池自锁")
 	}
+}
+
+func TestMySQLTransactionWithOptionsLifecycle(t *testing.T) {
+	opts := &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	base := NewMySQL(&Config{Database: "test_db"})
+	require.NoError(t, base.TransactionWithOptions(opts))
+	require.True(t, base.isTansaction)
+	require.Equal(t, opts, base.txOptions)
+
+	cloned := base.Clone().(*MySQL)
+	require.True(t, cloned.isTansaction)
+	require.Equal(t, opts, cloned.txOptions)
+
+	require.NoError(t, cloned.Commit())
+	require.False(t, cloned.isTansaction)
+	require.Nil(t, cloned.txOptions)
+
+	require.NoError(t, base.Rollback())
+	require.False(t, base.isTansaction)
+	require.Nil(t, base.txOptions)
+
+	require.NoError(t, base.Transaction())
+	require.Nil(t, base.txOptions)
 }

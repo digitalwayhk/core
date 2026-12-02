@@ -176,6 +176,7 @@ type MySQL struct {
 	UpdateTime   int32
 	db           *gorm.DB
 	tx           *gorm.DB
+	txOptions    *sql.TxOptions
 	isTansaction bool
 	txDBName     string
 	tables       map[string]*TableMaster
@@ -483,10 +484,15 @@ func (m *MySQL) init(data interface{}) error {
 	if m.isTansaction {
 		if m.tx == nil {
 			// Transaction() 只登记事务状态；首次数据访问时再绑定连接。
-			m.tx = m.db.Begin()
+			if m.txOptions != nil {
+				m.tx = m.db.Begin(m.txOptions)
+			} else {
+				m.tx = m.db.Begin()
+			}
 			if m.tx.Error != nil {
 				err := m.tx.Error
 				m.tx = nil
+				m.txOptions = nil
 				m.isTansaction = false
 				if isConnectionError(err) {
 					m.forgetFailedConnection(err)
@@ -1019,6 +1025,7 @@ func (m *MySQL) Clone() types.IDataAction {
 		config:       m.config, // 共享配置（只读）
 		isClone:      true,     // 标记为 clone，ensureValidConnection 时用 Session 包装
 		isTansaction: m.isTansaction,
+		txOptions:    m.txOptions,
 		// tx、isTansaction、UpdateTime 均由新实例独立持有
 	}
 	if m.db != nil {
@@ -1034,12 +1041,25 @@ func (m *MySQL) Transaction() error {
 		return nil
 	}
 	m.tx = nil
+	m.txOptions = nil
 	m.isTansaction = true
 	if m.config != nil && m.config.Database != "" {
 		m.txDBName = m.config.Database
 	} else {
 		m.txDBName = ""
 	}
+	return nil
+}
+
+// TransactionWithOptions 按显式 sql.TxOptions（如 READ COMMITTED）开启懒加载事务。
+func (m *MySQL) TransactionWithOptions(opts *sql.TxOptions) error {
+	if m.isTansaction {
+		return nil
+	}
+	if err := m.Transaction(); err != nil {
+		return err
+	}
+	m.txOptions = opts
 	return nil
 }
 
@@ -1268,6 +1288,7 @@ func (m *MySQL) Delete(data interface{}) error {
 
 func (m *MySQL) Commit() error {
 	m.isTansaction = false
+	m.txOptions = nil
 	m.txDBName = ""
 	if m.tx != nil {
 		err := m.tx.Commit().Error
@@ -1286,6 +1307,7 @@ func (m *MySQL) Rollback() error {
 	// 导致后续逐条降级操作误入事务分支开启未提交的新事务。
 	defer func() {
 		m.tx = nil
+		m.txOptions = nil
 		m.isTansaction = false
 		m.txDBName = ""
 	}()

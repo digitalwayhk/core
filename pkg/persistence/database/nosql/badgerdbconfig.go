@@ -2,6 +2,9 @@ package nosql
 
 import (
 	"fmt"
+	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/dgraph-io/badger/v4"
@@ -240,6 +243,18 @@ func shouldResetCorruptedCache(config BadgerDBConfig) bool {
 	return config.CorruptionPolicy == CorruptionPolicyResetCache
 }
 
+func defaultBadgerBlockCacheBytes() int64 {
+	raw := strings.TrimSpace(os.Getenv("CORE_BADGER_DEFAULT_BLOCK_CACHE_MIB"))
+	if raw == "" {
+		return 0
+	}
+	mib, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || mib < 1 || mib > 256 {
+		return 0
+	}
+	return mib << 20
+}
+
 func applyBadgerTuningOptions(opts badger.Options, cfg BadgerDBConfig) badger.Options {
 	if cfg.NumMemtables > 0 {
 		opts = opts.WithNumMemtables(cfg.NumMemtables)
@@ -255,6 +270,8 @@ func applyBadgerTuningOptions(opts badger.Options, cfg BadgerDBConfig) badger.Op
 	} else if cfg.DisableBlockCache && cfg.DisableCompression {
 		// Badger v4 panics when Compression != None and BlockCacheSize == 0.
 		opts = opts.WithBlockCacheSize(0)
+	} else if defaultCache := defaultBadgerBlockCacheBytes(); defaultCache > 0 {
+		opts = opts.WithBlockCacheSize(defaultCache)
 	}
 	if cfg.IndexCacheSize > 0 {
 		opts = opts.WithIndexCacheSize(cfg.IndexCacheSize)

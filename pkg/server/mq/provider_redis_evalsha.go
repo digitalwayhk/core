@@ -104,3 +104,20 @@ func (r *RedisStreamProvider) evalXMessageSliceScript(ctx context.Context, scrip
 	r.markScriptCached(script, err)
 	return rows, err
 }
+
+func (r *RedisStreamProvider) evalStringSliceScript(ctx context.Context, script string, numKeys int, keysAndArgs ...interface{}) ([]string, error) {
+	if r.isScriptCached(script) {
+		cmd := redis.NewStringSliceCmd(ctx, buildScriptCommandArgs("evalsha", redisScriptSHA1(script), numKeys, keysAndArgs)...)
+		_ = r.client.Process(ctx, cmd)
+		values, err := cmd.Result()
+		if !isRedisNoScriptError(err) {
+			return values, err
+		}
+		r.forgetCachedScript(script)
+	}
+	cmd := redis.NewStringSliceCmd(ctx, buildScriptCommandArgs("eval", script, numKeys, keysAndArgs)...)
+	_ = r.client.Process(ctx, cmd)
+	values, err := cmd.Result()
+	r.markScriptCached(script, err)
+	return values, err
+}

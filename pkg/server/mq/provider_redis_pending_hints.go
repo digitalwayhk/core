@@ -80,6 +80,97 @@ if #pending==tonumber(ARGV[3]) then next=pending[#pending][1] end
 return {next,messages,{}}
 `
 
+// redisSharedPendingOrderingFlatScript 返回扁平字符串数组 [next, id, ordering, ...]，避免 go-redis 为每条提示分配 map[string]interface{}。
+const redisSharedPendingOrderingFlatScript = `
+if redis.call("GET",KEYS[2])~=ARGV[4] then return redis.error_reply("SHARED_GROUP_MODE_LOST") end
+local start="-"
+if ARGV[2]~="0-0" then start="("..ARGV[2] end
+local pending=redis.call("XPENDING",KEYS[1],ARGV[1],start,"+",ARGV[3])
+local next="0-0"
+if #pending==tonumber(ARGV[3]) then next=pending[#pending][1] end
+local skip={};local skipCount=tonumber(ARGV[5]) or 0
+for i=1,skipCount do skip[ARGV[5+i]]=true end
+local out={next};local idx=1
+for _,entry in ipairs(pending) do
+ local ordering=""
+ if not skip[entry[1]] then
+  local rows=redis.call("XRANGE",KEYS[1],entry[1],entry[1],"COUNT",1)
+  if #rows==0 then return redis.error_reply("SHARED_PENDING_BODY_MISSING") end
+  local values=rows[1][2]
+  for i=1,#values,2 do if values[i]=="ordering_key" then ordering=values[i+1];break end end
+ end
+ idx=idx+1;out[idx]=entry[1]
+ idx=idx+1;out[idx]=ordering
+end
+return out
+`
+
+// redisSharedPendingOrderingWithOwnerFlatScript 返回扁平字符串数组 [next, id, ordering, owner, idleMs, ...]，仅在 CORE_MQ_SHARED_STEAL_IDLE_MS > 0 时启用。
+const redisSharedPendingOrderingWithOwnerFlatScript = `
+if redis.call("GET",KEYS[2])~=ARGV[4] then return redis.error_reply("SHARED_GROUP_MODE_LOST") end
+local start="-"
+if ARGV[2]~="0-0" then start="("..ARGV[2] end
+local pending=redis.call("XPENDING",KEYS[1],ARGV[1],start,"+",ARGV[3])
+local next="0-0"
+if #pending==tonumber(ARGV[3]) then next=pending[#pending][1] end
+local skip={};local skipCount=tonumber(ARGV[5]) or 0
+for i=1,skipCount do skip[ARGV[5+i]]=true end
+local out={next};local idx=1
+for _,entry in ipairs(pending) do
+ local ordering=""
+ if not skip[entry[1]] then
+  local rows=redis.call("XRANGE",KEYS[1],entry[1],entry[1],"COUNT",1)
+  if #rows==0 then return redis.error_reply("SHARED_PENDING_BODY_MISSING") end
+  local values=rows[1][2]
+  for i=1,#values,2 do if values[i]=="ordering_key" then ordering=values[i+1];break end end
+ end
+ idx=idx+1;out[idx]=entry[1]
+ idx=idx+1;out[idx]=ordering
+ idx=idx+1;out[idx]=entry[2]
+ idx=idx+1;out[idx]=tostring(entry[3])
+end
+return out
+`
+
+type redisPendingHintRow struct {
+	id       string
+	ordering string
+	owner    string
+	idleRaw  string
+}
+
+func parseRedisPendingHintRows(raw []string, includeOwner bool) ([]redisPendingHintRow, string, error) {
+	if len(raw) == 0 {
+		return nil, "0-0", errors.New("redis-stream: empty flat pending hint response")
+	}
+	next := raw[0]
+	if next == "" {
+		next = "0-0"
+	}
+	stride := 2
+	if includeOwner {
+		stride = 4
+	}
+	rest := raw[1:]
+	if len(rest)%stride != 0 {
+		return nil, "0-0", errors.New("redis-stream: malformed flat pending hint response")
+	}
+	rows := make([]redisPendingHintRow, len(rest)/stride)
+	for i := 0; i < len(rows); i++ {
+		base := i * stride
+		row := redisPendingHintRow{
+			id:       rest[base],
+			ordering: rest[base+1],
+		}
+		if includeOwner {
+			row.owner = rest[base+2]
+			row.idleRaw = rest[base+3]
+		}
+		rows[i] = row
+	}
+	return rows, next, nil
+}
+
 func redisPendingHint(row redis.XMessage) bool {
 	_, body := row.Values["data"]
 	return !body && row.Values["__core_pending_hint"] == "1"

@@ -121,3 +121,47 @@ func TestBadgerTuningOptionsGuardBlockCachePanicAndApplyFields(t *testing.T) {
 	bad.IndexCacheSize = -1
 	require.ErrorContains(t, bad.Validate(), "index_cache_size")
 }
+
+func TestBadgerDefaultBlockCacheEnvCap(t *testing.T) {
+	t.Setenv("CORE_BADGER_DEFAULT_BLOCK_CACHE_MIB", "16")
+
+	// Default compressed DB gets 16 MiB cap instead of Badger's 256 MiB default.
+	cfg := DefaultProductionConfig(t.TempDir())
+	cfg.EnableLogger = false
+	cfg.SyncWrites = false
+	db, err := NewBadgerDBWithConfig[compressionTestItem](cfg)
+	require.NoError(t, err)
+	require.Equal(t, int64(16<<20), db.db.Opts().BlockCacheSize)
+	require.NoError(t, db.Close())
+
+	// Explicit BlockCacheSize takes precedence over CORE_BADGER_DEFAULT_BLOCK_CACHE_MIB.
+	explicit := DefaultProductionConfig(t.TempDir())
+	explicit.EnableLogger = false
+	explicit.SyncWrites = false
+	explicit.BlockCacheSize = 32 << 20
+	dbExplicit, err := NewBadgerDBWithConfig[compressionTestItem](explicit)
+	require.NoError(t, err)
+	require.Equal(t, int64(32<<20), dbExplicit.db.Opts().BlockCacheSize)
+	require.NoError(t, dbExplicit.Close())
+
+	// Explicit DisableBlockCache + DisableCompression still yields 0.
+	disabled := DefaultProductionConfig(t.TempDir())
+	disabled.EnableLogger = false
+	disabled.SyncWrites = false
+	disabled.DisableCompression = true
+	disabled.DisableBlockCache = true
+	dbDisabled, err := NewBadgerDBWithConfig[compressionTestItem](disabled)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), dbDisabled.db.Opts().BlockCacheSize)
+	require.NoError(t, dbDisabled.Close())
+
+	// Out-of-range values are ignored cleanly without panic.
+	t.Setenv("CORE_BADGER_DEFAULT_BLOCK_CACHE_MIB", "0")
+	ignored := DefaultProductionConfig(t.TempDir())
+	ignored.EnableLogger = false
+	ignored.SyncWrites = false
+	dbIgnored, err := NewBadgerDBWithConfig[compressionTestItem](ignored)
+	require.NoError(t, err)
+	require.Greater(t, dbIgnored.db.Opts().BlockCacheSize, int64(16<<20))
+	require.NoError(t, dbIgnored.Close())
+}

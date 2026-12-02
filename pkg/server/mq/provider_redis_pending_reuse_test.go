@@ -57,7 +57,11 @@ func (h *pendingBodyReadHook) observeCommand(cmd redis.Cmder, err error) {
 	if err != nil && strings.Contains(err.Error(), "SHARED_PENDING_BODY_MISSING") {
 		h.missing.Add(1)
 	}
-	if c, ok := cmd.(*redis.XAutoClaimCmd); ok && err == nil {
+	if err != nil {
+		return
+	}
+	switch c := cmd.(type) {
+	case *redis.XAutoClaimCmd:
 		messages, _, e := c.Result()
 		if e == nil {
 			h.reads.Add(1)
@@ -68,6 +72,18 @@ func (h *pendingBodyReadHook) observeCommand(cmd redis.Cmder, err error) {
 				}
 			}
 			h.mu.Unlock()
+		}
+	case *redis.StringSliceCmd:
+		a := cmd.Args()
+		if len(a) <= 1 {
+			return
+		}
+		switch fmt.Sprint(a[1]) {
+		case redisSharedPendingOrderingFlatScript, redisScriptSHA1(redisSharedPendingOrderingFlatScript),
+			redisSharedPendingOrderingWithOwnerFlatScript, redisScriptSHA1(redisSharedPendingOrderingWithOwnerFlatScript):
+			if _, e := c.Result(); e == nil {
+				h.reads.Add(1)
+			}
 		}
 	}
 }

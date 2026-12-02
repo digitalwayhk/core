@@ -295,6 +295,176 @@ func (r *RedisStreamProvider) claimReliableKeyedPageModeWithOwner(ctx context.Co
 	return r.evalXAutoClaimScript(ctx, script, 2, keysAndArgs...)
 }
 
+func (r *RedisStreamProvider) claimReliableKeyedHintPage(ctx context.Context, key, subject string, options ReliableSubscribeOptions, cursor string, count int64, skipped []string, includeOwner bool) ([]redisPendingHintRow, string, error) {
+	script := redisSharedPendingOrderingFlatScript
+	if includeOwner {
+		script = redisSharedPendingOrderingWithOwnerFlatScript
+	}
+	args := make([]interface{}, 0, 5+len(skipped))
+	args = append(args, options.Group, cursor, count, redisSharedMarker(options), len(skipped))
+	for _, id := range skipped {
+		args = append(args, id)
+	}
+	keysAndArgs := append([]interface{}{key, r.ownerLockKey(subject, options.Group)}, args...)
+	raw, err := r.evalStringSliceScript(ctx, script, 2, keysAndArgs...)
+	if err != nil {
+		return nil, "0-0", err
+	}
+	return parseRedisPendingHintRows(raw, includeOwner)
+}
+
+func (r *RedisStreamProvider) resolveReliableKeyedHintRows(
+	ctx context.Context,
+	key string,
+	options ReliableSubscribeOptions,
+	cursor, next string,
+	hintRows []redisPendingHintRow,
+	known map[string]string,
+	knownCap int64,
+	tasks map[string]*redisKeyedTask,
+	prefetchedBodies map[string]redis.XMessage,
+	deletePrefetchedBody func(string),
+	readTimes map[string]time.Time,
+	sharedStealIdleMs int64,
+	prefetchBodyCache bool,
+) ([]redis.XMessage, map[string]*reliableKeyedBatchTails, int64, error) {
+	seen := make(map[string]bool, len(hintRows))
+	for _, row := range hintRows {
+		seen[row.id] = true
+	}
+	cursorParsed := parseStreamIDMaybe(cursor)
+	hasUpperBound := next != "0-0"
+	nextParsed := parseStreamIDMaybe(next)
+	inScannedWindow := func(id string) bool {
+		if seen[id] {
+			return false
+		}
+		m, seq, parseErr := parseStreamID(id)
+		valid := parseErr == nil
+		if compareParsedStreamID(id, valid, m, seq, cursorParsed) <= 0 {
+			return false
+		}
+		return !hasUpperBound || compareParsedStreamID(id, valid, m, seq, nextParsed) <= 0
+	}
+	for id := range known {
+		if inScannedWindow(id) {
+			delete(known, id)
+			deletePrefetchedBody(id)
+		}
+	}
+	if prefetchBodyCache {
+		for id := range prefetchedBodies {
+			if inScannedWindow(id) {
+				deletePrefetchedBody(id)
+			}
+		}
+	}
+
+	var candidateTails map[string]*reliableKeyedBatchTails
+	if options.batchLimit > 0 {
+		for id := range readTimes {
+			if inScannedWindow(id) {
+				delete(readTimes, id)
+			}
+		}
+		if options.batchLimit > 1 {
+			candidateTails = make(map[string]*reliableKeyedBatchTails)
+		}
+	}
+
+	candidate := make(map[string]bool)
+	skippedOrdering := make(map[string]bool)
+	tailHasHint := make(map[string]bool)
+	readyRows := make([]redis.XMessage, 0, len(hintRows))
+	var hintIDs []string
+	hintOrdering := make(map[string]string)
+	var hintPositions []int
+	for _, hrow := range hintRows {
+		ordering := known[hrow.id]
+		if ordering == "" {
+			ordering = hrow.ordering
+		}
+		hintOrdering[hrow.id] = ordering
+		if ordering == "" {
+			return readyRows, candidateTails, 0, errors.New("redis-stream: pending hint identity missing")
+		}
+		if int64(len(known)) < knownCap && len(ordering) <= redisPendingHintMaxKeyBytes {
+			known[hrow.id] = ordering
+		}
+		if tasks[ordering] != nil {
+			continue
+		}
+		if candidate[ordering] {
+			if skippedOrdering[ordering] {
+				continue
+			}
+			if candidateTails != nil {
+				entry := candidateTails[ordering]
+				if entry == nil {
+					entry = &reliableKeyedBatchTails{}
+					candidateTails[ordering] = entry
+				}
+				if 1+len(entry.ids) < options.batchLimit {
+					entry.ids = append(entry.ids, hrow.id)
+					if prefetchBodyCache {
+						if cached, ok := prefetchedBodies[hrow.id]; ok && string(redisMessageData(cached.Values["ordering_key"])) == ordering {
+							if !tailHasHint[ordering] {
+								entry.data = append(entry.data, redisMessageData(cached.Values["data"]))
+							}
+						} else {
+							tailHasHint[ordering] = true
+							entry.data = nil
+						}
+					} else {
+						tailHasHint[ordering] = true
+						entry.data = nil
+					}
+				}
+			}
+			continue
+		}
+		if sharedStealIdleMs > 0 {
+			idleMs, idleErr := strconv.ParseInt(hrow.idleRaw, 10, 64)
+			if hrow.owner != "" && hrow.owner != options.Consumer && idleErr == nil && idleMs >= 0 && idleMs < sharedStealIdleMs {
+				candidate[ordering] = true
+				skippedOrdering[ordering] = true
+				continue
+			}
+		}
+		var readyRow redis.XMessage
+		if prefetchBodyCache {
+			if cached, ok := prefetchedBodies[hrow.id]; ok && string(redisMessageData(cached.Values["ordering_key"])) == ordering {
+				readyRow = cached
+			} else {
+				readyRow = redis.XMessage{ID: hrow.id}
+				hintIDs = append(hintIDs, hrow.id)
+				hintPositions = append(hintPositions, len(readyRows))
+			}
+		} else {
+			readyRow = redis.XMessage{ID: hrow.id}
+			hintIDs = append(hintIDs, hrow.id)
+			hintPositions = append(hintPositions, len(readyRows))
+		}
+		candidate[ordering] = true
+		readyRows = append(readyRows, readyRow)
+	}
+	var bodies int64
+	if len(hintIDs) > 0 {
+		restored, err := r.pendingBodies(ctx, key, hintIDs)
+		bodies = int64(len(restored))
+		if err != nil {
+			return readyRows, candidateTails, bodies, err
+		}
+		for i, row := range restored {
+			if string(redisMessageData(row.Values["ordering_key"])) != hintOrdering[row.ID] {
+				return readyRows, candidateTails, bodies, errors.New("redis-stream: pending identity changed")
+			}
+			readyRows[hintPositions[i]] = row
+		}
+	}
+	return readyRows, candidateTails, bodies, nil
+}
+
 func (r *RedisStreamProvider) readReliableKeyed(ctx context.Context, key, subject string, options ReliableSubscribeOptions, count int64) ([]redis.XStream, error) {
 	script := redisKeyedReadScript
 	args := []interface{}{options.Group, options.Consumer, count}
@@ -612,7 +782,20 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 					skipped = append(skipped, id)
 				}
 			}
-			pending, next, err := r.claimReliableKeyedPageModeWithOwner(ctx, key, subject, options, cursor, window, skipped, options.SharedKeys, true, sharedStealIdleMs > 0)
+			var (
+				pending        []redis.XMessage
+				candidateTails map[string]*reliableKeyedBatchTails
+				next           string
+				bodies         int64
+				err            error
+				hintRows       []redisPendingHintRow
+			)
+			useFlatHints := options.SharedKeys && options.scopeMarker == ""
+			if useFlatHints {
+				hintRows, next, err = r.claimReliableKeyedHintPage(ctx, key, subject, options, cursor, window, skipped, sharedStealIdleMs > 0)
+			} else {
+				pending, next, err = r.claimReliableKeyedPageModeWithOwner(ctx, key, subject, options, cursor, window, skipped, options.SharedKeys, true, sharedStealIdleMs > 0)
+			}
 			readAt := time.Now()
 			if err != nil {
 				if !options.SharedKeys && isReliableOwnerLostErr(err) {
@@ -629,14 +812,19 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 				}
 				continue
 			}
-			bodies := int64(0)
-			for _, row := range pending {
-				if !redisPendingHint(row) {
-					bodies++
+			if useFlatHints {
+				pending, candidateTails, bodies, err = r.resolveReliableKeyedHintRows(
+					ctx, key, options, cursor, next, hintRows,
+					known, knownCap, tasks, prefetchedBodies, deletePrefetchedBody,
+					readTimes, sharedStealIdleMs, prefetchBodyCache,
+				)
+			} else {
+				for _, row := range pending {
+					if !redisPendingHint(row) {
+						bodies++
+					}
 				}
-			}
-			var candidateTails map[string]*reliableKeyedBatchTails
-			if options.SharedKeys {
+				if options.SharedKeys {
 				seen := make(map[string]bool, len(pending))
 				for _, row := range pending {
 					seen[row.ID] = true
@@ -779,6 +967,7 @@ func (r *RedisStreamProvider) runReliableKeyedOwner(
 					}
 				}
 				pending = readyRows
+			}
 			}
 				metrics.reclaimRead.Add(bodies)
 				if err != nil {

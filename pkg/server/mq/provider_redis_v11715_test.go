@@ -30,9 +30,11 @@ func (h *v11715OrderingScriptHook) classify(cmd redis.Cmder) {
 	}
 	s := fmt.Sprint(a[1])
 	switch s {
-	case redisSharedPendingOrderingScript, redisScriptSHA1(redisSharedPendingOrderingScript):
+	case redisSharedPendingOrderingScript, redisScriptSHA1(redisSharedPendingOrderingScript),
+		redisSharedPendingOrderingFlatScript, redisScriptSHA1(redisSharedPendingOrderingFlatScript):
 		h.slimCalls.Add(1)
-	case redisSharedPendingOrderingWithOwnerScript, redisScriptSHA1(redisSharedPendingOrderingWithOwnerScript):
+	case redisSharedPendingOrderingWithOwnerScript, redisScriptSHA1(redisSharedPendingOrderingWithOwnerScript),
+		redisSharedPendingOrderingWithOwnerFlatScript, redisScriptSHA1(redisSharedPendingOrderingWithOwnerFlatScript):
 		h.withOwnerCalls.Add(1)
 	}
 }
