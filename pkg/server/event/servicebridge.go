@@ -688,18 +688,151 @@ func (b *ServiceEventBridge) runObserver() {
 
 func (b *ServiceEventBridge) runControl(queue <-chan controlEvent) {
 	defer b.wg.Done()
+	const maxCoalesced = 128
+	jobs := make([]controlEvent, 0, maxCoalesced)
 	for {
 		select {
 		case <-b.ctx.Done():
 			return
-		case job := <-queue:
-			err := b.deliver(job.ctx, job.request)
-			if err != nil {
-				b.publishFailures.Add(1)
+		case first := <-queue:
+			jobs = jobs[:0]
+			jobs = append(jobs, first)
+		drain:
+			for len(jobs) < maxCoalesced {
+				select {
+				case next := <-queue:
+					jobs = append(jobs, next)
+				default:
+					break drain
+				}
 			}
-			job.result <- err
+			if len(jobs) == 1 {
+				err := b.deliver(jobs[0].ctx, jobs[0].request)
+				if err != nil {
+					b.publishFailures.Add(1)
+				}
+				jobs[0].result <- err
+				continue
+			}
+			reqs := make([]PublishRequest, len(jobs))
+			for i := range jobs {
+				reqs[i] = jobs[i].request
+			}
+			errs := b.deliverBatchControl(jobs)
+			for i := range jobs {
+				if errs[i] != nil {
+					b.publishFailures.Add(1)
+				}
+				jobs[i].result <- errs[i]
+			}
 		}
 	}
+}
+
+func (b *ServiceEventBridge) deliverBatchControl(jobs []controlEvent) []error {
+	errs := make([]error, len(jobs))
+	extIndices := make([]int, 0, len(jobs))
+	extReqs := make([]PublishRequest, 0, len(jobs))
+	var batchCtx context.Context
+	for i, job := range jobs {
+		ctx := job.ctx
+		if ctx == nil {
+			ctx = b.ctx
+		}
+		if err := ctx.Err(); err != nil {
+			errs[i] = err
+			continue
+		}
+		prepared, err := b.prepareOutboxPublish(ctx, job.request)
+		if err != nil {
+			errs[i] = err
+			continue
+		}
+		if prepared.External {
+			if batchCtx == nil {
+				batchCtx = ctx
+			}
+			extIndices = append(extIndices, i)
+			extReqs = append(extReqs, prepared)
+		}
+	}
+	if len(extReqs) == 0 {
+		return errs
+	}
+	if batchCtx == nil {
+		batchCtx = context.Background()
+	}
+	batchErrs := b.publishExternalBatch(batchCtx, extReqs)
+	for k, origIdx := range extIndices {
+		if k < len(batchErrs) {
+			errs[origIdx] = batchErrs[k]
+		} else {
+			errs[origIdx] = ErrExternalProviderUnavailable
+		}
+	}
+	return errs
+}
+
+// PublishBatch 直接将一批事件（本地同步订阅 + 外部 Redpanda/MQ 批量发送）持久化发布，
+// 返回与 requests 等长的逐条错误切片。
+func (b *ServiceEventBridge) PublishBatch(ctx context.Context, requests []PublishRequest) []error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	errs := make([]error, len(requests))
+	if len(requests) == 0 {
+		return errs
+	}
+	if b == nil || b.closed.Load() {
+		for i := range errs {
+			errs[i] = ErrServiceEventBridgeClosed
+		}
+		return errs
+	}
+	extIndices := make([]int, 0, len(requests))
+	extReqs := make([]PublishRequest, 0, len(requests))
+	for i, req := range requests {
+		if req.Class != ObserverDelivery && req.Class != ControlDelivery {
+			errs[i] = ErrInvalidPublishRequest
+			continue
+		}
+		if req.Envelope == nil || req.Envelope.Type == "" {
+			errs[i] = ErrInvalidPublishRequest
+			continue
+		}
+		if req.Class == ObserverDelivery {
+			if !req.External && b.stream.SubscriberCount(req.Envelope.Type) == 0 {
+				continue
+			}
+			select {
+			case b.observerQueue <- req:
+			default:
+				b.dropped.Add(1)
+			}
+			continue
+		}
+		prepared, err := b.prepareOutboxPublish(ctx, req)
+		if err != nil {
+			errs[i] = err
+			continue
+		}
+		if prepared.External {
+			extIndices = append(extIndices, i)
+			extReqs = append(extReqs, prepared)
+		}
+	}
+	if len(extReqs) == 0 {
+		return errs
+	}
+	batchErrs := b.publishExternalBatch(ctx, extReqs)
+	for k, origIdx := range extIndices {
+		if k < len(batchErrs) {
+			errs[origIdx] = batchErrs[k]
+		} else {
+			errs[origIdx] = ErrExternalProviderUnavailable
+		}
+	}
+	return errs
 }
 
 func (b *ServiceEventBridge) deliver(ctx context.Context, request PublishRequest) error {

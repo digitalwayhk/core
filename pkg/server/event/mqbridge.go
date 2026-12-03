@@ -2,11 +2,11 @@ package event
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"sync/atomic"
 	"time"
 
+	corejson "github.com/digitalwayhk/core/pkg/json"
 	"github.com/digitalwayhk/core/pkg/server/mq"
 )
 
@@ -150,7 +150,7 @@ func (b *MQBridge) buildMQItem(subject string, env *Envelope) (mq.BatchPublishIt
 	if b.requireOrderedReliable.Load() && env.ShardKey == "" {
 		return mq.BatchPublishItem{}, ErrOrderingKeyRequired
 	}
-	data, err := json.Marshal(env)
+	data, err := corejson.Marshal(env)
 	if err != nil {
 		return mq.BatchPublishItem{}, err
 	}
@@ -175,7 +175,7 @@ func (b *MQBridge) buildMQItem(subject string, env *Envelope) (mq.BatchPublishIt
 func (b *MQBridge) Subscribe(ctx context.Context, subject string) (cancel func(), err error) {
 	return b.manager.Subscribe(ctx, subject, func(msg *mq.Message) {
 		env := &Envelope{}
-		if jsonErr := json.Unmarshal(msg.Data, env); jsonErr != nil {
+		if jsonErr := corejson.Unmarshal(msg.Data, env); jsonErr != nil {
 			return
 		}
 		_ = b.stream.Publish(ctx, env)
@@ -201,7 +201,7 @@ func (b *MQBridge) SubscribeReliableWithOptions(
 		Group: subscriberID, KeyConcurrency: options.KeyConcurrency, SharedKeys: options.SharedKeys, Count: options.Prefetch,
 	}, func(msg *mq.Message) error {
 		env := &Envelope{}
-		if err := json.Unmarshal(msg.Data, env); err != nil {
+		if err := corejson.Unmarshal(msg.Data, env); err != nil {
 			return err
 		}
 		return b.stream.publishBrokerControl(ctx, env, subject, subscriberID)

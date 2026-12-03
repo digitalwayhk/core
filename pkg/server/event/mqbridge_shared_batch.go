@@ -3,7 +3,8 @@ package event
 
 import (
 	"context"
-	"encoding/json"
+
+	corejson "github.com/digitalwayhk/core/pkg/json"
 	"github.com/digitalwayhk/core/pkg/server/mq"
 )
 
@@ -25,7 +26,7 @@ func (b *MQBridge) SubscribeSharedKeyBatchReliable(ctx context.Context, subject,
 				return mq.ErrSharedKeyBatchOptions
 			}
 			env := new(Envelope)
-			if err := json.Unmarshal(message.Data, env); err != nil {
+			if err := corejson.Unmarshal(message.Data, env); err != nil {
 				return err
 			}
 			if env.ID == "" || env.Subject != subject {

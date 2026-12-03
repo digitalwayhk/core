@@ -578,7 +578,7 @@ func isDurationKey(k string) bool {
 		"HeartbeatInterval", "HeartbeatTimeout", "SuspectTimeout",
 		"InstanceReuseCooldown", "TTL",
 		"RetryDelay", "InitialDelay", "MaxDelay",
-		"DualWriteDuration",
+		"DualWriteDuration", "ProducerLinger",
 		"QueryTimeout", "CacheTTL":
 		return true
 	}

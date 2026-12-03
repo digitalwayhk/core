@@ -280,7 +280,7 @@ func (m *SharedBadgerManager) runGC() {
 			// 🆕 记录 GC 前的数据库大小
 			lsmBefore, vlogBefore := m.db.Size()
 
-			const maxGCRounds = 10
+			const maxGCRounds = 16
 			var reclaimed int
 
 			for i := 0; i < maxGCRounds; i++ {

@@ -89,7 +89,7 @@ func DefaultProductionConfig(path string) BadgerDBConfig {
 		SyncWrites:         true,
 		DetectConflicts:    true,
 		NumCompactors:      2,
-		ValueLogFileSize:   1 << 20,  // 1MB：BadgerDB 最小值，防止单文件过大
+		ValueLogFileSize:   64 << 20, // 64MB：避免 1MB 小文件频密旋转和 VLog GC 饥饿
 		MemTableSize:       16 << 20, // 16MB：减小 flush 批次，降低 CPU 峰值
 		NumLevelZeroTables: 4,
 		NumLevelZeroStall:  8,
@@ -111,7 +111,7 @@ func DefaultProductionConfig(path string) BadgerDBConfig {
 		SizeThreshold:   1 << 30, // 1GB
 
 		// GC 配置
-		GCInterval:     5 * time.Minute,
+		GCInterval:     20 * time.Second,
 		GCDiscardRatio: 0.5,
 
 		// 磁盘同步配置

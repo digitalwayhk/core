@@ -68,6 +68,14 @@ func Open(ctx context.Context, cfg config.MQConfig, service, kind string) (Trans
 			return nil, errors.New("internal notification prefix too long")
 		}
 		return openNATS(ctx, cfg.NATSJetStream, channelName(cfg, service, kind))
+	case "kafka", "redpanda":
+		if len(cfg.Kafka.Brokers) == 0 {
+			return nil, errors.New("internal notification kafka brokers required")
+		}
+		if len(cfg.Kafka.Prefix) > 256 {
+			return nil, errors.New("internal notification prefix too long")
+		}
+		return openKafka(ctx, cfg.Kafka, channelName(cfg, service, kind))
 	default:
 		return nil, fmt.Errorf("internal notification provider %q is unsupported", cfg.Provider)
 	}
@@ -76,7 +84,8 @@ func Open(ctx context.Context, cfg config.MQConfig, service, kind string) (Trans
 func channelName(cfg config.MQConfig, service, kind string) string {
 	prefix := cfg.NATSJetStream.StreamPrefix
 	db := "nats"
-	if cfg.Provider == "redis-stream" {
+	switch cfg.Provider {
+	case "redis-stream":
 		if homeCfg, err := cfg.RedisStream.ResolveHomeShardConfig(); err == nil {
 			prefix = homeCfg.Prefix
 			db = "db" + strconv.Itoa(homeCfg.DB)
@@ -84,6 +93,9 @@ func channelName(cfg config.MQConfig, service, kind string) string {
 			prefix = cfg.RedisStream.Prefix
 			db = "db" + strconv.Itoa(cfg.RedisStream.DB)
 		}
+	case "kafka", "redpanda":
+		prefix = cfg.Kafka.Prefix
+		db = "kafka"
 	}
 	// 编码防止分隔符/通配符注入；Redis Pub/Sub 本身不按 DB 隔离。
 	return "_core.notify.v1." + hex.EncodeToString([]byte(prefix)) + "." + db + "." + hex.EncodeToString([]byte(service)) + "." + kind

@@ -264,9 +264,16 @@
 | `ServerConfig.MQ.NATSJetStream.URL` | supported | NATS JetStream provider | NATS 连接构造消费 |
 | `ServerConfig.MQ.NATSJetStream.StreamPrefix` | supported | NATS JetStream provider | stream/subject 命名消费 |
 | `ServerConfig.MQ.NATSJetStream.DurablePrefix` | supported | NATS JetStream provider | durable consumer 命名消费 |
-| `ServerConfig.MQ.Kafka` | rejected | MQ factory | 未注册同名自定义 factory 时返回 not implemented |
-| `ServerConfig.MQ.Kafka.Brokers` | rejected | MQ factory | 内建 Kafka provider 未实现，启用时拒绝 |
-| `ServerConfig.MQ.Kafka.Prefix` | rejected | MQ factory | 内建 Kafka provider 未实现，启用时拒绝 |
+| `ServerConfig.MQ.Kafka` | supported | Kafka/Redpanda provider | factory 透传连接参数并由 MQManager 关闭（支持 kafka/redpanda） |
+| `ServerConfig.MQ.Kafka.Brokers` | supported | Kafka/Redpanda provider | 种子节点列表，Mode=on 时校验非空并连接 |
+| `ServerConfig.MQ.Kafka.Prefix` | supported | Kafka/Redpanda provider | Topic 命名前缀，默认 digitalway-core |
+| `ServerConfig.MQ.Kafka.DefaultPartitions` | supported | Kafka/Redpanda provider | 自动建 Topic 默认分区数（默认 24，负数拒绝） |
+| `ServerConfig.MQ.Kafka.ReplicationFactor` | supported | Kafka/Redpanda provider | 副本因子，0 按 min(3,len(brokers)) 自动推断 |
+| `ServerConfig.MQ.Kafka.ProducerLinger` | supported | Kafka/Redpanda provider | 生产者批量攒批延迟（默认 1ms） |
+| `ServerConfig.MQ.Kafka.MaxMessageBytes` | supported | Kafka/Redpanda provider | 单批最大字节数（默认 8MiB） |
+| `ServerConfig.MQ.Kafka.FetchMaxBytes` | supported | Kafka/Redpanda provider | 消费者单次拉取最大字节数（默认 16MiB） |
+| `ServerConfig.MQ.Kafka.OwnershipRedisAddr` | supported | Kafka/Redpanda ownership | 持续归属租约 Redis 地址（未填自动继承 Cluster.Providers.Redis） |
+| `ServerConfig.MQ.Kafka.OwnershipRedisDB` | supported | Kafka/Redpanda ownership | 持续归属租约 Redis DB |
 | `ServerConfig.MQ.RabbitMQ` | rejected | MQ factory | 未注册同名自定义 factory 时返回 not implemented |
 | `ServerConfig.MQ.RabbitMQ.URL` | rejected | MQ factory | 内建 RabbitMQ provider 未实现，启用时拒绝 |
 | `ServerConfig.MQ.RabbitMQ.Exchange` | rejected | MQ factory | 内建 RabbitMQ provider 未实现，启用时拒绝 |

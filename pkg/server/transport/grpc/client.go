@@ -2,7 +2,6 @@ package grpc
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -19,6 +18,7 @@ import (
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 
+	corejson "github.com/digitalwayhk/core/pkg/json"
 	"github.com/digitalwayhk/core/pkg/server/config"
 	pb "github.com/digitalwayhk/core/pkg/server/transport/grpc/proto"
 	coretypes "github.com/digitalwayhk/core/pkg/server/types"
@@ -401,7 +401,7 @@ func payloadToPB(p *coretypes.PayLoad) (*pb.PayloadRequest, error) {
 	data := p.Data
 	if len(data) == 0 && p.Instance != nil {
 		var err error
-		data, err = json.Marshal(p.Instance)
+		data, err = corejson.Marshal(p.Instance)
 		if err != nil {
 			return nil, fmt.Errorf("grpc: encode payload instance: %w", err)
 		}

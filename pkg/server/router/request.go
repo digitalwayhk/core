@@ -2,13 +2,13 @@ package router
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"time"
 
+	corejson "github.com/digitalwayhk/core/pkg/json"
 	"github.com/digitalwayhk/core/pkg/server/safe"
 	"github.com/digitalwayhk/core/pkg/server/types"
 	"github.com/digitalwayhk/core/pkg/utils"
@@ -241,10 +241,7 @@ func (own *Request) Bind(v interface{}) error {
 		return nil
 	}
 	reader := io.LimitReader(r.Body, maxBodyLen)
-	var buf strings.Builder
-	teeReader := io.TeeReader(reader, &buf)
-	decoder := json.NewDecoder(teeReader)
-	return decoder.Decode(v)
+	return corejson.UnmarshalRead(reader, v)
 }
 func (own *Request) GoZeroBind(v interface{}) error {
 	return httpx.ParseJsonBody(own.http, v)

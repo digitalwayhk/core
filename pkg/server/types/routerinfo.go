@@ -2,7 +2,7 @@ package types
 
 import (
 	"context"
-	"encoding/json"
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	corejson "github.com/digitalwayhk/core/pkg/json"
 	"github.com/digitalwayhk/core/pkg/server/config"
 	"github.com/digitalwayhk/core/pkg/utils"
 
@@ -210,23 +211,33 @@ func (own *RouterInfo) New() IRouter {
 }
 func (own *RouterInfo) ParseNew(instance interface{}) (IRouter, error) {
 	item := own.New()
-	value, err := json.Marshal(instance)
+	var err error
+	switch raw := instance.(type) {
+	case stdjson.RawMessage:
+		err = corejson.Unmarshal(raw, item)
+	case *stdjson.RawMessage:
+		if raw != nil {
+			err = corejson.Unmarshal(*raw, item)
+		}
+	case []byte:
+		err = corejson.Unmarshal(raw, item)
+	default:
+		var value []byte
+		value, err = corejson.Marshal(instance)
+		if err == nil {
+			err = corejson.Unmarshal(value, item)
+		}
+	}
 	if err != nil {
 		logx.Error(err)
 		own.putRouter(item)
 		return nil, err
 	}
-	err = json.Unmarshal(value, item)
-	if err != nil {
-		logx.Error(err)
-		own.putRouter(item)
-		return nil, err
-	}
-	return item, err
+	return item, nil
 }
 func (own *RouterInfo) JsonNew(txt string) (IRouter, error) {
 	item := own.New()
-	err := json.Unmarshal(utils.String2Bytes(txt), item)
+	err := corejson.Unmarshal(utils.String2Bytes(txt), item)
 	if err != nil {
 		logx.Error(err)
 		own.putRouter(item)
@@ -247,12 +258,24 @@ func (own *RouterInfo) ParseSubscription(instance interface{}) (IRouter, error) 
 	if item == nil {
 		return nil, errors.New("create websocket subscription router failed")
 	}
-	value, err := json.Marshal(instance)
-	if err != nil {
-		own.releaseSubscription(item)
-		return nil, err
+	var err error
+	switch raw := instance.(type) {
+	case stdjson.RawMessage:
+		err = corejson.Unmarshal(raw, item)
+	case *stdjson.RawMessage:
+		if raw != nil {
+			err = corejson.Unmarshal(*raw, item)
+		}
+	case []byte:
+		err = corejson.Unmarshal(raw, item)
+	default:
+		var value []byte
+		value, err = corejson.Marshal(instance)
+		if err == nil {
+			err = corejson.Unmarshal(value, item)
+		}
 	}
-	if err := json.Unmarshal(value, item); err != nil {
+	if err != nil {
 		own.releaseSubscription(item)
 		return nil, err
 	}

@@ -6,13 +6,18 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/digitalwayhk/core/pkg/server/observability"
-	"github.com/felixge/httpsnoop"
 	"github.com/zeromicro/go-zero/core/logx"
 	zerorest "github.com/zeromicro/go-zero/rest"
 )
+
+func httpAccessLogErrorsOnly() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("CORE_HTTP_ACCESS_LOG_ERRORS_ONLY")), "true")
+}
 
 // secureRESTLogConfiguration 复制 REST 配置并关闭会在 500 响应时 dump 请求的 go-zero 原生日志。
 // 返回值 enabled 表示调用方原本启用了访问日志，应改挂 safeHTTPAccessLog。
@@ -28,8 +33,12 @@ func safeHTTPAccessLog(service string, next http.Handler) http.Handler {
 	if next == nil {
 		next = http.NotFoundHandler()
 	}
+	errorsOnly := httpAccessLogErrorsOnly()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		metrics := captureSafeHTTPMetrics(next, w, r)
+		if errorsOnly && metrics.code < http.StatusBadRequest {
+			return
+		}
 		fields := []logx.LogField{
 			logx.Field("service", service),
 			logx.Field("method", r.Method),
@@ -70,52 +79,78 @@ type safeHTTPMetrics struct {
 	written  int64
 }
 
-// captureSafeHTTPMetrics 保留底层 ResponseWriter 的可选接口，并把成功 Hijack 视为协议切换。
-func captureSafeHTTPMetrics(next http.Handler, w http.ResponseWriter, r *http.Request) safeHTTPMetrics {
-	metrics := safeHTTPMetrics{code: http.StatusOK}
-	headerWritten := false
-	started := time.Now()
-	markHeader := func(code int) {
-		if headerWritten || (code >= 100 && code < 200 && code != http.StatusSwitchingProtocols) {
-			return
-		}
-		metrics.code = code
-		headerWritten = true
+type safeResponseMetricsWriter struct {
+	http.ResponseWriter
+	code          int
+	written       int64
+	headerWritten bool
+}
+
+func (w *safeResponseMetricsWriter) markHeader(code int) {
+	if w.headerWritten || (code >= 100 && code < 200 && code != http.StatusSwitchingProtocols) {
+		return
 	}
-	wrapped := httpsnoop.Wrap(w, httpsnoop.Hooks{
-		WriteHeader: func(writeHeader httpsnoop.WriteHeaderFunc) httpsnoop.WriteHeaderFunc {
-			return func(code int) {
-				writeHeader(code)
-				markHeader(code)
-			}
-		},
-		Write: func(write httpsnoop.WriteFunc) httpsnoop.WriteFunc {
-			return func(data []byte) (int, error) {
-				written, err := write(data)
-				markHeader(http.StatusOK)
-				metrics.written += int64(written)
-				return written, err
-			}
-		},
-		ReadFrom: func(readFrom httpsnoop.ReadFromFunc) httpsnoop.ReadFromFunc {
-			return func(source io.Reader) (int64, error) {
-				written, err := readFrom(source)
-				markHeader(http.StatusOK)
-				metrics.written += written
-				return written, err
-			}
-		},
-		Hijack: func(hijack httpsnoop.HijackFunc) httpsnoop.HijackFunc {
-			return func() (net.Conn, *bufio.ReadWriter, error) {
-				connection, buffer, err := hijack()
-				if err == nil {
-					markHeader(http.StatusSwitchingProtocols)
-				}
-				return connection, buffer, err
-			}
-		},
-	})
+	w.code = code
+	w.headerWritten = true
+}
+
+func (w *safeResponseMetricsWriter) WriteHeader(code int) {
+	w.ResponseWriter.WriteHeader(code)
+	w.markHeader(code)
+}
+
+func (w *safeResponseMetricsWriter) Write(data []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(data)
+	w.markHeader(http.StatusOK)
+	w.written += int64(n)
+	return n, err
+}
+
+func (w *safeResponseMetricsWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *safeResponseMetricsWriter) Flush() {
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (w *safeResponseMetricsWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if hijacker, ok := w.ResponseWriter.(http.Hijacker); ok {
+		conn, buf, err := hijacker.Hijack()
+		if err == nil {
+			w.markHeader(http.StatusSwitchingProtocols)
+		}
+		return conn, buf, err
+	}
+	return nil, nil, http.ErrNotSupported
+}
+
+func (w *safeResponseMetricsWriter) ReadFrom(source io.Reader) (int64, error) {
+	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
+		n, err := rf.ReadFrom(source)
+		w.markHeader(http.StatusOK)
+		w.written += n
+		return n, err
+	}
+	n, err := io.Copy(w.ResponseWriter, source)
+	w.markHeader(http.StatusOK)
+	w.written += n
+	return n, err
+}
+
+// captureSafeHTTPMetrics 使用零反射包装保留底层 ResponseWriter 的可选接口，并把成功 Hijack 视为协议切换。
+func captureSafeHTTPMetrics(next http.Handler, w http.ResponseWriter, r *http.Request) safeHTTPMetrics {
+	started := time.Now()
+	wrapped := &safeResponseMetricsWriter{
+		ResponseWriter: w,
+		code:           http.StatusOK,
+	}
 	next.ServeHTTP(wrapped, r)
-	metrics.duration = time.Since(started)
-	return metrics
+	return safeHTTPMetrics{
+		code:     wrapped.code,
+		duration: time.Since(started),
+		written:  wrapped.written,
+	}
 }

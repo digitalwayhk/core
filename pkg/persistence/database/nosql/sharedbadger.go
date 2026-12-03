@@ -2088,13 +2088,48 @@ func (p *PrefixedBadgerDB[T]) confirmSyncSuccess(successKeys []string, snapshotT
 	if len(successKeys) == 0 {
 		return successKeys, nil
 	}
-	confirmedKeys, removedPending, err := p.batchConfirmSyncedStatus(successKeys, snapshotTimes, proofs...)
+	// 在获取 Badger 写锁前先判定 IsSyncAfterDelete 候选项，防止测试或业务钩子内重入存储写锁产生死锁。
+	directDeleteItems := make(map[string]*T)
+	if len(candidates) > 0 && !p.IsClosed() {
+		for _, candidate := range candidates {
+			if candidate.Key == "" || candidate.Item == nil {
+				continue
+			}
+			needDelete, handled := p.shouldSyncAfterDeleteCandidate(candidate)
+			if handled && needDelete {
+				directDeleteItems[candidate.Key] = candidate.Item
+			}
+		}
+	}
+	confirmedKeys, removedPending, deletedItems, err := p.batchConfirmSyncedStatusWithDirectDelete(successKeys, snapshotTimes, directDeleteItems, proofs...)
 	if err != nil {
 		logx.Errorf("更新同步状态失败（下次循环将重试这些记录）[prefix=%s]: %v", p.prefix, err)
 		return nil, err
 	}
 	p.incrementPendingCount(-removedPending)
-	p.scheduleSyncAfterDelete(p.collectConfirmedDeleteCandidates(candidates, confirmedKeys))
+	if len(deletedItems) > 0 {
+		p.syncMetricsMu.Lock()
+		p.syncMetrics.MetadataLocal.Attempts++
+		p.syncMetrics.MetadataLocal.Committed++
+		p.syncMetrics.MetadataLocal.Items += uint64(len(deletedItems))
+		if len(deletedItems) > p.syncMetrics.MetadataLocal.MaxItems {
+			p.syncMetrics.MetadataLocal.MaxItems = len(deletedItems)
+		}
+		p.syncMetricsMu.Unlock()
+		p.onSyncAfterDeleteMu.RLock()
+		fn := p.onSyncAfterDeleteFn
+		p.onSyncAfterDeleteMu.RUnlock()
+		if fn != nil {
+			func() {
+				defer func() {
+					if recovered := recover(); recovered != nil {
+						logx.Errorf("执行 OnSyncAfterDelete 回调发生恐慌 [model=%T]: %v", *new(T), recovered)
+					}
+				}()
+				fn(deletedItems)
+			}()
+		}
+	}
 	return confirmedKeys, nil
 }
 
@@ -3286,8 +3321,13 @@ func (p *PrefixedBadgerDB[T]) batchUpdateSyncedStatusKeys(keys []string, snapsho
 
 // batchConfirmSyncedStatus 分开返回幂等确认和实际移除的 pending；旧 ACK 不得重复扣减计数。
 func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatus(keys []string, snapshotTimes map[string]time.Time, proofs ...map[string]*syncQueueReadProof) ([]string, int, error) {
+	confirmedKeys, removedPending, _, err := p.batchConfirmSyncedStatusWithDirectDelete(keys, snapshotTimes, nil, proofs...)
+	return confirmedKeys, removedPending, err
+}
+
+func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDelete(keys []string, snapshotTimes map[string]time.Time, directDeleteItems map[string]*T, proofs ...map[string]*syncQueueReadProof) ([]string, int, []*T, error) {
 	if len(keys) == 0 {
-		return nil, 0, nil
+		return nil, 0, nil, nil
 	}
 	removeQueue := func(txn *badger.Txn, key string) (bool, error) {
 		queueKey := []byte(p.syncQueueKey(key))
@@ -3307,7 +3347,9 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatus(keys []string, snapshotTi
 	for attempt := 0; attempt < maxRetries; attempt++ {
 		confirmedKeys := make([]string, 0, len(keys))
 		removedPending := 0
+		var deletedItems []*T
 		err := p.updateWriteBehindTransaction(func(txn *badger.Txn) error {
+			deletedItems = deletedItems[:0]
 			// Badger事务内待写项的Version为readTs，不能将已改写的重复key误认原MVCC版本。
 			written := make(map[string]bool, len(keys))
 			for _, key := range keys {
@@ -3326,6 +3368,47 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatus(keys []string, snapshotTi
 						continue
 					}
 					logx.Errorf("获取key失败 [%s]: %v", key, err)
+					continue
+				}
+
+				if directItem := directDeleteItems[key]; directItem != nil {
+					proofMatched := false
+					var wrapper SyncQueueItem[T]
+					if err = item.Value(func(val []byte) error {
+						if len(proofs) > 0 && !written[key] {
+							if version, ok := snapshotTimes[key]; ok && proofs[0][key].matches(p.manager.db, key, item.Version(), version, val) {
+								proofMatched = true
+								return nil
+							}
+						}
+						return json.Unmarshal(val, &wrapper)
+					}); err != nil {
+						logx.Errorf("反序列化失败 [%s]: %v", key, err)
+						continue
+					}
+					if !proofMatched {
+						if wrapper.IsSynced || wrapper.HandedOff {
+							_ = txn.Delete([]byte(p.syncQueueKey(key)))
+							continue
+						}
+						if snapTime, ok := snapshotTimes[key]; ok && !wrapper.UpdatedAt.IsZero() && !wrapper.UpdatedAt.Equal(snapTime) {
+							logx.Infof(" CAS 不匹配，跳过立即删除 [%s]: 快照=%v, 当前=%v", key, snapTime, wrapper.UpdatedAt)
+							continue
+						}
+					}
+					if err := txn.Delete([]byte(key)); err != nil {
+						return err
+					}
+					written[key] = true
+					removed, err := removeQueue(txn, key)
+					if err != nil {
+						return err
+					}
+					if removed {
+						removedPending++
+					}
+					confirmedKeys = append(confirmedKeys, key)
+					deletedItems = append(deletedItems, directItem)
 					continue
 				}
 
@@ -3388,7 +3471,7 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatus(keys []string, snapshotTi
 		})
 
 		if err == nil {
-			return confirmedKeys, removedPending, nil
+			return confirmedKeys, removedPending, deletedItems, nil
 		}
 
 		// 并发冲突：重试
@@ -3398,9 +3481,9 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatus(keys []string, snapshotTi
 			continue
 		}
 
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
-	return nil, 0, nil
+	return nil, 0, nil, nil
 }
 
 func (p *PrefixedBadgerDB[T]) Count() (int, error) {

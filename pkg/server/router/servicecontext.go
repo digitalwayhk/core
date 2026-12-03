@@ -2,7 +2,7 @@ package router
 
 import (
 	"context"
-	"encoding/json"
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	corejson "github.com/digitalwayhk/core/pkg/json"
 	"github.com/digitalwayhk/core/pkg/server/authstate"
 	"github.com/digitalwayhk/core/pkg/server/cluster"
 	"github.com/digitalwayhk/core/pkg/server/config"
@@ -630,7 +631,7 @@ func (own *ServiceContext) GetSlowestRoutersJSON(
 	manager := own.getStatsManager()
 	filterTypes := []types.ApiType{types.PrivateType, types.PublicType}
 	topRouters := manager.GetTopN(10, filterTypes, sortBy)
-	data, err := json.MarshalIndent(topRouters, "", "  ")
+	data, err := stdjson.MarshalIndent(topRouters, "", "  ")
 	if err != nil {
 		logx.Error("Failed to marshal slowest routers JSON:", err)
 		return ""
@@ -991,6 +992,14 @@ func initServiceContextPost(sc *ServiceContext, service types.IService, con *con
 		sc.TransportSelector = sel
 	}
 	{
+		if (con.MQ.Provider == "kafka" || con.MQ.Provider == "redpanda") &&
+			strings.TrimSpace(con.MQ.Kafka.OwnershipRedisAddr) == "" &&
+			strings.TrimSpace(con.Cluster.Providers.Redis.Addr) != "" {
+			con.MQ.Kafka.OwnershipRedisAddr = strings.TrimSpace(con.Cluster.Providers.Redis.Addr)
+			if con.MQ.Kafka.OwnershipRedisDB == 0 {
+				con.MQ.Kafka.OwnershipRedisDB = con.Cluster.Providers.Redis.DB
+			}
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		mgr, mqErr := mq.BuildManager(ctx, &con.MQ)
 		cancel()
@@ -1257,6 +1266,18 @@ func (own *ServiceContext) NotifyOutbox() {
 		return
 	}
 	own.ServiceEventBridge.NotifyOutbox()
+}
+
+// PublishEvents 直接将一批事件经 ServiceEventBridge（及外部 Redpanda/MQ）持久化发布，无需经过 Outbox 表轮询。
+func (own *ServiceContext) PublishEvents(ctx context.Context, requests ...event.PublishRequest) error {
+	if own == nil || own.ServiceEventBridge == nil {
+		return event.ErrServiceEventBridgeClosed
+	}
+	if len(requests) == 0 {
+		return nil
+	}
+	errs := own.ServiceEventBridge.PublishBatch(ctx, requests)
+	return errors.Join(errs...)
 }
 
 // SubscribeEvent 注册统一业务事件订阅；运行时负责连接本地事件中心和外部事件桥。
@@ -2213,7 +2234,7 @@ func (own *ServiceContext) CallTargetNode(ctx context.Context, traceid string, a
 		return nil, err
 	}
 	response := &Response{}
-	if err := json.Unmarshal(values, response); err != nil {
+	if err := unmarshalResponseBytes(values, response); err != nil {
 		return nil, err
 	}
 	return response, nil
@@ -2306,7 +2327,7 @@ func (own *ServiceContext) callService(payload *types.PayLoad, callback ...func(
 				ch <- res
 				return
 			}
-			json.Unmarshal(values, res)
+			_ = unmarshalResponseBytes(values, res)
 			ch <- res
 		}(own, callback[1:]...)
 		result := <-ch
@@ -2333,7 +2354,7 @@ func (own *ServiceContext) callServiceSync(ctx context.Context, payload *types.P
 		)
 		return nil, err
 	}
-	err = json.Unmarshal(values, res)
+	err = unmarshalResponseBytes(values, res)
 	if err != nil {
 		logx.Errorw("service_response_decode_failed",
 			logx.Field("service", own.Service.Name),
@@ -2478,7 +2499,7 @@ func (own *ServiceContext) dispatchLocal(ctx context.Context, payload *types.Pay
 	if response != nil && !response.GetSuccess() {
 		resultClass = observability.ClassifyError(response.GetError())
 	}
-	return json.Marshal(response)
+	return corejson.Marshal(response)
 }
 
 // sendPayload 在发送前完成协议选择和健康预检。MaxRetries 只作用于预检；
@@ -2552,7 +2573,7 @@ func (own *ServiceContext) makeCrossNodeSender() cluster.CrossNodeSender {
 			TargetPath:    path,
 			TargetService: target.ServiceName,
 			Data:          data,
-			Instance:      json.RawMessage(data),
+			Instance:      stdjson.RawMessage(data),
 			HttpMethod:    "POST",
 			Auth:          true,
 			SourceService: own.Service.Name,
@@ -2708,29 +2729,36 @@ func (own *ServiceContext) clusterNodeInfo(machineID uint) *cluster.NodeInfo {
 }
 
 func GetResponseData[T any](response interface{}) *T {
-	res := &Response{}
-	bytes, err := json.Marshal(response)
-	if err != nil {
-		logx.Error(err)
-		return nil
-	}
-	err = json.Unmarshal(bytes, res)
-	if err != nil {
-		logx.Error(err)
+	if response == nil {
 		return nil
 	}
 	data := new(T)
+	if direct, ok := response.(*Response); ok {
+		direct.GetData(data)
+		return data
+	}
+	res := &Response{}
+	bytes, err := corejson.Marshal(response)
+	if err != nil {
+		logx.Error(err)
+		return nil
+	}
+	err = unmarshalResponseBytes(bytes, res)
+	if err != nil {
+		logx.Error(err)
+		return nil
+	}
 	res.GetData(data)
 	return data
 }
 func GetInstance[T any](instance interface{}) *T {
-	bytes, err := json.Marshal(instance)
+	bytes, err := corejson.Marshal(instance)
 	if err != nil {
 		logx.Error(err)
 		return nil
 	}
 	data := new(T)
-	err = json.Unmarshal(bytes, data)
+	err = corejson.Unmarshal(bytes, data)
 	if err != nil {
 		logx.Error(err)
 		return nil

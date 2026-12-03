@@ -118,8 +118,18 @@ func buildProvider(ctx context.Context, cfg *config.MQConfig) (MQProvider, error
 			return nil, fmt.Errorf("%w: connect nats-jetstream: %v", ErrProviderUnavailable, err)
 		}
 		return provider, nil
-	case "kafka", "rabbitmq", "rocketmq":
-		return nil, fmt.Errorf("%w: provider %q is not implemented; register a provider factory or choose redis-stream/nats-jetstream", ErrProviderConfiguration, cfg.Provider)
+	case "kafka", "redpanda":
+		kafkaCfg := cfg.Kafka
+		provider, err := NewKafkaProviderWithConfig(cfg.Provider, kafkaCfg)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrProviderConfiguration, err)
+		}
+		if err := provider.Connect(ctx); err != nil {
+			return nil, fmt.Errorf("%w: connect %s: %v", ErrProviderUnavailable, cfg.Provider, err)
+		}
+		return provider, nil
+	case "rabbitmq", "rocketmq":
+		return nil, fmt.Errorf("%w: provider %q is not implemented; register a provider factory or choose redis-stream/nats-jetstream/kafka/redpanda", ErrProviderConfiguration, cfg.Provider)
 	default:
 		return nil, fmt.Errorf("%w: provider %q is unknown; register a provider factory", ErrProviderConfiguration, cfg.Provider)
 	}

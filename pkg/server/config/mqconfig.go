@@ -283,10 +283,17 @@ type NATSJetStreamMQConfig struct {
 	DurablePrefix string `json:",optional"`
 }
 
-// KafkaMQConfig Kafka 连接配置。
+// KafkaMQConfig Kafka / Redpanda 连接配置。
 type KafkaMQConfig struct {
-	Brokers []string `json:",optional"`
-	Prefix  string   `json:",optional"`
+	Brokers            []string      `json:",optional"`
+	Prefix             string        `json:",optional"`
+	DefaultPartitions  int           `json:",optional"`
+	ReplicationFactor  int16         `json:",optional"`
+	ProducerLinger     time.Duration `json:",optional"`
+	MaxMessageBytes    int32         `json:",optional"`
+	FetchMaxBytes      int32         `json:",optional"`
+	OwnershipRedisAddr string        `json:",optional"`
+	OwnershipRedisDB   int           `json:",optional"`
 }
 
 // RabbitMQConfig RabbitMQ 连接配置。
@@ -353,6 +360,21 @@ func (m *MQConfig) ApplyDefaults() {
 	if m.NATSJetStream.DurablePrefix == "" {
 		m.NATSJetStream.DurablePrefix = "core"
 	}
+	if m.Kafka.Prefix == "" {
+		m.Kafka.Prefix = "digitalway-core"
+	}
+	if m.Kafka.DefaultPartitions == 0 {
+		m.Kafka.DefaultPartitions = 24
+	}
+	if m.Kafka.ProducerLinger == 0 {
+		m.Kafka.ProducerLinger = time.Millisecond
+	}
+	if m.Kafka.MaxMessageBytes == 0 {
+		m.Kafka.MaxMessageBytes = 8 << 20
+	}
+	if m.Kafka.FetchMaxBytes == 0 {
+		m.Kafka.FetchMaxBytes = 16 << 20
+	}
 }
 
 // Validate 校验 MQConfig 中的字段合法性。
@@ -384,7 +406,14 @@ func (m *MQConfig) Validate() error {
 			if m.NATSJetStream.URL == "" {
 				return errors.New("mq.natsJetStream.url is required when provider=nats-jetstream and mode=on")
 			}
+		case "kafka", "redpanda":
+			if len(m.Kafka.Brokers) == 0 {
+				return fmt.Errorf("mq.kafka.brokers is required when provider=%s and mode=on", m.Provider)
+			}
 		}
+	}
+	if (m.Provider == "kafka" || m.Provider == "redpanda") && m.Kafka.DefaultPartitions < 0 {
+		return fmt.Errorf("mq.kafka.defaultPartitions=%d cannot be negative", m.Kafka.DefaultPartitions)
 	}
 	if m.RequestReply.Enable {
 		return fmt.Errorf("mq.requestReply.enable=%t is not implemented; remove it or set it to false", m.RequestReply.Enable)

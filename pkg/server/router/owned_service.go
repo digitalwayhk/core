@@ -3,7 +3,6 @@ package router
 
 import (
 	"context"
-	"encoding/json"
 	"github.com/digitalwayhk/core/pkg/server/ownership"
 	"github.com/digitalwayhk/core/pkg/server/types"
 	"time"
@@ -50,7 +49,7 @@ func (sc *ServiceContext) CallServiceOwned(ctx context.Context, payload *types.P
 		return nil, err
 	}
 	response := &Response{}
-	if err := json.Unmarshal(data, response); err != nil {
+	if err := unmarshalResponseBytes(data, response); err != nil {
 		return nil, err
 	}
 	return response, nil

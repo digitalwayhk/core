@@ -5,7 +5,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
+
+	corejson "github.com/digitalwayhk/core/pkg/json"
 	"github.com/digitalwayhk/core/pkg/server/mq"
 	"github.com/digitalwayhk/core/pkg/server/ownership"
 )
@@ -27,7 +28,7 @@ func (b *MQBridge) SubscribeOwned(ctx context.Context, sub OwnedSubscription, in
 	}
 	decode := func(msg *mq.Message) (*Envelope, error) {
 		var env Envelope
-		err := json.Unmarshal(msg.Data, &env)
+		err := corejson.Unmarshal(msg.Data, &env)
 		if err != nil {
 			return nil, err
 		}

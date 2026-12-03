@@ -88,6 +88,10 @@ func (sc *ServiceContext) buildInternalNotificationBridge(kind string) (*interna
 		if sc.Config.MQ.Provider != "redis-stream" {
 			return nil, errors.New("internal notification provider configuration mismatch")
 		}
+	case mq.IsBuiltinKafkaProvider(current):
+		if sc.Config.MQ.Provider != "kafka" && sc.Config.MQ.Provider != "redpanda" {
+			return nil, errors.New("internal notification provider configuration mismatch")
+		}
 	default:
 		if _, ok := current.(*mq.NATSJetStreamProvider); ok {
 			if sc.Config.MQ.Provider != "nats-jetstream" {
