@@ -239,3 +239,241 @@ func TestKafkaProvider_OwnershipStoreAndOwnedBatch(t *testing.T) {
 	require.Equal(t, []string{"evt-1", "evt-2"}, got)
 	mu.Unlock()
 }
+
+func TestKafkaProviderSubscribeOwnedBatchMultiInstanceAndFailover(t *testing.T) {
+	p1 := newTestKafkaProvider(t, "redpanda")
+	cfg2 := p1.cfg
+	p2, err := NewKafkaProviderWithConfig("redpanda", cfg2)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	require.NoError(t, p2.Connect(ctx))
+	defer func() { _ = p2.Close() }()
+
+	// Phase 1: MaxOwned=2 -> rt1 holds K1 & K2 while rt2 stays idle standby; inspect lag==0.
+	m := ownership.Manifest{
+		Scope:    fmt.Sprintf("owned-multi-%d", time.Now().UnixNano()),
+		Service:  "quotations",
+		Group:    "quotations-multi",
+		Selector: "market",
+		Subjects: []string{"owned.multi"},
+		Keys:     []string{"K1", "K2"},
+		Window:   64,
+		MaxBatch: 16,
+		Timing: ownership.Timing{
+			Lease:       2 * time.Second,
+			Renew:       400 * time.Millisecond,
+			Poll:        25 * time.Millisecond,
+			Execution:   2 * time.Second,
+			Stall:       4 * time.Second,
+			Observation: time.Second,
+		},
+	}.Normalize()
+	policy := LifecyclePolicy{
+		Subject:        "owned.multi",
+		Mode:           LifecycleModeObserve,
+		RequiredGroups: []ConsumerGroupRequirement{{Name: m.Group, Start: StartFromAllRetained}},
+		Retention:      RetentionPolicy{MinAge: time.Minute},
+	}.Normalize()
+	require.NoError(t, p1.EnsureLifecycle(ctx, policy))
+	require.NoError(t, p1.ProvisionOwnership(ctx, m, 1))
+	require.NoError(t, p1.BindOwnership(ctx, m))
+
+	keyExtract := func(msg *Message) (string, error) {
+		parts := strings.SplitN(string(msg.Data), ":", 2)
+		return parts[0], nil
+	}
+
+	var mu1 sync.Mutex
+	got1 := map[string][]string{}
+	got2 := map[string][]string{}
+	rt1, err := p1.SubscribeOwnedBatch(ctx, OwnedReliableOptions{
+		Manifest:   m,
+		InstanceID: "inst-1",
+		SessionID:  "sess-1",
+		MaxOwned:   2,
+		NoDueTasks: true,
+		Key:        keyExtract,
+		Activate:   func(_ context.Context, c ownership.Credential) error { return c.Validate() },
+	}, func(_ context.Context, c ownership.Credential, msgs []*Message) error {
+		mu1.Lock()
+		defer mu1.Unlock()
+		for _, msg := range msgs {
+			got1[c.Key] = append(got1[c.Key], string(msg.Data))
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		snap, serr := p1.InspectLifecycle(ctx, policy)
+		return serr == nil && len(snap.Groups) == 1
+	}, 10*time.Second, 50*time.Millisecond)
+
+	rt2, err := p2.SubscribeOwnedBatch(ctx, OwnedReliableOptions{
+		Manifest:   m,
+		InstanceID: "inst-2",
+		SessionID:  "sess-2",
+		MaxOwned:   2,
+		NoDueTasks: true,
+		Key:        keyExtract,
+		Activate:   func(_ context.Context, c ownership.Credential) error { return c.Validate() },
+	}, func(_ context.Context, c ownership.Credential, msgs []*Message) error {
+		mu1.Lock()
+		defer mu1.Unlock()
+		for _, msg := range msgs {
+			got2[c.Key] = append(got2[c.Key], string(msg.Data))
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	for i := 0; i < 6; i++ {
+		require.NoError(t, p1.Publish(ctx, "owned.multi", []byte(fmt.Sprintf("K1:p1-%d", i)), &PublishOptions{OrderingKey: fmt.Sprintf("ord-k1-%d", i)}))
+		require.NoError(t, p1.Publish(ctx, "owned.multi", []byte(fmt.Sprintf("K2:p1-%d", i)), &PublishOptions{OrderingKey: fmt.Sprintf("ord-k2-%d", i)}))
+	}
+	require.Eventually(t, func() bool {
+		mu1.Lock()
+		c1, c2 := len(got1["K1"]), len(got1["K2"])
+		s2 := len(got2["K1"]) + len(got2["K2"])
+		mu1.Unlock()
+		snap, serr := p1.InspectLifecycle(ctx, policy)
+		return c1 == 6 && c2 == 6 && s2 == 0 && serr == nil && len(snap.Groups) == 1 && snap.Groups[0].Lag != nil && *snap.Groups[0].Lag == 0
+	}, 12*time.Second, 50*time.Millisecond)
+
+	require.NoError(t, rt1.Close(context.Background()))
+	require.NoError(t, rt2.Close(context.Background()))
+
+	// Phase 2: MaxOwned=1 across two instances so one holds K1 and one holds K2 across 4 partitions.
+	var mu2 sync.Mutex
+	var wrongKey string
+	ownerGotA := map[string][]string{}
+	ownerGotB := map[string][]string{}
+	p3, err := NewKafkaProviderWithConfig("redpanda", cfg2)
+	require.NoError(t, err)
+	require.NoError(t, p3.Connect(ctx))
+	defer func() { _ = p3.Close() }()
+
+	rtA, err := p1.SubscribeOwnedBatch(ctx, OwnedReliableOptions{
+		Manifest:   m,
+		InstanceID: "inst-A",
+		SessionID:  "sess-A",
+		MaxOwned:   1,
+		NoDueTasks: true,
+		Key:        keyExtract,
+		Activate:   func(_ context.Context, c ownership.Credential) error { return c.Validate() },
+	}, func(_ context.Context, c ownership.Credential, msgs []*Message) error {
+		mu2.Lock()
+		defer mu2.Unlock()
+		for _, msg := range msgs {
+			k, _ := keyExtract(msg)
+			if k != c.Key && wrongKey == "" {
+				wrongKey = fmt.Sprintf("rtA got key=%s want=%s", k, c.Key)
+			}
+			ownerGotA[c.Key] = append(ownerGotA[c.Key], string(msg.Data))
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	rtB, err := p2.SubscribeOwnedBatch(ctx, OwnedReliableOptions{
+		Manifest:   m,
+		InstanceID: "inst-B",
+		SessionID:  "sess-B",
+		MaxOwned:   1,
+		NoDueTasks: true,
+		Key:        keyExtract,
+		Activate:   func(_ context.Context, c ownership.Credential) error { return c.Validate() },
+	}, func(_ context.Context, c ownership.Credential, msgs []*Message) error {
+		mu2.Lock()
+		defer mu2.Unlock()
+		for _, msg := range msgs {
+			k, _ := keyExtract(msg)
+			if k != c.Key && wrongKey == "" {
+				wrongKey = fmt.Sprintf("rtB got key=%s want=%s", k, c.Key)
+			}
+			ownerGotB[c.Key] = append(ownerGotB[c.Key], string(msg.Data))
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	defer func() { _ = rtB.Close(context.Background()) }()
+
+	for i := 0; i < 8; i++ {
+		require.NoError(t, p1.Publish(ctx, "owned.multi", []byte(fmt.Sprintf("K1:p2-%d", i)), &PublishOptions{OrderingKey: fmt.Sprintf("ord2-k1-%d", i)}))
+		require.NoError(t, p1.Publish(ctx, "owned.multi", []byte(fmt.Sprintf("K2:p2-%d", i)), &PublishOptions{OrderingKey: fmt.Sprintf("ord2-k2-%d", i)}))
+	}
+	require.Eventually(t, func() bool {
+		mu2.Lock()
+		wk := wrongKey
+		totalK1 := len(ownerGotA["K1"]) + len(ownerGotB["K1"])
+		totalK2 := len(ownerGotA["K2"]) + len(ownerGotB["K2"])
+		splitOK := len(ownerGotA) == 1 && len(ownerGotB) == 1
+		mu2.Unlock()
+		if wk != "" {
+			return true
+		}
+		snap, serr := p1.InspectLifecycle(ctx, policy)
+		return splitOK && totalK1 == 8 && totalK2 == 8 && serr == nil && len(snap.Groups) == 1 && snap.Groups[0].Lag != nil && *snap.Groups[0].Lag == 0
+	}, 12*time.Second, 50*time.Millisecond)
+	mu2.Lock()
+	require.Empty(t, wrongKey)
+	mu2.Unlock()
+
+	// Phase 3: Close rtA -> rtC takes over the released key without duplicate/lost records.
+	mu2.Lock()
+	var aOwnedKey string
+	for k := range ownerGotA {
+		aOwnedKey = k
+	}
+	mu2.Unlock()
+	require.NotEmpty(t, aOwnedKey)
+	require.NoError(t, rtA.Close(context.Background()))
+
+	ownerGotC := map[string][]string{}
+	rtC, err := p3.SubscribeOwnedBatch(ctx, OwnedReliableOptions{
+		Manifest:   m,
+		InstanceID: "inst-C",
+		SessionID:  "sess-C",
+		MaxOwned:   1,
+		NoDueTasks: true,
+		Key:        keyExtract,
+		Activate:   func(_ context.Context, c ownership.Credential) error { return c.Validate() },
+	}, func(_ context.Context, c ownership.Credential, msgs []*Message) error {
+		mu2.Lock()
+		defer mu2.Unlock()
+		for _, msg := range msgs {
+			k, _ := keyExtract(msg)
+			if k != c.Key && wrongKey == "" {
+				wrongKey = fmt.Sprintf("rtC got key=%s want=%s", k, c.Key)
+			}
+			ownerGotC[c.Key] = append(ownerGotC[c.Key], string(msg.Data))
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	defer func() { _ = rtC.Close(context.Background()) }()
+
+	for i := 0; i < 4; i++ {
+		require.NoError(t, p1.Publish(ctx, "owned.multi", []byte(fmt.Sprintf("K1:p3-%d", i)), &PublishOptions{OrderingKey: fmt.Sprintf("ord3-k1-%d", i)}))
+		require.NoError(t, p1.Publish(ctx, "owned.multi", []byte(fmt.Sprintf("K2:p3-%d", i)), &PublishOptions{OrderingKey: fmt.Sprintf("ord3-k2-%d", i)}))
+	}
+	otherKey := "K2"
+	if aOwnedKey == "K2" {
+		otherKey = "K1"
+	}
+	require.Eventually(t, func() bool {
+		mu2.Lock()
+		wk := wrongKey
+		cCount := len(ownerGotC[aOwnedKey])
+		bCount := len(ownerGotB[otherKey])
+		mu2.Unlock()
+		if wk != "" {
+			return true
+		}
+		snap, serr := p1.InspectLifecycle(ctx, policy)
+		return cCount == 4 && bCount == 12 && serr == nil && len(snap.Groups) == 1 && snap.Groups[0].Lag != nil && *snap.Groups[0].Lag == 0
+	}, 15*time.Second, 50*time.Millisecond)
+	mu2.Lock()
+	require.Empty(t, wrongKey)
+	mu2.Unlock()
+}

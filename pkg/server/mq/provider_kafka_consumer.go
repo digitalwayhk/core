@@ -42,6 +42,58 @@ func newKafkaPartitionTracker(topic string, partition int32) *kafkaPartitionTrac
 	}
 }
 
+func newKafkaPartitionTrackerAt(topic string, partition int32, startOffset int64) *kafkaPartitionTracker {
+	if startOffset < 0 {
+		return newKafkaPartitionTracker(topic, partition)
+	}
+	return &kafkaPartitionTracker{
+		topic:      topic,
+		partition:  partition,
+		lastCommit: kgo.EpochOffset{Offset: startOffset, Epoch: -1},
+		hasCommit:  true,
+	}
+}
+
+func (t *kafkaPartitionTracker) enqueueOne(offset int64, epoch int32) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	startIdx := len(t.pending)
+	t.pending = append(t.pending, kafkaOffsetSlot{
+		offset: offset,
+		epoch:  epoch,
+	})
+	return startIdx
+}
+
+func (t *kafkaPartitionTracker) markDoneOne(offset int64) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for i := range t.pending {
+		if t.pending[i].offset == offset {
+			t.pending[i].done = true
+			break
+		}
+	}
+	advanced := false
+	pop := 0
+	for pop < len(t.pending) && t.pending[pop].done {
+		t.lastCommit = kgo.EpochOffset{
+			Offset: t.pending[pop].offset + 1,
+			Epoch:  t.pending[pop].epoch,
+		}
+		t.hasCommit = true
+		t.dirty = true
+		advanced = true
+		pop++
+	}
+	if pop > 0 {
+		rem := len(t.pending) - pop
+		copy(t.pending, t.pending[pop:])
+		t.pending = t.pending[:rem]
+	}
+	return advanced
+}
+
 func (t *kafkaPartitionTracker) enqueueBatch(records []*kgo.Record) int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
