@@ -32,13 +32,25 @@ func NewTableMaster(db *gorm.DB) *TableMaster {
 	return tm
 }
 
+func applyModelScope(db *gorm.DB, scoped types.IScopes) *gorm.DB {
+	if scoped == nil {
+		return db
+	}
+	if fn := scoped.ScopesHandler(); fn != nil {
+		if next := fn(db); next != nil {
+			return next
+		}
+	}
+	return db
+}
+
 func createInBatches(db *gorm.DB, data interface{}) error {
 	size := reflect.ValueOf(data).Len()
 	if size <= 0 {
 		return errors.New("data is empty")
 	}
 	if ist, ok := data.(types.IScopes); ok {
-		tx := db.Scopes(ist.ScopesHandler()).CreateInBatches(data, size)
+		tx := applyModelScope(db, ist).CreateInBatches(data, size)
 		if tx.Error != nil {
 			return tx.Error
 		}
@@ -56,7 +68,7 @@ func createData(db *gorm.DB, data interface{}) error {
 		return errors.New("database connection is nil")
 	}
 	if ist, ok := data.(types.IScopes); ok {
-		tx := db.Scopes(ist.ScopesHandler()).Create(data)
+		tx := applyModelScope(db, ist).Create(data)
 		if tx.Error != nil {
 			return tx.Error
 		}
@@ -78,7 +90,7 @@ func updateData(db *gorm.DB, data interface{}) error {
 		return errors.New("database connection is nil")
 	}
 	if ist, ok := data.(types.IScopes); ok {
-		tx := db.Scopes(ist.ScopesHandler()).Select("*").Updates(data)
+		tx := applyModelScope(db, ist).Select("*").Updates(data)
 		if tx.Error != nil {
 			return tx.Error
 		}
@@ -158,7 +170,7 @@ func deleteData(db *gorm.DB, data interface{}) error {
 		return errors.New("database connection is nil")
 	}
 	if ist, ok := data.(types.IScopes); ok {
-		tx := db.Scopes(ist.ScopesHandler()).Delete(data)
+		tx := applyModelScope(db, ist).Delete(data)
 		if tx.Error != nil {
 			return tx.Error
 		}
@@ -200,8 +212,20 @@ func sqlload(dbsql types.IDBSQL, db *gorm.DB, item *types.SearchItem, result int
 	if sql == "" {
 		return errors.New("sql is empty")
 	}
-	query, args := item.Where(db)
-	source := func() *gorm.DB { return db.Model(item.Model).Table("(?) AS a", db.Raw(sql)).Where(query, args...) }
+	var query string
+	var args []interface{}
+	if len(item.WhereList) > 0 {
+		query, args = item.Where(db)
+	} else {
+		item.SetDB(db)
+	}
+	source := func() *gorm.DB {
+		q := db.Model(item.Model).Table("(?) AS a", db.Raw(sql))
+		if query != "" {
+			q = q.Where(query, args...)
+		}
+		return q
+	}
 	item.Total = 0
 	if !item.SkipCount {
 		if err := source().Count(&item.Total).Error; err != nil {
@@ -209,11 +233,13 @@ func sqlload(dbsql types.IDBSQL, db *gorm.DB, item *types.SearchItem, result int
 		}
 	}
 	if item.SkipCount || item.Total > 0 {
-		query := source().Scopes(paginate(item.Page, item.Size))
+		q := applyPaginate(source(), item.Page, item.Size)
 		if len(item.SortList) > 0 {
-			query = query.Order(item.Order())
+			if ord := item.Order(); ord != "" {
+				q = q.Order(ord)
+			}
 		}
-		return query.Find(result).Error
+		return q.Find(result).Error
 	}
 	return nil
 }
@@ -230,16 +256,33 @@ func load(db *gorm.DB, item *types.SearchItem, result interface{}) error {
 	}
 	if ist, ok := item.Model.(types.IScopes); ok {
 		if item.SkipCount {
-			sdb := ist.ScopesHandler()(db)
-			query, args := item.Where(sdb)
-			return sdb.Model(item.Model).Where(query, args...).Scopes(paginate(item.Page, item.Size)).Order(item.Order()).Find(result).Error
+			sdb := applyModelScope(db, ist)
+			q := applyPaginate(sdb.Model(item.Model), item.Page, item.Size)
+			if len(item.WhereList) > 0 {
+				if query, args := item.Where(sdb); query != "" {
+					q = q.Where(query, args...)
+				}
+			} else {
+				item.SetDB(sdb)
+			}
+			if ord := item.Order(); ord != "" {
+				q = q.Order(ord)
+			}
+			return q.Find(result).Error
 		}
-		tx := db.Scopes(func(d *gorm.DB) *gorm.DB {
-			sh := ist.ScopesHandler()
-			sdb := sh(d)
-			query, args := item.Where(sdb)
-			return sdb.Where(query, args...)
-		}).Model(item.Model).Count(&item.Total)
+		// 每次链式查询重新应用 Scope，避免 clone==0 的 Statement 在 Count 与 Find 间相互污染
+		countDB := applyModelScope(db, ist).Model(item.Model)
+		var query string
+		var args []interface{}
+		if len(item.WhereList) > 0 {
+			query, args = item.Where(countDB)
+			if query != "" {
+				countDB = countDB.Where(query, args...)
+			}
+		} else {
+			item.SetDB(countDB)
+		}
+		tx := countDB.Count(&item.Total)
 		if tx.Error != nil {
 			logx.Errorw("database_query_failed",
 				logx.Field("operation", "scoped_count"),
@@ -248,14 +291,14 @@ func load(db *gorm.DB, item *types.SearchItem, result interface{}) error {
 			return tx.Error
 		}
 		if item.Total > 0 {
-			tx = db.Scopes(func(d *gorm.DB) *gorm.DB {
-				sh := ist.ScopesHandler()
-				sdb := sh(d)
-				page := paginate(item.Page, item.Size)
-				sdb = page(sdb)
-				query, args := item.Where(sdb)
-				return sdb.Where(query, args...)
-			}).Model(item.Model).Order(item.Order()).Find(result)
+			findDB := applyPaginate(applyModelScope(db, ist).Model(item.Model), item.Page, item.Size)
+			if query != "" {
+				findDB = findDB.Where(query, args...)
+			}
+			if ord := item.Order(); ord != "" {
+				findDB = findDB.Order(ord)
+			}
+			tx = findDB.Find(result)
 			if tx.Error != nil {
 				logx.Errorw("database_query_failed",
 					logx.Field("operation", "scoped_find"),
@@ -266,31 +309,41 @@ func load(db *gorm.DB, item *types.SearchItem, result interface{}) error {
 		}
 		return nil
 	}
-	query, args := item.Where(db)
+	var query string
+	var args []interface{}
+	if len(item.WhereList) > 0 {
+		query, args = item.Where(db)
+	} else {
+		item.SetDB(db)
+	}
 	if item.SkipCount {
-		db = db.Model(item.Model).Scopes(paginate(item.Page, item.Size))
-		if len(item.WhereList) > 0 {
+		db = applyPaginate(db.Model(item.Model), item.Page, item.Size)
+		if query != "" {
 			db = db.Where(query, args...)
 		}
-		if item.Order() != "" {
-			db = db.Order(item.Order())
+		if ord := item.Order(); ord != "" {
+			db = db.Order(ord)
 		}
 		if item.IsPreload {
 			db = db.Preload(clause.Associations)
 		}
 		return db.Scan(result).Error
 	}
-	tx := db.Model(item.Model).Where(query, args...).Count(&item.Total)
+	countDB := db.Model(item.Model)
+	if query != "" {
+		countDB = countDB.Where(query, args...)
+	}
+	tx := countDB.Count(&item.Total)
 	if tx.Error != nil {
 		return tx.Error
 	}
 	if item.Total > 0 {
-		db = db.Model(item.Model).Scopes(paginate(item.Page, item.Size))
-		if len(item.WhereList) > 0 {
+		db = applyPaginate(db.Model(item.Model), item.Page, item.Size)
+		if query != "" {
 			db = db.Where(query, args...)
 		}
-		if item.Order() != "" {
-			db = db.Order(item.Order())
+		if ord := item.Order(); ord != "" {
+			db = db.Order(ord)
 		}
 		if item.IsPreload {
 			db = db.Preload(clause.Associations)
@@ -309,15 +362,17 @@ func sum(db *gorm.DB, item *types.SearchItem, result interface{}) error {
 	}
 	var fdb *gorm.DB
 	if ist, ok := item.Model.(types.IScopes); ok {
-		fdb = db.Scopes(func(d *gorm.DB) *gorm.DB {
-			sh := ist.ScopesHandler()
-			sdb := sh(d)
-			return sdb
-		}).Model(item.Model)
+		fdb = applyModelScope(db, ist).Model(item.Model)
 	} else {
 		fdb = db.Model(item.Model)
 	}
-	query, args := item.Where(fdb)
+	var query string
+	var args []interface{}
+	if len(item.WhereList) > 0 {
+		query, args = item.Where(fdb)
+	} else {
+		item.SetDB(fdb)
+	}
 	group := item.Group()
 	scal := "sum"
 	if item.Statistical != "" {
@@ -332,23 +387,25 @@ func sum(db *gorm.DB, item *types.SearchItem, result interface{}) error {
 		pnll = group + "," + pnll
 		fdb = fdb.Group(group)
 	}
-	tx := fdb.Where(query, args...).Select(pnll).Scan(result)
+	fdb = fdb.Select(pnll)
+	if query != "" {
+		fdb = fdb.Where(query, args...)
+	}
+	tx := fdb.Scan(result)
 	return tx.Error
 }
-func paginate(page, size int) func(db *gorm.DB) *gorm.DB {
-	return func(db *gorm.DB) *gorm.DB {
-		if page == 0 {
-			page = 1
-		}
-		switch {
-		case size > 5000:
-			size = 5000
-		case size <= 0:
-			size = 10
-		}
-		offset := (page - 1) * size
-		return db.Offset(offset).Limit(size)
+func applyPaginate(db *gorm.DB, page, size int) *gorm.DB {
+	if page <= 0 {
+		page = 1
 	}
+	switch {
+	case size > 5000:
+		size = 5000
+	case size <= 0:
+		size = 10
+	}
+	offset := (page - 1) * size
+	return db.Offset(offset).Limit(size)
 }
 func DropTable(db *gorm.DB, dst interface{}) error {
 	err := db.Migrator().DropTable(dst)

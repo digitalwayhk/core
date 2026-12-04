@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/dgraph-io/badger/v4"
+	"github.com/dgraph-io/badger/v4/options"
 	"github.com/digitalwayhk/core/pkg/server/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -163,4 +164,20 @@ func TestBadgerL2CloseHonorsContextFreeLifecycle(t *testing.T) {
 	require.NoError(t, l2.Close())
 	require.NoError(t, l2.Close())
 	assert.Error(t, l2.Set("closed", json.RawMessage(`1`), time.Second))
+}
+
+func TestBadgerL2UsesCompactOptions(t *testing.T) {
+	l2, err := NewBadgerL2(testBadgerL2Config(t.TempDir()))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, l2.Close()) })
+
+	opts := l2.db.Opts()
+	require.Equal(t, options.None, opts.Compression)
+	require.Equal(t, int64(0), opts.BlockCacheSize)
+	require.Equal(t, int64(8<<20), opts.IndexCacheSize)
+	require.Equal(t, int64(8<<20), opts.MemTableSize)
+	require.Equal(t, 2, opts.NumMemtables)
+	require.Equal(t, int64(2<<20), opts.BaseTableSize)
+	require.Equal(t, 1, opts.TableSizeMultiplier)
+	require.Equal(t, 2, opts.NumCompactors)
 }

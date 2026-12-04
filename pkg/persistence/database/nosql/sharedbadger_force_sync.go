@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"time"
-
-	"github.com/zeromicro/go-zero/core/logx"
 )
 
 var (
@@ -124,32 +122,8 @@ func (p *PrefixedBadgerDB[T]) processSyncQueueContext(ctx context.Context, limit
 	started := time.Now()
 	defer func() { p.recordSyncMetrics(synced, err, time.Since(started)) }()
 
-	unsyncedItems, err := p.getUnsyncedBatch(limit)
-	if err != nil {
-		return 0, fmt.Errorf("获取未同步数据失败: %w", err)
-	}
-	if len(unsyncedItems) == 0 {
-		return 0, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-
-	logx.Infof("开始同步 [prefix=%s, 数量: %d]", p.prefix, len(unsyncedItems))
-	confirmedKeys, err := p.syncBatchContext(ctx, unsyncedItems)
-	successCount := len(confirmedKeys)
-	if err != nil {
-		logx.Errorf("批量同步失败 [prefix=%s, 已确认=%d]: %v", p.prefix, successCount, err)
-		return successCount, err
-	}
-	if successCount == 0 {
-		logx.Errorf("同步未确认任何数据 [prefix=%s, 待同步: %d]", p.prefix, len(unsyncedItems))
-		return 0, nil
-	}
-	if successCount < len(unsyncedItems) {
-		logx.Infof("同步部分完成 [prefix=%s, 成功: %d/%d]", p.prefix, successCount, len(unsyncedItems))
-		return successCount, nil
-	}
-	logx.Infof("同步成功 [prefix=%s, 成功: %d/%d]", p.prefix, successCount, len(unsyncedItems))
-	return successCount, nil
+	p.syncLock.RLock()
+	target := p.syncTarget
+	p.syncLock.RUnlock()
+	return p.syncNextUnsyncedBatchContext(ctx, limit, target)
 }

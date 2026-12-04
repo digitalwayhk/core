@@ -438,7 +438,9 @@ func TestBoundedCleanupLateConfirmation(t *testing.T) {
 	require.Zero(t, probe.calls.Load())
 }
 
-// TestWriteBehindCleanupCommitCloseRestart 明确既有清理队列为内存队列：确认提交后、入队前关闭不重发远端或自动补删。
+// TestWriteBehindCleanupCommitCloseRestart 明确两类模式本地回收边界：
+// bounded=true 走内存清理队列（确认后、入队前关闭不重发远端或补删）；
+// bounded=false 在确认事务内同步原子物理删除，不受 sadQueueMu 阻塞且重启不重发。
 func TestWriteBehindCleanupCommitCloseRestart(t *testing.T) {
 	for _, bounded := range []bool{false, true} {
 		t.Run(fmt.Sprintf("bounded=%t", bounded), func(t *testing.T) {
@@ -458,21 +460,34 @@ func TestWriteBehindCleanupCommitCloseRestart(t *testing.T) {
 			done := make(chan error, 1)
 			go func() { _, e := store.ForceSyncBatch(context.Background(), 16); done <- e }()
 			require.Eventually(t, func() bool { return store.Metrics().Pending == 0 }, time.Second, time.Millisecond)
-			require.NoError(t, store.Close(context.Background()))
-			unlock.Do(store.db.sadQueueMu.Unlock)
-			require.NoError(t, <-done)
-			require.Zero(t, probe.calls.Load())
+			if !bounded {
+				// direct-delete 在确认事务内同步完成 IsSyncAfterDelete 判定与删键，不被 sadQueueMu 阻塞。
+				require.NoError(t, <-done)
+				require.Equal(t, int32(1), probe.calls.Load())
+				require.NoError(t, store.Close(context.Background()))
+				unlock.Do(store.db.sadQueueMu.Unlock)
+			} else {
+				require.NoError(t, store.Close(context.Background()))
+				unlock.Do(store.db.sadQueueMu.Unlock)
+				require.NoError(t, <-done)
+				require.Zero(t, probe.calls.Load())
+			}
 			require.NoError(t, CloseSharedManager(store.config.BasePath))
 			reopened := openCleanupTestStore(t, base, false, bounded, target)
 			result, err := reopened.ForceSyncBatch(context.Background(), 16)
 			require.NoError(t, err)
 			require.Zero(t, result.Confirmed)
 			cleanupTestPending(t, reopened, 0)
-			require.Equal(t, int32(1), calls.Load(), "已确认项不能因清理未完成重发 target")
-			local, err := reopened.GetLocal(context.Background(), value.Key)
-			require.NoError(t, err)
-			require.Equal(t, 1, local.Revision)
-			require.Zero(t, probe.calls.Load(), "现有内存清理队列不承诺跨重启恢复")
+			require.Equal(t, int32(1), calls.Load(), "已确认项不能因清理状态差异重发 target")
+			if !bounded {
+				cleanupTestDeleted(t, reopened, value.Key)
+				require.Equal(t, int32(1), probe.calls.Load())
+			} else {
+				local, err := reopened.GetLocal(context.Background(), value.Key)
+				require.NoError(t, err)
+				require.Equal(t, 1, local.Revision)
+				require.Zero(t, probe.calls.Load(), "现有内存清理队列不承诺跨重启恢复")
+			}
 			newProbe := &cleanupTestProbe{}
 			newValue := newCleanupTestRecord(t, value.Key, 2, true, newProbe)
 			require.NoError(t, reopened.Save(context.Background(), newValue))
@@ -480,7 +495,11 @@ func TestWriteBehindCleanupCommitCloseRestart(t *testing.T) {
 			require.NoError(t, err)
 			cleanupTestDeleted(t, reopened, value.Key)
 			require.Equal(t, int32(1), newProbe.calls.Load())
-			require.Zero(t, probe.calls.Load())
+			if bounded {
+				require.Zero(t, probe.calls.Load())
+			} else {
+				require.Equal(t, int32(1), probe.calls.Load())
+			}
 		})
 	}
 }

@@ -120,6 +120,72 @@ func TestBadgerTuningOptionsGuardBlockCachePanicAndApplyFields(t *testing.T) {
 	bad = DefaultProductionConfig(t.TempDir())
 	bad.IndexCacheSize = -1
 	require.ErrorContains(t, bad.Validate(), "index_cache_size")
+	bad = DefaultProductionConfig(t.TempDir())
+	bad.TableSizeMultiplier = -1
+	require.ErrorContains(t, bad.Validate(), "table_size_multiplier")
+	bad = DefaultProductionConfig(t.TempDir())
+	bad.BaseLevelSize = -1
+	require.ErrorContains(t, bad.Validate(), "base_level_size")
+}
+
+func TestBadgerTableSizeMultiplierAndDefaultCompressedBlockCache(t *testing.T) {
+	t.Setenv("CORE_BADGER_DEFAULT_BLOCK_CACHE_MIB", "")
+	t.Setenv("CORE_BADGER_DEFAULT_TABLE_SIZE_MULTIPLIER", "")
+
+	// 未显式指定 BlockCacheSize 且启用压缩时，默认收口为 32MiB 而非 Badger 原生 256MiB。
+	cfg := DefaultProductionConfig(t.TempDir())
+	cfg.EnableLogger = false
+	cfg.SyncWrites = false
+	db, err := NewBadgerDBWithConfig[compressionTestItem](cfg)
+	require.NoError(t, err)
+	require.Equal(t, int64(32<<20), db.db.Opts().BlockCacheSize)
+	require.NoError(t, db.Close())
+
+	// BaseTableSize >= 8MiB 时，未显式配置 TableSizeMultiplier 自动收口为 1。
+	cfgLargeTable := DefaultProductionConfig(t.TempDir())
+	cfgLargeTable.EnableLogger = false
+	cfgLargeTable.SyncWrites = false
+	cfgLargeTable.BaseTableSize = 8 << 20
+	require.NoError(t, cfgLargeTable.Validate())
+	dbLargeTable, err := NewBadgerDBWithConfig[compressionTestItem](cfgLargeTable)
+	require.NoError(t, err)
+	require.Equal(t, 1, dbLargeTable.db.Opts().TableSizeMultiplier)
+	require.Equal(t, int64(8<<20), dbLargeTable.db.Opts().BaseTableSize)
+	require.NoError(t, dbLargeTable.Close())
+
+	// BaseTableSize < 8MiB 时保持 Badger 原生倍率（!= 1）。
+	cfgSmallTable := DefaultProductionConfig(t.TempDir())
+	cfgSmallTable.EnableLogger = false
+	cfgSmallTable.SyncWrites = false
+	cfgSmallTable.BaseTableSize = 4 << 20
+	dbSmallTable, err := NewBadgerDBWithConfig[compressionTestItem](cfgSmallTable)
+	require.NoError(t, err)
+	require.NotEqual(t, 1, dbSmallTable.db.Opts().TableSizeMultiplier)
+	require.NoError(t, dbSmallTable.Close())
+
+	// 环境变量可覆盖自动倍率 1，且显式配置优先级最高。
+	t.Setenv("CORE_BADGER_DEFAULT_TABLE_SIZE_MULTIPLIER", "4")
+	cfgEnv := DefaultProductionConfig(t.TempDir())
+	cfgEnv.EnableLogger = false
+	cfgEnv.SyncWrites = false
+	cfgEnv.BaseTableSize = 16 << 20
+	dbEnv, err := NewBadgerDBWithConfig[compressionTestItem](cfgEnv)
+	require.NoError(t, err)
+	require.Equal(t, 4, dbEnv.db.Opts().TableSizeMultiplier)
+	require.NoError(t, dbEnv.Close())
+
+	cfgExplicit := DefaultProductionConfig(t.TempDir())
+	cfgExplicit.EnableLogger = false
+	cfgExplicit.SyncWrites = false
+	cfgExplicit.BaseTableSize = 16 << 20
+	cfgExplicit.TableSizeMultiplier = 3
+	cfgExplicit.BaseLevelSize = 32 << 20
+	require.NoError(t, cfgExplicit.Validate())
+	dbExplicit, err := NewBadgerDBWithConfig[compressionTestItem](cfgExplicit)
+	require.NoError(t, err)
+	require.Equal(t, 3, dbExplicit.db.Opts().TableSizeMultiplier)
+	require.Equal(t, int64(32<<20), dbExplicit.db.Opts().BaseLevelSize)
+	require.NoError(t, dbExplicit.Close())
 }
 
 func TestBadgerDefaultBlockCacheEnvCap(t *testing.T) {

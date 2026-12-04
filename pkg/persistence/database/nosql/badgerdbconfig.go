@@ -30,22 +30,24 @@ type BadgerDBConfig struct {
 	Mode string `json:"mode" yaml:"mode"` // "production" 或 "fast"
 
 	// BadgerDB 原生配置
-	SyncWrites         bool  `json:"sync_writes" yaml:"sync_writes"`                     // 同步写入（默认 true）
-	DetectConflicts    bool  `json:"detect_conflicts" yaml:"detect_conflicts"`           // 检测冲突（默认 true）
-	NumCompactors      int   `json:"num_compactors" yaml:"num_compactors"`               // 压缩器数量（默认 4）
-	ValueLogFileSize   int64 `json:"value_log_file_size" yaml:"value_log_file_size"`     // ValueLog 文件大小（默认 128MB）
-	MemTableSize       int64 `json:"mem_table_size" yaml:"mem_table_size"`               // MemTable 大小（默认 64MB）
-	NumLevelZeroTables int   `json:"num_level_zero_tables" yaml:"num_level_zero_tables"` // L0 表数量（默认 4）
-	NumLevelZeroStall  int   `json:"num_level_zero_stall" yaml:"num_level_zero_stall"`   // L0 阻塞数量（默认 8）
-	ValueThreshold     int64 `json:"value_threshold" yaml:"value_threshold"`             // 值阈值（默认 1024）
-	EnableLogger       bool  `json:"enable_logger" yaml:"enable_logger"`                 // 启用日志（默认 true）
-	DisableCompression bool  `json:"disable_compression" yaml:"disable_compression"`     // 禁用 BadgerDB Snappy/ZSTD 压缩（默认 false）
-	NumMemtables       int   `json:"num_memtables" yaml:"num_memtables"`                 // MemTable 数量（0=沿用 Badger 默认）
-	BaseTableSize      int64 `json:"base_table_size" yaml:"base_table_size"`             // L0 基础 SSTable 大小（0=沿用 Badger 默认）
-	BlockCacheSize     int64 `json:"block_cache_size" yaml:"block_cache_size"`           // BlockCache 大小（0=未显式指定）
-	IndexCacheSize     int64 `json:"index_cache_size" yaml:"index_cache_size"`           // IndexCache 大小（0=未显式指定）
-	DisableBlockCache  bool  `json:"disable_block_cache" yaml:"disable_block_cache"`     // 仅在 DisableCompression=true 时显式禁用 BlockCache
-	DisableIndexCache  bool  `json:"disable_index_cache" yaml:"disable_index_cache"`     // 显式禁用 IndexCache
+	SyncWrites          bool  `json:"sync_writes" yaml:"sync_writes"`                     // 同步写入（默认 true）
+	DetectConflicts     bool  `json:"detect_conflicts" yaml:"detect_conflicts"`           // 检测冲突（默认 true）
+	NumCompactors       int   `json:"num_compactors" yaml:"num_compactors"`               // 压缩器数量（默认 4）
+	ValueLogFileSize    int64 `json:"value_log_file_size" yaml:"value_log_file_size"`     // ValueLog 文件大小（默认 128MB）
+	MemTableSize        int64 `json:"mem_table_size" yaml:"mem_table_size"`               // MemTable 大小（默认 64MB）
+	NumLevelZeroTables  int   `json:"num_level_zero_tables" yaml:"num_level_zero_tables"` // L0 表数量（默认 4）
+	NumLevelZeroStall   int   `json:"num_level_zero_stall" yaml:"num_level_zero_stall"`   // L0 阻塞数量（默认 8）
+	ValueThreshold      int64 `json:"value_threshold" yaml:"value_threshold"`             // 值阈值（默认 1024）
+	EnableLogger        bool  `json:"enable_logger" yaml:"enable_logger"`                 // 启用日志（默认 true）
+	DisableCompression  bool  `json:"disable_compression" yaml:"disable_compression"`     // 禁用 BadgerDB Snappy/ZSTD 压缩（默认 false）
+	NumMemtables        int   `json:"num_memtables" yaml:"num_memtables"`                 // MemTable 数量（0=沿用 Badger 默认）
+	BaseTableSize       int64 `json:"base_table_size" yaml:"base_table_size"`             // L0 基础 SSTable 大小（0=沿用 Badger 默认）
+	TableSizeMultiplier int   `json:"table_size_multiplier" yaml:"table_size_multiplier"` // 每层 SSTable 大小倍率（0=自动或沿用 Badger 默认）
+	BaseLevelSize       int64 `json:"base_level_size" yaml:"base_level_size"`             // L1 基础大小（0=沿用 Badger 默认）
+	BlockCacheSize      int64 `json:"block_cache_size" yaml:"block_cache_size"`           // BlockCache 大小（0=未显式指定）
+	IndexCacheSize      int64 `json:"index_cache_size" yaml:"index_cache_size"`           // IndexCache 大小（0=未显式指定）
+	DisableBlockCache   bool  `json:"disable_block_cache" yaml:"disable_block_cache"`     // 仅在 DisableCompression=true 时显式禁用 BlockCache
+	DisableIndexCache   bool  `json:"disable_index_cache" yaml:"disable_index_cache"`     // 显式禁用 IndexCache
 
 	// 同步配置
 	AutoSync                     bool                          `json:"auto_sync" yaml:"auto_sync"`                                                                 // 是否自动同步到其他DB（默认 false）
@@ -229,6 +231,12 @@ func (c *BadgerDBConfig) Validate() error {
 	if c.BaseTableSize < 0 {
 		return fmt.Errorf("base_table_size=%d 无效，必须 >= 0", c.BaseTableSize)
 	}
+	if c.TableSizeMultiplier < 0 {
+		return fmt.Errorf("table_size_multiplier=%d 无效，必须 >= 0", c.TableSizeMultiplier)
+	}
+	if c.BaseLevelSize < 0 {
+		return fmt.Errorf("base_level_size=%d 无效，必须 >= 0", c.BaseLevelSize)
+	}
 	if c.BlockCacheSize < 0 {
 		return fmt.Errorf("block_cache_size=%d 无效，必须 >= 0", c.BlockCacheSize)
 	}
@@ -255,12 +263,34 @@ func defaultBadgerBlockCacheBytes() int64 {
 	return mib << 20
 }
 
+func defaultBadgerTableSizeMultiplier() int {
+	raw := strings.TrimSpace(os.Getenv("CORE_BADGER_DEFAULT_TABLE_SIZE_MULTIPLIER"))
+	if raw == "" {
+		return 0
+	}
+	mult, err := strconv.Atoi(raw)
+	if err != nil || mult < 1 || mult > 10 {
+		return 0
+	}
+	return mult
+}
+
 func applyBadgerTuningOptions(opts badger.Options, cfg BadgerDBConfig) badger.Options {
 	if cfg.NumMemtables > 0 {
 		opts = opts.WithNumMemtables(cfg.NumMemtables)
 	}
 	if cfg.BaseTableSize > 0 {
 		opts = opts.WithBaseTableSize(cfg.BaseTableSize)
+	}
+	if cfg.TableSizeMultiplier > 0 {
+		opts.TableSizeMultiplier = cfg.TableSizeMultiplier
+	} else if mult := defaultBadgerTableSizeMultiplier(); mult > 0 {
+		opts.TableSizeMultiplier = mult
+	} else if cfg.BaseTableSize >= (8 << 20) {
+		opts.TableSizeMultiplier = 1
+	}
+	if cfg.BaseLevelSize > 0 {
+		opts = opts.WithBaseLevelSize(cfg.BaseLevelSize)
 	}
 	if cfg.DisableCompression {
 		opts = opts.WithCompression(options.None)
@@ -272,6 +302,9 @@ func applyBadgerTuningOptions(opts badger.Options, cfg BadgerDBConfig) badger.Op
 		opts = opts.WithBlockCacheSize(0)
 	} else if defaultCache := defaultBadgerBlockCacheBytes(); defaultCache > 0 {
 		opts = opts.WithBlockCacheSize(defaultCache)
+	} else if opts.Compression != options.None {
+		// Badger 默认 BlockCacheSize=256MiB 过大；启用压缩且未显式配置时收口至 32MiB，避免大内存占用与 BlockCacheSize==0 panic。
+		opts = opts.WithBlockCacheSize(32 << 20)
 	}
 	if cfg.IndexCacheSize > 0 {
 		opts = opts.WithIndexCacheSize(cfg.IndexCacheSize)

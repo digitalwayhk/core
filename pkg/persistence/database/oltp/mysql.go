@@ -240,31 +240,37 @@ func (m *MySQL) GetSyncPoolKey(data interface{}) string {
 // ==================== 核心方法（与 SQLite 保持一致）====================
 
 func (m *MySQL) ensureValidConnection() error {
+	_, err := m.ensureValidConnectionWithKey()
+	return err
+}
+
+func (m *MySQL) ensureValidConnectionWithKey() (string, error) {
 	// 活动事务已经绑定专用连接。此时再对基础 *sql.DB 执行 Ping 会额外
 	// 借用连接池槽位；当并发事务数等于 MaxOpenConns 时，所有事务都会
 	// 等待不存在的下一条连接，且无法继续到 Commit/Rollback。
 	// 事务连接是否有效由后续 SQL、Commit 或 Rollback 直接报告，不能在
 	// 事务外重连后继续执行同一个事务。
 	if m.isTansaction && m.tx != nil {
-		return nil
+		return "", nil
 	}
+	connKey := m.getConnectionKey()
 	// Clone 可能持有已被替换的池；新操作重绑当前池，活动事务仍使用原绑定连接。
-	if current, ok := connManager.GetConnection(m.getConnectionKey()); ok {
+	if current, ok := connManager.GetConnection(connKey); ok {
 		if sameConnectionPool(m.db, current) {
-			return nil
+			return connKey, nil
 		}
 		m.db = current
 		if m.isClone {
 			m.db = current.Session(&gorm.Session{NewDB: true})
 		}
-		return nil
+		return connKey, nil
 	}
 
 	// m.db 为 nil 表示本实例尚未关联连接（懒加载），直接从连接池获取，不走重建流程
 	if m.db == nil || m.isClone {
-		db, err := m.GetDB()
+		db, err := m.getDBWithKey(connKey)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if m.isClone {
 			// clone 实例需独立 Statement，避免与其他 goroutine 共用 *gorm.DB 状态。
@@ -272,13 +278,13 @@ func (m *MySQL) ensureValidConnection() error {
 		} else {
 			m.db = db
 		}
-		return nil
+		return connKey, nil
 	}
 
 	// 已绑定的 *gorm.DB 是并发安全连接池句柄。每次业务 SQL 前 Ping 会额外借用
 	// 一个连接池槽位，并在池饱和时把一条 SQL 放大成两次串行排队。连接是否有效
 	// 由真实操作报告；非事务只读可在连接错误后刷新重试，写入与事务不得盲目重放。
-	return nil
+	return connKey, nil
 }
 
 // 重建连接的方法（增强版）
@@ -374,11 +380,15 @@ func retryReadAfterConnectionError(initial error, inTransaction bool, refresh fu
 
 // 延迟表检查方法
 func (m *MySQL) ensureTable(data interface{}) error {
-	err := m.HasTable(data)
+	return m.ensureTableWithKey(data, "")
+}
+
+func (m *MySQL) ensureTableWithKey(data interface{}, connKey string) error {
+	err := m.hasTableWithResolved(data, true, connKey)
 	return m.retryReadAfterConnectionError(err, m.isTansaction, func() error {
 		// HasTable 在表缺失时会执行幂等建表/补列；连接错误发生在首次尝试时，
 		// 刷新后仍由同一框架迁移契约收敛并发建表结果。
-		return m.HasTable(data)
+		return m.hasTableWithResolved(data, false, "")
 	})
 }
 
@@ -455,8 +465,10 @@ func (m *MySQL) GetModelDB(model interface{}) (interface{}, error) {
 
 // GetDB 获取或创建数据库连接
 func (m *MySQL) GetDB() (*gorm.DB, error) {
-	// 确保数据库名已设置（但允许为空，用于管理操作）
-	connKey := m.getConnectionKey()
+	return m.getDBWithKey(m.getConnectionKey())
+}
+
+func (m *MySQL) getDBWithKey(connKey string) (*gorm.DB, error) {
 	db, err := connManager.GetOrCreate(connKey, m.newDB)
 	if err != nil {
 		return nil, err
@@ -467,18 +479,24 @@ func (m *MySQL) GetDB() (*gorm.DB, error) {
 
 // 修复 init 方法 - 确保调用顺序正确
 func (m *MySQL) init(data interface{}) error {
+	_, err := m.initModel(data)
+	return err
+}
+
+func (m *MySQL) initModel(data interface{}) (string, error) {
 	resolvedDBName, err := m.resolveDBName(data)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	if err := m.applyResolvedDBName(resolvedDBName); err != nil {
-		return err
+		return "", err
 	}
 
-	//  确保有效连接（此时 m.Name 已设置）
-	if err := m.ensureValidConnection(); err != nil {
-		return err
+	// 确保有效连接（此时 m.Name 已设置）
+	connKey, err := m.ensureValidConnectionWithKey()
+	if err != nil {
+		return "", err
 	}
 
 	if m.isTansaction {
@@ -497,12 +515,12 @@ func (m *MySQL) init(data interface{}) error {
 				if isConnectionError(err) {
 					m.forgetFailedConnection(err)
 				}
-				return fmt.Errorf("懒加载事务失败: %w", err)
+				return "", fmt.Errorf("懒加载事务失败: %w", err)
 			}
 		}
 	}
 
-	return nil
+	return connKey, nil
 }
 
 // newDB 创建新的数据库连接（完全对标 SQLite 配置）
@@ -706,15 +724,22 @@ func (m *MySQL) getLogger() logger.Interface {
 
 // HasTable 检查并创建表（增强版）
 func (m *MySQL) HasTable(model interface{}) error {
-	//  先获取数据库名
-	err := m.GetDBName(model)
-	if err != nil {
-		return err
+	return m.hasTableWithResolved(model, false, "")
+}
+
+func (m *MySQL) hasTableWithResolved(model interface{}, dbNameResolved bool, connKey string) error {
+	if !dbNameResolved {
+		if err := m.GetDBName(model); err != nil {
+			return err
+		}
 	}
 
 	if m.db == nil {
-		_, err := m.GetDB()
-		if err != nil {
+		if connKey != "" {
+			if _, err := m.getDBWithKey(connKey); err != nil {
+				return err
+			}
+		} else if _, err := m.GetDB(); err != nil {
 			return err
 		}
 	}
@@ -739,9 +764,12 @@ func (m *MySQL) HasTable(model interface{}) error {
 		return errors.New("模型不能是多级指针")
 	}
 
+	if connKey == "" {
+		connKey = m.getConnectionKey()
+	}
 	tableName := modelTableName(m.db.NamingStrategy, finalType)
 	cacheKey := TableCacheKey{
-		DBPath:    m.getConnectionKey(),
+		DBPath:    connKey,
 		TableName: tableName,
 	}
 
@@ -767,7 +795,7 @@ func (m *MySQL) HasTable(model interface{}) error {
 
 	// 查询数据库确认表是否真实存在
 	var count int64
-	err = m.db.Raw("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = ? AND table_name = ?",
+	err := m.db.Raw("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = ? AND table_name = ?",
 		m.Name, tableName).Scan(&count).Error
 
 	if err != nil {
@@ -955,11 +983,11 @@ func (m *MySQL) safeAutoMigrate(model interface{}, tableName string) error {
 // ==================== 数据操作方法（与 SQLite 完全一致）====================
 
 func (m *MySQL) Load(item *types.SearchItem, result interface{}) error {
-	err := m.init(item.Model)
+	connKey, err := m.initModel(item.Model)
 	if err != nil {
 		return err
 	}
-	err = m.ensureTable(item.Model)
+	err = m.ensureTableWithKey(item.Model, connKey)
 	if err != nil {
 		return err
 	}
@@ -981,8 +1009,11 @@ func (m *MySQL) Load(item *types.SearchItem, result interface{}) error {
 		// 清除缓存强制重建，然后重试一次
 		logx.Infof(" Load 检测到表不存在，尝试重建: %v", loadErr)
 		tableName := modelTableName(m.db.NamingStrategy, reflect.TypeOf(item.Model))
-		tableCache.Delete(TableCacheKey{DBPath: m.getConnectionKey(), TableName: tableName})
-		if rebuildErr := m.ensureTable(item.Model); rebuildErr != nil {
+		if connKey == "" {
+			connKey = m.getConnectionKey()
+		}
+		tableCache.Delete(TableCacheKey{DBPath: connKey, TableName: tableName})
+		if rebuildErr := m.ensureTableWithKey(item.Model, connKey); rebuildErr != nil {
 			return loadErr
 		}
 		return runLoad()
@@ -1408,13 +1439,13 @@ func (m *MySQL) clearTableCache() {
 
 // Exists 判断数据行是否存在
 func (m *MySQL) Exists(data interface{}) (bool, error) {
-	err := m.init(data)
+	connKey, err := m.initModel(data)
 	if err != nil {
 		return false, err
 	}
 
 	// 确保表存在
-	if err := m.ensureTable(data); err != nil {
+	if err := m.ensureTableWithKey(data, connKey); err != nil {
 		return false, err
 	}
 
@@ -1439,13 +1470,13 @@ func (m *MySQL) Exists(data interface{}) (bool, error) {
 
 // ExistsByCondition 根据自定义条件判断数据行是否存在
 func (m *MySQL) ExistsByCondition(model interface{}, condition string, args ...interface{}) (bool, error) {
-	err := m.init(model)
+	connKey, err := m.initModel(model)
 	if err != nil {
 		return false, err
 	}
 
 	// 确保表存在
-	if err := m.ensureTable(model); err != nil {
+	if err := m.ensureTableWithKey(model, connKey); err != nil {
 		return false, err
 	}
 
@@ -1470,13 +1501,13 @@ func (m *MySQL) ExistsByCondition(model interface{}, condition string, args ...i
 
 // ExistsByHashcode 根据 hashcode 判断数据行是否存在（快速方法）
 func (m *MySQL) ExistsByHashcode(model interface{}, hashcode string) (bool, error) {
-	err := m.init(model)
+	connKey, err := m.initModel(model)
 	if err != nil {
 		return false, err
 	}
 
 	// 确保表存在
-	if err := m.ensureTable(model); err != nil {
+	if err := m.ensureTableWithKey(model, connKey); err != nil {
 		return false, err
 	}
 
@@ -1501,13 +1532,13 @@ func (m *MySQL) ExistsByHashcode(model interface{}, hashcode string) (bool, erro
 
 // ExistsByID 根据 ID 判断数据行是否存在（快速方法）
 func (m *MySQL) ExistsByID(model interface{}, id int64) (bool, error) {
-	err := m.init(model)
+	connKey, err := m.initModel(model)
 	if err != nil {
 		return false, err
 	}
 
 	// 确保表存在
-	if err := m.ensureTable(model); err != nil {
+	if err := m.ensureTableWithKey(model, connKey); err != nil {
 		return false, err
 	}
 

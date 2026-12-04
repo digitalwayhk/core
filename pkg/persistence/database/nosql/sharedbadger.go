@@ -161,6 +161,115 @@ func (p *PrefixedBadgerDB[T]) dataKeyFromSyncQueueKey(sqKey string) string {
 	return sqKey[len(syncQueueKeyPrefix):]
 }
 
+type syncQueueCursorState struct {
+	gen           uint64
+	scannedSQKeys []string
+	preRemoved    map[string]bool
+	limitSQKey    string
+	finished      bool
+}
+
+func (c *syncQueueCursorState) finish(finishFn func(uint64, string), removedSQKeys map[string]bool) {
+	if c == nil || c.finished {
+		return
+	}
+	c.finished = true
+	maxContiguous := ""
+	for _, sqKey := range c.scannedSQKeys {
+		if c.limitSQKey != "" && sqKey >= c.limitSQKey {
+			break
+		}
+		if !(removedSQKeys[sqKey] || c.preRemoved[sqKey]) {
+			break
+		}
+		maxContiguous = sqKey
+	}
+	finishFn(c.gen, maxContiguous)
+}
+
+func (c *syncQueueCursorState) cancel(finishFn func(uint64, string)) {
+	if c == nil || c.finished {
+		return
+	}
+	c.finished = true
+	finishFn(c.gen, "")
+}
+
+func (p *PrefixedBadgerDB[T]) noteSyncQueueWrite(sqKey string) {
+	if sqKey == "" {
+		return
+	}
+	p.sqCursorMu.Lock()
+	if p.sqResumeKey != "" && sqKey < p.sqResumeKey {
+		p.sqResumeKey = sqKey
+	}
+	if p.sqScanActive && (p.sqPendingMinWrite == "" || sqKey < p.sqPendingMinWrite) {
+		p.sqPendingMinWrite = sqKey
+	}
+	p.sqCursorMu.Unlock()
+}
+
+func (p *PrefixedBadgerDB[T]) resetSyncQueueCursor() {
+	p.sqCursorMu.Lock()
+	p.sqResumeKey = ""
+	p.sqPendingMinWrite = ""
+	p.sqScanActive = false
+	p.sqCursorGen++
+	p.sqCursorMu.Unlock()
+}
+
+func (p *PrefixedBadgerDB[T]) beginSyncQueueScan() (seekKey string, gen uint64) {
+	sqPrefix := p.syncQueuePrefix()
+	p.sqCursorMu.Lock()
+	p.sqCursorGen++
+	gen = p.sqCursorGen
+	p.sqScanActive = true
+	p.sqPendingMinWrite = ""
+	seekKey = p.sqResumeKey
+	if seekKey < sqPrefix {
+		seekKey = sqPrefix
+	}
+	p.sqCursorMu.Unlock()
+	return seekKey, gen
+}
+
+func (p *PrefixedBadgerDB[T]) noteSyncQueueWrapAround(gen uint64, firstSQKey string) {
+	if firstSQKey == "" {
+		return
+	}
+	p.sqCursorMu.Lock()
+	if p.sqCursorGen == gen && (p.sqResumeKey == "" || firstSQKey < p.sqResumeKey) {
+		p.sqResumeKey = firstSQKey
+	}
+	p.sqCursorMu.Unlock()
+}
+
+func (p *PrefixedBadgerDB[T]) isScanActiveForGen(gen uint64) bool {
+	if gen == 0 {
+		return false
+	}
+	p.sqCursorMu.Lock()
+	active := p.sqScanActive && p.sqCursorGen == gen
+	p.sqCursorMu.Unlock()
+	return active
+}
+
+func (p *PrefixedBadgerDB[T]) finishSyncQueueScan(gen uint64, maxContiguousRemovedSQKey string) {
+	p.sqCursorMu.Lock()
+	if p.sqCursorGen == gen && p.sqScanActive {
+		if maxContiguousRemovedSQKey != "" {
+			nextResume := maxContiguousRemovedSQKey + "\x00"
+			if p.sqPendingMinWrite != "" && p.sqPendingMinWrite < nextResume {
+				nextResume = p.sqPendingMinWrite
+			}
+			p.sqResumeKey = nextResume
+		}
+		p.sqScanActive = false
+		p.sqPendingMinWrite = ""
+	}
+	p.sqCursorMu.Unlock()
+}
+
 // SyncQueueItem 同步队列项（包装数据）
 type SyncQueueItem[T types.IModel] struct {
 	Key       string    `json:"key"`
@@ -177,6 +286,8 @@ type SyncQueueItem[T types.IModel] struct {
 	// syncBatch 用它区分真实队列快照与底层单测直接构造的合成项。
 	fromSyncQueue bool                `json:"-"`
 	readProof     *syncQueueReadProof `json:"-"` // 仅真实选批已完整解码的当前原件；随本批释放，不持久化。
+	scanGen       uint64              `json:"-"`
+	scanSQKey     string              `json:"-"`
 }
 
 type syncAfterDeleteCandidate[T types.IModel] struct {
@@ -235,6 +346,13 @@ type PrefixedBadgerDB[T types.IModel] struct {
 	pendingFirstAt    time.Time // 空闲后首条 pending 成功入队时间；历史积压为零
 	pendingCountMutex sync.RWMutex
 	lastCountUpdate   time.Time
+
+	// 同步队列单调恢复游标：跳过已确认删除的历史 tombstones，同时保证低 key 写入永不漏扫。
+	sqCursorMu        sync.Mutex
+	sqResumeKey       string
+	sqPendingMinWrite string
+	sqScanActive      bool
+	sqCursorGen       uint64
 
 	//  关闭状态控制
 	closeOnce sync.Once
@@ -470,7 +588,12 @@ func (p *PrefixedBadgerDB[T]) Set(item *T, ttl time.Duration, fn ...func(wrapper
 		return err
 	}
 	queueCreated := false
+	sqKey := ""
+	if needSync {
+		sqKey = p.syncQueueKey(key)
+	}
 	err = p.updateWriteBehindTransaction(func(txn *badger.Txn) error {
+		queueCreated = false
 		entry := badger.NewEntry([]byte(key), data)
 		if ttl > 0 {
 			entry = entry.WithTTL(ttl)
@@ -481,15 +604,19 @@ func (p *PrefixedBadgerDB[T]) Set(item *T, ttl time.Duration, fn ...func(wrapper
 		if needSync {
 			var err error
 			queueCreated, err = p.ensureSyncQueueEntry(txn, key)
-			return err
+			if err != nil {
+				return err
+			}
+			p.noteSyncQueueWrite(sqKey)
 		}
 		return nil
 	})
 
-	if err == nil && needSync && queueCreated {
-		p.incrementPendingCount(1)
-	}
 	if err == nil && needSync {
+		p.noteSyncQueueWrite(sqKey)
+		if queueCreated {
+			p.incrementPendingCount(1)
+		}
 		p.triggerSync()
 	}
 	return err
@@ -522,7 +649,12 @@ func (p *PrefixedBadgerDB[T]) BatchInsert(items []*T) error {
 		batch := items[start:end]
 
 		newQueueKeys := make(map[string]struct{}, len(batch))
+		minSQKey := ""
 		err := p.updateWriteBehindTransaction(func(txn *badger.Txn) error {
+			for k := range newQueueKeys {
+				delete(newQueueKeys, k)
+			}
+			minSQKey = ""
 			var groups map[string]struct{}
 			if p.disposition != nil {
 				groups = make(map[string]struct{})
@@ -543,6 +675,9 @@ func (p *PrefixedBadgerDB[T]) BatchInsert(items []*T) error {
 					return err
 				}
 				if needSync {
+					if sqKey := p.syncQueueKey(key); minSQKey == "" || sqKey < minSQKey {
+						minSQKey = sqKey
+					}
 					if _, seen := newQueueKeys[key]; seen {
 						if err := p.ensureDispositionEntry(txn, key, groups); err != nil {
 							return err
@@ -558,7 +693,13 @@ func (p *PrefixedBadgerDB[T]) BatchInsert(items []*T) error {
 					}
 				}
 			}
-			return p.deleteEmptyDispositionGroups(txn, groups)
+			if err := p.deleteEmptyDispositionGroups(txn, groups); err != nil {
+				return err
+			}
+			if needSync && minSQKey != "" {
+				p.noteSyncQueueWrite(minSQKey)
+			}
+			return nil
 		})
 
 		if err != nil {
@@ -566,6 +707,9 @@ func (p *PrefixedBadgerDB[T]) BatchInsert(items []*T) error {
 		}
 		successCount += len(batch)
 		if needSync {
+			if minSQKey != "" {
+				p.noteSyncQueueWrite(minSQKey)
+			}
 			p.incrementPendingCount(len(newQueueKeys))
 		}
 	}
@@ -1063,7 +1207,10 @@ func (p *PrefixedBadgerDB[T]) delete(key string, needSync bool) error {
 
 	softDeleted := false
 	queueCreated := false
+	sqKey := p.syncQueueKey(key)
 	err := p.updateWriteBehindTransaction(func(txn *badger.Txn) error {
+		softDeleted = false
+		queueCreated = false
 		item, err := txn.Get([]byte(key))
 		if err != nil {
 			if err == badger.ErrKeyNotFound {
@@ -1102,9 +1249,14 @@ func (p *PrefixedBadgerDB[T]) delete(key string, needSync bool) error {
 			return err
 		}
 		queueCreated, err = p.ensureSyncQueueEntry(txn, key)
-		return err
+		if err != nil {
+			return err
+		}
+		p.noteSyncQueueWrite(sqKey)
+		return nil
 	})
 	if err == nil && softDeleted {
+		p.noteSyncQueueWrite(sqKey)
 		if queueCreated {
 			p.incrementPendingCount(1)
 		}
@@ -1351,6 +1503,8 @@ func (p *PrefixedBadgerDB[T]) getDataAction(item *T) types.IDataAction {
 // rebuildSyncQueue 启动时一次性扫描，为已有的 IsSynced=false 条目补充同步队列索引。
 // 保证从旧版本升级后待同步数据不会丢失。
 func (p *PrefixedBadgerDB[T]) rebuildSyncQueue() (int, error) {
+	p.resetSyncQueueCursor()
+	defer p.resetSyncQueueCursor()
 	if p.manager.config.WriteBehindFailure != nil {
 		return p.rebuildDispositionSyncQueue()
 	}
@@ -1690,6 +1844,7 @@ func (p *PrefixedBadgerDB[T]) GetPendingSyncCount() (int, error) {
 	err := p.manager.db.View(func(txn *badger.Txn) error {
 		opts := badger.DefaultIteratorOptions
 		opts.PrefetchValues = false // 只需遍历 key，不读 value
+		opts.Prefix = []byte(sqPrefix)
 		it := txn.NewIterator(opts)
 		defer it.Close()
 
@@ -1710,79 +1865,371 @@ func (p *PrefixedBadgerDB[T]) GetCachedPendingSyncCount() int {
 	return p.pendingCountCache
 }
 
+// deleteOrphanSyncQueueKeys 在事务内复核并发重新写入状态后安全清理残留队列索引，返回已确认删除键和最小未删除键。
+func (p *PrefixedBadgerDB[T]) deleteOrphanSyncQueueKeys(sqKeys []string) (map[string]bool, string) {
+	if len(sqKeys) == 0 {
+		return nil, ""
+	}
+	removed := make(map[string]bool, len(sqKeys))
+	minFailed := ""
+	const chunkSize = 1000
+	for start := 0; start < len(sqKeys); start += chunkSize {
+		end := start + chunkSize
+		if end > len(sqKeys) {
+			end = len(sqKeys)
+		}
+		batch := sqKeys[start:end]
+		batchRemoved := make([]string, 0, len(batch))
+		var batchSkipped []string
+		err := p.updateWriteBehindTransaction(func(txn *badger.Txn) error {
+			batchRemoved = batchRemoved[:0]
+			batchSkipped = batchSkipped[:0]
+			for _, sqKey := range batch {
+				dataKey := p.dataKeyFromSyncQueueKey(sqKey)
+				if item, getErr := txn.Get([]byte(dataKey)); getErr == nil {
+					var wrapper SyncQueueItem[T]
+					if valErr := item.Value(func(val []byte) error {
+						return json.Unmarshal(val, &wrapper)
+					}); valErr != nil || (!wrapper.IsSynced && !wrapper.HandedOff) {
+						batchSkipped = append(batchSkipped, sqKey)
+						continue
+					}
+				} else if !errors.Is(getErr, badger.ErrKeyNotFound) {
+					return getErr
+				}
+				if delErr := txn.Delete([]byte(sqKey)); delErr != nil && !errors.Is(delErr, badger.ErrKeyNotFound) {
+					return delErr
+				}
+				batchRemoved = append(batchRemoved, sqKey)
+			}
+			return nil
+		})
+		if err != nil {
+			for _, k := range batch {
+				if minFailed == "" || k < minFailed {
+					minFailed = k
+				}
+			}
+			continue
+		}
+		for _, k := range batchRemoved {
+			removed[k] = true
+		}
+		for _, k := range batchSkipped {
+			if minFailed == "" || k < minFailed {
+				minFailed = k
+			}
+		}
+	}
+	return removed, minFailed
+}
+
 // getUnsyncedBatch 通过同步队列索引获取未同步数据（O(K)，K=待同步条数）
 func (p *PrefixedBadgerDB[T]) getUnsyncedBatch(limit int) ([]*SyncQueueItem[T], error) {
 	var items []*SyncQueueItem[T]
 	var orphanSQKeys []string // 数据已同步或已删除，但队列条目残留
 	sqPrefix := p.syncQueuePrefix()
+	seekKey, gen := p.beginSyncQueueScan()
+	wrappedFirstSQKey := ""
 
 	err := p.manager.db.View(func(txn *badger.Txn) error {
 		opts := badger.DefaultIteratorOptions
 		opts.PrefetchValues = false // 同步队列 value 为空，仅遍历 key
+		opts.Prefix = []byte(sqPrefix)
 		it := txn.NewIterator(opts)
 		defer it.Close()
 
 		count := 0
-		for it.Seek([]byte(sqPrefix)); it.ValidForPrefix([]byte(sqPrefix)); it.Next() {
-			if count >= limit {
-				break
-			}
-
-			sqKey := string(it.Item().Key())
-			dataKey := p.dataKeyFromSyncQueueKey(sqKey)
-
-			// 读取实际数据条目
-			dataItem, err := txn.Get([]byte(dataKey))
-			if err != nil {
-				// 数据 key 已被物理删除，同步队列条目为孤儿
-				orphanSQKeys = append(orphanSQKeys, sqKey)
-				continue
-			}
-
-			err = dataItem.Value(func(val []byte) error {
-				var wrapper SyncQueueItem[T]
-				if err := json.Unmarshal(val, &wrapper); err != nil {
-					return fmt.Errorf("反序列化待同步数据失败 [key=%s]: %w", dataKey, err)
+		scanFrom := func(startKey string, upperBound string) error {
+			for it.Seek([]byte(startKey)); it.ValidForPrefix([]byte(sqPrefix)); it.Next() {
+				if count >= limit {
+					break
 				}
 
-				// 防御性检查：数据已标记为已同步但队列条目残留
-				if wrapper.IsSynced || wrapper.HandedOff {
+				sqKey := string(it.Item().Key())
+				if upperBound != "" && sqKey >= upperBound {
+					break
+				}
+				dataKey := p.dataKeyFromSyncQueueKey(sqKey)
+
+				// 读取实际数据条目
+				dataItem, err := txn.Get([]byte(dataKey))
+				if err != nil {
+					// 数据 key 已被物理删除，同步队列条目为孤儿
 					orphanSQKeys = append(orphanSQKeys, sqKey)
+					continue
+				}
+
+				err = dataItem.Value(func(val []byte) error {
+					var wrapper SyncQueueItem[T]
+					if err := json.Unmarshal(val, &wrapper); err != nil {
+						return fmt.Errorf("反序列化待同步数据失败 [key=%s]: %w", dataKey, err)
+					}
+
+					// 防御性检查：数据已标记为已同步但队列条目残留
+					if wrapper.IsSynced || wrapper.HandedOff {
+						orphanSQKeys = append(orphanSQKeys, sqKey)
+						return nil
+					}
+
+					if wrapper.Item != nil {
+						if hook, ok := any(wrapper.Item).(types.IModelNewHook); ok {
+							hook.NewModel()
+						}
+					}
+					wrapper.fromSyncQueue = true
+					wrapper.scanGen = gen
+					wrapper.scanSQKey = sqKey
+					wrapper.readProof = &syncQueueReadProof{database: p.manager.db, key: dataKey, version: dataItem.Version(), updatedAt: wrapper.UpdatedAt, encodingHash: sha256.Sum256(val)}
+					items = append(items, &wrapper)
+					if upperBound != "" && wrappedFirstSQKey == "" {
+						wrappedFirstSQKey = sqKey
+					}
+					count++
+					return nil
+				})
+
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+
+		if scanErr := scanFrom(seekKey, ""); scanErr != nil {
+			return scanErr
+		}
+		if count == 0 && seekKey > sqPrefix {
+			return scanFrom(sqPrefix, seekKey)
+		}
+		return nil
+	})
+
+	if wrappedFirstSQKey != "" {
+		p.noteSyncQueueWrapAround(gen, wrappedFirstSQKey)
+	}
+	if err != nil || len(items) == 0 {
+		p.finishSyncQueueScan(gen, "")
+	}
+
+	// 异步清理孤儿队列条目
+	if len(orphanSQKeys) > 0 {
+		go func(keys []string) {
+			_, _ = p.deleteOrphanSyncQueueKeys(keys)
+		}(orphanSQKeys)
+	}
+
+	return items, err
+}
+
+// syncNextUnsyncedBatchContext 将队列索引扫描、单次加锁值读取与远端同步合为一次按键加锁流程，避免重复读取与计算摘要。
+func (p *PrefixedBadgerDB[T]) syncNextUnsyncedBatchContext(ctx context.Context, batchSize int, target WriteBehindTarget[T]) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if batchSize <= 0 {
+		return 0, ErrInvalidSyncLimit
+	}
+
+	sqPrefix := p.syncQueuePrefix()
+	seekKey, gen := p.beginSyncQueueScan()
+	wrappedFirstSQKey := ""
+	var candidateSQKeys []string
+	var candidateDataKeys []string
+	var orphanSQKeys []string
+
+	// Phase A：轻量扫描 \x00sq: 键并仅核对数据键存在性，不读取 VLog、不做 JSON 反序列化或 SHA256。
+	err := p.manager.db.View(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		opts.PrefetchValues = false
+		opts.Prefix = []byte(sqPrefix)
+		it := txn.NewIterator(opts)
+		defer it.Close()
+
+		scanFrom := func(startKey string, upperBound string) error {
+			for it.Seek([]byte(startKey)); it.ValidForPrefix([]byte(sqPrefix)); it.Next() {
+				if len(candidateDataKeys) >= batchSize {
+					break
+				}
+				sqKey := string(it.Item().Key())
+				if upperBound != "" && sqKey >= upperBound {
+					break
+				}
+				dataKey := p.dataKeyFromSyncQueueKey(sqKey)
+				if _, getErr := txn.Get([]byte(dataKey)); getErr != nil {
+					if errors.Is(getErr, badger.ErrKeyNotFound) {
+						orphanSQKeys = append(orphanSQKeys, sqKey)
+						continue
+					}
+					return getErr
+				}
+				candidateSQKeys = append(candidateSQKeys, sqKey)
+				candidateDataKeys = append(candidateDataKeys, dataKey)
+				if upperBound != "" && wrappedFirstSQKey == "" {
+					wrappedFirstSQKey = sqKey
+				}
+			}
+			return nil
+		}
+
+		if scanErr := scanFrom(seekKey, ""); scanErr != nil {
+			return scanErr
+		}
+		if len(candidateDataKeys) == 0 && seekKey > sqPrefix {
+			return scanFrom(sqPrefix, seekKey)
+		}
+		return nil
+	})
+	if err != nil {
+		p.finishSyncQueueScan(gen, "")
+		return 0, fmt.Errorf("获取未同步数据失败: %w", err)
+	}
+	if wrappedFirstSQKey != "" {
+		p.noteSyncQueueWrapAround(gen, wrappedFirstSQKey)
+	}
+	_, minFailedOrphanSQKey := p.deleteOrphanSyncQueueKeys(orphanSQKeys)
+	if len(candidateDataKeys) == 0 {
+		p.finishSyncQueueScan(gen, "")
+		return 0, nil
+	}
+	if err := ctx.Err(); err != nil {
+		p.finishSyncQueueScan(gen, "")
+		return 0, err
+	}
+
+	p.syncLock.RLock()
+	syncDB := p.syncDB
+	if target == nil {
+		target = p.syncTarget
+	}
+	p.syncLock.RUnlock()
+	if !syncDB {
+		p.finishSyncQueueScan(gen, "")
+		return 0, fmt.Errorf("未开启 syncDB")
+	}
+
+	// Phase B：仅获取一次按键同步锁并在锁内打开一次 View 读取正文和生成读证明。
+	unlock := p.lockSyncKeys(candidateDataKeys)
+	defer unlock()
+
+	items := make([]*SyncQueueItem[T], 0, len(candidateDataKeys))
+	var staleSQKeys []string
+	err = p.manager.db.View(func(txn *badger.Txn) error {
+		for idx, dataKey := range candidateDataKeys {
+			sqKey := candidateSQKeys[idx]
+			dataItem, getErr := txn.Get([]byte(dataKey))
+			if getErr != nil {
+				if errors.Is(getErr, badger.ErrKeyNotFound) {
+					staleSQKeys = append(staleSQKeys, sqKey)
+					continue
+				}
+				return getErr
+			}
+			if valErr := dataItem.Value(func(val []byte) error {
+				var wrapper SyncQueueItem[T]
+				if unmarshalErr := json.Unmarshal(val, &wrapper); unmarshalErr != nil {
+					return fmt.Errorf("反序列化待同步数据失败 [key=%s]: %w", dataKey, unmarshalErr)
+				}
+				if wrapper.IsSynced || wrapper.HandedOff {
+					staleSQKeys = append(staleSQKeys, sqKey)
 					return nil
 				}
-
 				if wrapper.Item != nil {
 					if hook, ok := any(wrapper.Item).(types.IModelNewHook); ok {
 						hook.NewModel()
 					}
 				}
 				wrapper.fromSyncQueue = true
-				wrapper.readProof = &syncQueueReadProof{database: p.manager.db, key: dataKey, version: dataItem.Version(), updatedAt: wrapper.UpdatedAt, encodingHash: sha256.Sum256(val)}
+				wrapper.scanGen = gen
+				wrapper.scanSQKey = sqKey
+				wrapper.readProof = &syncQueueReadProof{
+					database:     p.manager.db,
+					key:          dataKey,
+					version:      dataItem.Version(),
+					updatedAt:    wrapper.UpdatedAt,
+					encodingHash: sha256.Sum256(val),
+				}
 				items = append(items, &wrapper)
-				count++
 				return nil
-			})
-
-			if err != nil {
-				return err
+			}); valErr != nil {
+				return valErr
 			}
 		}
 		return nil
 	})
-
-	// 异步清理孤儿队列条目
-	if len(orphanSQKeys) > 0 {
-		go func(keys []string) {
-			_ = p.updateWriteBehindTransaction(func(txn *badger.Txn) error {
-				for _, k := range keys {
-					_ = txn.Delete([]byte(k))
-				}
-				return nil
-			})
-		}(orphanSQKeys)
+	if err != nil {
+		p.finishSyncQueueScan(gen, "")
+		return 0, fmt.Errorf("获取未同步数据失败: %w", err)
 	}
 
-	return items, err
+	removedStale, minFailedStaleSQKey := p.deleteOrphanSyncQueueKeys(staleSQKeys)
+	limitSQKey := minFailedOrphanSQKey
+	if minFailedStaleSQKey != "" && (limitSQKey == "" || minFailedStaleSQKey < limitSQKey) {
+		limitSQKey = minFailedStaleSQKey
+	}
+	cursor := &syncQueueCursorState{
+		gen:           gen,
+		scannedSQKeys: candidateSQKeys,
+		preRemoved:    removedStale,
+		limitSQKey:    limitSQKey,
+	}
+	defer cursor.cancel(p.finishSyncQueueScan)
+
+	if len(items) == 0 {
+		cursor.finish(p.finishSyncQueueScan, nil)
+		return 0, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	// Phase C：在同一按键锁内直接执行同步和确认，不再调用 currentSyncItems 重做读核验。
+	logx.Infof("开始同步 [prefix=%s, 数量: %d]", p.prefix, len(items))
+	confirmedKeys, err := p.syncBatchLocked(ctx, items, target, cursor)
+	successCount := len(confirmedKeys)
+	if err != nil {
+		logx.Errorf("批量同步失败 [prefix=%s, 已确认=%d]: %v", p.prefix, successCount, err)
+		return successCount, err
+	}
+	if successCount == 0 {
+		logx.Errorf("同步未确认任何数据 [prefix=%s, 待同步: %d]", p.prefix, len(items))
+		return 0, nil
+	}
+	if successCount < len(items) {
+		logx.Infof("同步部分完成 [prefix=%s, 成功: %d/%d]", p.prefix, successCount, len(items))
+		return successCount, nil
+	}
+	logx.Infof("同步成功 [prefix=%s, 成功: %d/%d]", p.prefix, successCount, len(items))
+	return successCount, nil
+}
+
+func (p *PrefixedBadgerDB[T]) cursorStateForItems(items []*SyncQueueItem[T]) *syncQueueCursorState {
+	if len(items) == 0 {
+		return nil
+	}
+	var gen uint64
+	scanned := make([]string, 0, len(items))
+	for _, wrapper := range items {
+		if wrapper == nil || !wrapper.fromSyncQueue || wrapper.scanGen == 0 || wrapper.scanSQKey == "" {
+			return nil
+		}
+		if gen == 0 {
+			gen = wrapper.scanGen
+		} else if wrapper.scanGen != gen {
+			return nil
+		}
+		scanned = append(scanned, wrapper.scanSQKey)
+	}
+	if !p.isScanActiveForGen(gen) {
+		return nil
+	}
+	return &syncQueueCursorState{
+		gen:           gen,
+		scannedSQKeys: scanned,
+	}
 }
 
 // 完整的批量同步实现（包含错误处理）
@@ -1809,6 +2256,9 @@ func (p *PrefixedBadgerDB[T]) syncBatchContext(ctx context.Context, items []*Syn
 	}
 	p.syncLock.RUnlock()
 
+	cursor := p.cursorStateForItems(items)
+	defer cursor.cancel(p.finishSyncQueueScan)
+
 	keys := make([]string, 0, len(items))
 	for _, wrapper := range items {
 		if wrapper != nil && wrapper.Key != "" {
@@ -1826,8 +2276,12 @@ func (p *PrefixedBadgerDB[T]) syncBatchContext(ctx context.Context, items []*Syn
 	if len(items) == 0 {
 		return nil, nil
 	}
+	return p.syncBatchLocked(ctx, items, target, cursor)
+}
+
+func (p *PrefixedBadgerDB[T]) syncBatchLocked(ctx context.Context, items []*SyncQueueItem[T], target WriteBehindTarget[T], cursor *syncQueueCursorState) ([]string, error) {
 	if target != nil {
-		return p.syncBatchWithTargetContext(ctx, items, target)
+		return p.syncBatchWithTargetContextCursor(ctx, items, target, cursor)
 	}
 
 	// 按「操作类型 + 目标 DB 名」双维分组，确保每个事务只操作同一个库。
@@ -1858,15 +2312,19 @@ func (p *PrefixedBadgerDB[T]) syncBatchContext(ctx context.Context, items []*Syn
 
 	// 构建快照时间戳映射，用于 CAS 检查防止并发写入被错误标记为已同步
 	snapshotTimes := make(map[string]time.Time, len(items))
+	proofs := make(map[string]*syncQueueReadProof, len(items))
 	for _, wrapper := range items {
 		snapshotTimes[wrapper.Key] = wrapper.UpdatedAt
+		if wrapper.readProof != nil {
+			proofs[wrapper.Key] = wrapper.readProof
+		}
 	}
 
 	successKeys := make([]string, 0, len(items))
 	asyncDeleteCandidates := make([]syncAfterDeleteCandidate[T], 0)
 	for _, key := range groupOrder {
 		if err := ctx.Err(); err != nil {
-			confirmedKeys, confirmErr := p.confirmSyncSuccess(successKeys, snapshotTimes, asyncDeleteCandidates)
+			confirmedKeys, confirmErr := p.confirmSyncSuccessWithCursor(successKeys, snapshotTimes, asyncDeleteCandidates, cursor, proofs)
 			if confirmErr != nil {
 				return confirmedKeys, errors.Join(err, confirmErr)
 			}
@@ -1884,7 +2342,7 @@ func (p *PrefixedBadgerDB[T]) syncBatchContext(ctx context.Context, items []*Syn
 		}
 		if _, err := groupAction.GetModelDB(groupItems[0].Item); err != nil {
 			if isFatalSyncError(err) {
-				confirmedKeys, confirmErr := p.confirmSyncSuccess(successKeys, snapshotTimes, asyncDeleteCandidates)
+				confirmedKeys, confirmErr := p.confirmSyncSuccessWithCursor(successKeys, snapshotTimes, asyncDeleteCandidates, cursor, proofs)
 				if confirmErr != nil {
 					return confirmedKeys, errors.Join(err, confirmErr)
 				}
@@ -1938,7 +2396,7 @@ func (p *PrefixedBadgerDB[T]) syncBatchContext(ctx context.Context, items []*Syn
 			}
 		}()
 		if fatalErr := fatalObserver.err(); fatalErr != nil {
-			confirmedKeys, confirmErr := p.confirmSyncSuccess(successKeys, snapshotTimes, asyncDeleteCandidates)
+			confirmedKeys, confirmErr := p.confirmSyncSuccessWithCursor(successKeys, snapshotTimes, asyncDeleteCandidates, cursor, proofs)
 			if confirmErr != nil {
 				return confirmedKeys, errors.Join(fatalErr, confirmErr)
 			}
@@ -1947,7 +2405,7 @@ func (p *PrefixedBadgerDB[T]) syncBatchContext(ctx context.Context, items []*Syn
 		p.onSyncAfter(groupItems)
 	}
 
-	return p.confirmSyncSuccess(successKeys, snapshotTimes, asyncDeleteCandidates)
+	return p.confirmSyncSuccessWithCursor(successKeys, snapshotTimes, asyncDeleteCandidates, cursor, proofs)
 }
 
 func (p *PrefixedBadgerDB[T]) syncBatchWithTarget(items []*SyncQueueItem[T], target WriteBehindTarget[T]) ([]string, error) {
@@ -1955,6 +2413,12 @@ func (p *PrefixedBadgerDB[T]) syncBatchWithTarget(items []*SyncQueueItem[T], tar
 }
 
 func (p *PrefixedBadgerDB[T]) syncBatchWithTargetContext(ctx context.Context, items []*SyncQueueItem[T], target WriteBehindTarget[T]) ([]string, error) {
+	cursor := p.cursorStateForItems(items)
+	defer cursor.cancel(p.finishSyncQueueScan)
+	return p.syncBatchWithTargetContextCursor(ctx, items, target, cursor)
+}
+
+func (p *PrefixedBadgerDB[T]) syncBatchWithTargetContextCursor(ctx context.Context, items []*SyncQueueItem[T], target WriteBehindTarget[T], cursor *syncQueueCursorState) ([]string, error) {
 	snapshotTimes := make(map[string]time.Time, len(items))
 	proofs := make(map[string]*syncQueueReadProof, len(items))
 	for _, wrapper := range items {
@@ -1976,7 +2440,7 @@ func (p *PrefixedBadgerDB[T]) syncBatchWithTargetContext(ctx context.Context, it
 		return nil, err
 	}
 	candidates := p.collectSyncAfterDeleteCandidates(items, result.ConfirmedKeys)
-	confirmed, confirmErr := p.confirmSyncSuccess(result.ConfirmedKeys, snapshotTimes, candidates, proofs)
+	confirmed, confirmErr := p.confirmSyncSuccessWithCursor(result.ConfirmedKeys, snapshotTimes, candidates, cursor, proofs)
 	if confirmErr != nil {
 		return confirmed, errors.Join(err, confirmErr)
 	}
@@ -2085,6 +2549,10 @@ func (p *PrefixedBadgerDB[T]) currentSyncItems(items []*SyncQueueItem[T]) ([]*Sy
 }
 
 func (p *PrefixedBadgerDB[T]) confirmSyncSuccess(successKeys []string, snapshotTimes map[string]time.Time, candidates []syncAfterDeleteCandidate[T], proofs ...map[string]*syncQueueReadProof) ([]string, error) {
+	return p.confirmSyncSuccessWithCursor(successKeys, snapshotTimes, candidates, nil, proofs...)
+}
+
+func (p *PrefixedBadgerDB[T]) confirmSyncSuccessWithCursor(successKeys []string, snapshotTimes map[string]time.Time, candidates []syncAfterDeleteCandidate[T], cursor *syncQueueCursorState, proofs ...map[string]*syncQueueReadProof) ([]string, error) {
 	if len(successKeys) == 0 {
 		return successKeys, nil
 	}
@@ -2101,7 +2569,7 @@ func (p *PrefixedBadgerDB[T]) confirmSyncSuccess(successKeys []string, snapshotT
 			}
 		}
 	}
-	confirmedKeys, removedPending, deletedItems, err := p.batchConfirmSyncedStatusWithDirectDelete(successKeys, snapshotTimes, directDeleteItems, proofs...)
+	confirmedKeys, removedPending, deletedItems, err := p.batchConfirmSyncedStatusWithDirectDeleteCursor(successKeys, snapshotTimes, directDeleteItems, cursor, proofs...)
 	if err != nil {
 		logx.Errorf("更新同步状态失败（下次循环将重试这些记录）[prefix=%s]: %v", p.prefix, err)
 		return nil, err
@@ -3326,6 +3794,10 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatus(keys []string, snapshotTi
 }
 
 func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDelete(keys []string, snapshotTimes map[string]time.Time, directDeleteItems map[string]*T, proofs ...map[string]*syncQueueReadProof) ([]string, int, []*T, error) {
+	return p.batchConfirmSyncedStatusWithDirectDeleteCursor(keys, snapshotTimes, directDeleteItems, nil, proofs...)
+}
+
+func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDeleteCursor(keys []string, snapshotTimes map[string]time.Time, directDeleteItems map[string]*T, cursor *syncQueueCursorState, proofs ...map[string]*syncQueueReadProof) ([]string, int, []*T, error) {
 	if len(keys) == 0 {
 		return nil, 0, nil, nil
 	}
@@ -3341,6 +3813,7 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDelete(keys []st
 	}
 
 	now := time.Now()
+	stamp, stampErr := json.Marshal(now)
 
 	// ErrConflict 时最多重试 3 次（业务层并发写同一 key 时需要重试）
 	const maxRetries = 3
@@ -3348,11 +3821,16 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDelete(keys []st
 		confirmedKeys := make([]string, 0, len(keys))
 		removedPending := 0
 		var deletedItems []*T
+		var removedSQKeys map[string]bool
 		err := p.updateWriteBehindTransaction(func(txn *badger.Txn) error {
+			confirmedKeys = confirmedKeys[:0]
+			removedPending = 0
 			deletedItems = deletedItems[:0]
+			removedSQKeys = make(map[string]bool, len(keys))
 			// Badger事务内待写项的Version为readTs，不能将已改写的重复key误认原MVCC版本。
 			written := make(map[string]bool, len(keys))
 			for _, key := range keys {
+				sqKey := p.syncQueueKey(key)
 				item, err := txn.Get([]byte(key))
 				if err != nil {
 					if err == badger.ErrKeyNotFound {
@@ -3364,6 +3842,7 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDelete(keys []st
 						if removed {
 							removedPending++
 						}
+						removedSQKeys[sqKey] = true
 						confirmedKeys = append(confirmedKeys, key)
 						continue
 					}
@@ -3373,22 +3852,24 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDelete(keys []st
 
 				if directItem := directDeleteItems[key]; directItem != nil {
 					proofMatched := false
-					var wrapper SyncQueueItem[T]
-					if err = item.Value(func(val []byte) error {
-						if len(proofs) > 0 && !written[key] {
-							if version, ok := snapshotTimes[key]; ok && proofs[0][key].matches(p.manager.db, key, item.Version(), version, val) {
-								proofMatched = true
-								return nil
-							}
+					if len(proofs) > 0 && !written[key] {
+						if snapTime, ok := snapshotTimes[key]; ok && proofs[0][key].matchesMetadataOnly(p.manager.db, key, item.Version(), snapTime) {
+							proofMatched = true
 						}
-						return json.Unmarshal(val, &wrapper)
-					}); err != nil {
-						logx.Errorf("反序列化失败 [%s]: %v", key, err)
-						continue
 					}
 					if !proofMatched {
+						var wrapper SyncQueueItem[T]
+						if err = item.Value(func(val []byte) error {
+							return json.Unmarshal(val, &wrapper)
+						}); err != nil {
+							logx.Errorf("反序列化失败 [%s]: %v", key, err)
+							continue
+						}
 						if wrapper.IsSynced || wrapper.HandedOff {
-							_ = txn.Delete([]byte(p.syncQueueKey(key)))
+							if delErr := txn.Delete([]byte(sqKey)); delErr != nil && !errors.Is(delErr, badger.ErrKeyNotFound) {
+								return delErr
+							}
+							removedSQKeys[sqKey] = true
 							continue
 						}
 						if snapTime, ok := snapshotTimes[key]; ok && !wrapper.UpdatedAt.IsZero() && !wrapper.UpdatedAt.Equal(snapTime) {
@@ -3407,6 +3888,7 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDelete(keys []st
 					if removed {
 						removedPending++
 					}
+					removedSQKeys[sqKey] = true
 					confirmedKeys = append(confirmedKeys, key)
 					deletedItems = append(deletedItems, directItem)
 					continue
@@ -3416,9 +3898,9 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDelete(keys []st
 				var data []byte
 				fast := false
 				if err = item.Value(func(val []byte) error {
-					if len(proofs) > 0 && !written[key] {
+					if len(proofs) > 0 && !written[key] && stampErr == nil {
 						if version, ok := snapshotTimes[key]; ok && proofs[0][key].matches(p.manager.db, key, item.Version(), version, val) {
-							data, fast = markPlainSyncEnvelope(val, now)
+							data, fast = markPlainSyncEnvelopeWithStamp(val, stamp)
 							if fast {
 								return nil
 							}
@@ -3433,7 +3915,10 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDelete(keys []st
 				if !fast {
 					// 已同步，清理队列条目后跳过
 					if wrapper.IsSynced || wrapper.HandedOff {
-						_ = txn.Delete([]byte(p.syncQueueKey(key)))
+						if delErr := txn.Delete([]byte(sqKey)); delErr != nil && !errors.Is(delErr, badger.ErrKeyNotFound) {
+							return delErr
+						}
+						removedSQKeys[sqKey] = true
 						continue
 					}
 
@@ -3465,12 +3950,14 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDelete(keys []st
 				if removed {
 					removedPending++
 				}
+				removedSQKeys[sqKey] = true
 				confirmedKeys = append(confirmedKeys, key)
 			}
 			return nil
 		})
 
 		if err == nil {
+			cursor.finish(p.finishSyncQueueScan, removedSQKeys)
 			return confirmedKeys, removedPending, deletedItems, nil
 		}
 

@@ -25,13 +25,13 @@ type kafkaOffsetSlot struct {
 
 // kafkaPartitionTracker 按单调滑窗跟踪分区内连续已完成位点，仅推进连续前缀。
 type kafkaPartitionTracker struct {
-	mu           sync.Mutex
-	topic        string
-	partition    int32
-	pending      []kafkaOffsetSlot
-	lastCommit   kgo.EpochOffset
-	hasCommit    bool
-	dirty        bool
+	mu         sync.Mutex
+	topic      string
+	partition  int32
+	pending    []kafkaOffsetSlot
+	lastCommit kgo.EpochOffset
+	hasCommit  bool
+	dirty      bool
 }
 
 func newKafkaPartitionTracker(topic string, partition int32) *kafkaPartitionTracker {
@@ -178,6 +178,22 @@ func (t *kafkaPartitionTracker) peekCommit() (kgo.EpochOffset, bool) {
 	return t.lastCommit, true
 }
 
+// restoreDirtyIfUnchanged 在异步/同步位点提交失败时恢复脏标记，仅当尚未推进到更高位点时生效，
+// 避免并发推进后的更高水位或已成功的新提交被旧失败结果错误回滚。
+func (t *kafkaPartitionTracker) restoreDirtyIfUnchanged(failed kgo.EpochOffset) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.hasCommit && t.lastCommit.Offset <= failed.Offset {
+		t.dirty = true
+	}
+}
+
+func (t *kafkaPartitionTracker) isDirty() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.dirty
+}
+
 type kafkaKeyQueue struct {
 	key     string
 	mu      sync.Mutex
@@ -196,11 +212,12 @@ type kafkaConsumerRunner struct {
 	serialAll    bool
 	sem          chan struct{}
 
-	cl       *kgo.Client
-	ctx      context.Context
-	cancel   context.CancelFunc
-	commitCh chan struct{}
-	wg       sync.WaitGroup
+	cl                *kgo.Client
+	commitOffsetsSync func(ctx context.Context, offsets map[string]map[int32]kgo.EpochOffset, onDone func(*kgo.Client, *kmsg.OffsetCommitRequest, *kmsg.OffsetCommitResponse, error))
+	ctx               context.Context
+	cancel            context.CancelFunc
+	commitCh          chan struct{}
+	wg                sync.WaitGroup
 
 	partMu sync.Mutex
 	parts  map[int32]*kafkaPartitionRuntime
@@ -394,24 +411,119 @@ func (r *kafkaConsumerRunner) onLost(ctx context.Context, cl *kgo.Client, lost m
 	r.onRevoked(ctx, cl, lost)
 }
 
-func (r *kafkaConsumerRunner) run() {
+const minCommitInterval = 25 * time.Millisecond
+
+func (r *kafkaConsumerRunner) runCommitLoop() {
 	commitTicker := time.NewTicker(100 * time.Millisecond)
 	defer commitTicker.Stop()
 
+	var lastCommitAt time.Time
+	var coalesceTimer *time.Timer
+	var coalesceCh <-chan time.Time
+	defer func() {
+		if coalesceTimer != nil {
+			coalesceTimer.Stop()
+		}
+	}()
+
+	stopCoalesce := func() {
+		if coalesceCh == nil {
+			return
+		}
+		if coalesceTimer != nil && !coalesceTimer.Stop() {
+			select {
+			case <-coalesceTimer.C:
+			default:
+			}
+		}
+		coalesceCh = nil
+	}
+
+	drainNotify := func() {
+		select {
+		case <-r.commitCh:
+		default:
+		}
+	}
+
+	ctx := r.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	for {
+		if ctx.Err() != nil {
+			stopCoalesce()
+			r.flushCommits(true)
+			return
+		}
+
+		// 处于 25ms 合并窗口内时屏蔽 commitCh，避免突发消息持续唤醒提交协程。
+		var notifyCh <-chan struct{}
+		if coalesceCh == nil {
+			notifyCh = r.commitCh
+		}
+
+		select {
+		case <-ctx.Done():
+			stopCoalesce()
+			r.flushCommits(true)
+			return
+		case <-commitTicker.C:
+			if ctx.Err() != nil {
+				continue
+			}
+			stopCoalesce()
+			drainNotify()
+			if r.flushPendingCommits(false) {
+				lastCommitAt = time.Now()
+			}
+		case <-coalesceCh:
+			coalesceCh = nil
+			if ctx.Err() != nil {
+				continue
+			}
+			drainNotify()
+			if r.flushPendingCommits(false) {
+				lastCommitAt = time.Now()
+			}
+		case <-notifyCh:
+			if ctx.Err() != nil {
+				continue
+			}
+			elapsed := time.Since(lastCommitAt)
+			if lastCommitAt.IsZero() || elapsed >= minCommitInterval {
+				drainNotify()
+				if r.flushPendingCommits(false) {
+					lastCommitAt = time.Now()
+				}
+				continue
+			}
+			wait := minCommitInterval - elapsed
+			if wait > minCommitInterval {
+				wait = minCommitInterval
+			}
+			if coalesceTimer == nil {
+				coalesceTimer = time.NewTimer(wait)
+			} else {
+				if !coalesceTimer.Stop() {
+					select {
+					case <-coalesceTimer.C:
+					default:
+					}
+				}
+				coalesceTimer.Reset(wait)
+			}
+			coalesceCh = coalesceTimer.C
+		}
+	}
+}
+
+func (r *kafkaConsumerRunner) run() {
 	commitDone := make(chan struct{})
 	go func() {
 		defer close(commitDone)
-		for {
-			select {
-			case <-r.ctx.Done():
-				r.flushCommits(true)
-				return
-			case <-commitTicker.C:
-				r.flushCommits(false)
-			case <-r.commitCh:
-				r.flushCommits(false)
-			}
-		}
+		r.runCommitLoop()
 	}()
 
 	for {
@@ -457,7 +569,23 @@ func (r *kafkaConsumerRunner) cancelAndWaitPartitions() {
 	}
 }
 
+func (r *kafkaConsumerRunner) doCommitOffsetsSync(
+	ctx context.Context,
+	offsets map[string]map[int32]kgo.EpochOffset,
+	onDone func(*kgo.Client, *kmsg.OffsetCommitRequest, *kmsg.OffsetCommitResponse, error),
+) {
+	if r.commitOffsetsSync != nil {
+		r.commitOffsetsSync(ctx, offsets, onDone)
+		return
+	}
+	r.cl.CommitOffsetsSync(ctx, offsets, onDone)
+}
+
 func (r *kafkaConsumerRunner) flushCommits(syncCommit bool) {
+	_ = r.flushPendingCommits(syncCommit)
+}
+
+func (r *kafkaConsumerRunner) flushPendingCommits(syncCommit bool) bool {
 	r.partMu.Lock()
 	snapshot := make([]*kafkaPartitionTracker, 0, len(r.parts))
 	for _, pr := range r.parts {
@@ -466,46 +594,84 @@ func (r *kafkaConsumerRunner) flushCommits(syncCommit bool) {
 	r.partMu.Unlock()
 
 	topicMap := make(map[int32]kgo.EpochOffset)
+	committedTrackers := make(map[int32]*kafkaPartitionTracker, len(snapshot))
 	for _, tr := range snapshot {
 		if syncCommit {
 			if eo, ok := tr.peekCommit(); ok {
 				topicMap[tr.partition] = eo
+				committedTrackers[tr.partition] = tr
 			}
 			continue
 		}
 		if eo, ok := tr.takeCommit(); ok {
 			topicMap[tr.partition] = eo
+			committedTrackers[tr.partition] = tr
 		}
 	}
 	if len(topicMap) == 0 {
-		return
+		return false
 	}
+
 	offsets := map[string]map[int32]kgo.EpochOffset{r.topic: topicMap}
-	ctx := r.ctx
-	if syncCommit || ctx.Err() != nil {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-	}
+	var commitCtx context.Context
+	var cancel context.CancelFunc
 	if syncCommit {
-		var commitErr error
-		r.cl.CommitOffsetsSync(ctx, offsets, func(_ *kgo.Client, _ *kmsg.OffsetCommitRequest, _ *kmsg.OffsetCommitResponse, err error) {
-			commitErr = err
-		})
-		if commitErr != nil {
-			r.provider.deliveryMetrics.ackFailed.Add(1)
-		} else {
-			r.provider.deliveryMetrics.acked.Add(int64(len(topicMap)))
+		commitCtx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
+	} else {
+		parent := r.ctx
+		if parent == nil {
+			parent = context.Background()
 		}
-		return
+		commitCtx, cancel = context.WithTimeout(parent, 5*time.Second)
 	}
-	r.cl.CommitOffsets(ctx, offsets, func(_ *kgo.Client, _ *kmsg.OffsetCommitRequest, _ *kmsg.OffsetCommitResponse, err error) {
+	defer cancel()
+
+	var failed bool
+	var failedParts int64
+	r.doCommitOffsetsSync(commitCtx, offsets, func(_ *kgo.Client, _ *kmsg.OffsetCommitRequest, resp *kmsg.OffsetCommitResponse, err error) {
 		if err != nil {
-			r.provider.deliveryMetrics.ackFailed.Add(1)
-		} else {
-			r.provider.deliveryMetrics.acked.Add(int64(len(topicMap)))
+			failed = true
+			for part, eo := range topicMap {
+				if tr := committedTrackers[part]; tr != nil {
+					tr.restoreDirtyIfUnchanged(eo)
+				}
+			}
+			return
+		}
+		if resp == nil {
+			return
+		}
+		for _, topicResp := range resp.Topics {
+			if topicResp.Topic != r.topic {
+				continue
+			}
+			for _, partResp := range topicResp.Partitions {
+				if partResp.ErrorCode == 0 {
+					continue
+				}
+				if eo, ok := topicMap[partResp.Partition]; ok {
+					failedParts++
+					if tr := committedTrackers[partResp.Partition]; tr != nil {
+						tr.restoreDirtyIfUnchanged(eo)
+					}
+				}
+			}
 		}
 	})
+
+	if r.provider != nil {
+		if failed {
+			r.provider.deliveryMetrics.ackFailed.Add(1)
+		} else if failedParts > 0 {
+			r.provider.deliveryMetrics.ackFailed.Add(1)
+			if succeeded := int64(len(topicMap)) - failedParts; succeeded > 0 {
+				r.provider.deliveryMetrics.acked.Add(succeeded)
+			}
+		} else {
+			r.provider.deliveryMetrics.acked.Add(int64(len(topicMap)))
+		}
+	}
+	return true
 }
 
 func (r *kafkaConsumerRunner) recordKey(rec *kgo.Record) string {

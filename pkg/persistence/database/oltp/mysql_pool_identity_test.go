@@ -3,13 +3,15 @@ package oltp
 
 import (
 	"context"
-	"github.com/stretchr/testify/require"
 	"net"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // TestMySQLPoolIdentitySeparatesCredentials 验证认证、字符集及数据库隔离，同时保留同配置复用。
@@ -74,4 +76,97 @@ func TestMySQLPoolIdentityRejectsWrongCredentials(t *testing.T) {
 	wrong.Password = "not-a-valid-password"
 	_, err = NewMySQL(&wrong).GetDB()
 	require.Error(t, err, "错误凭据不得借用已认证连接")
+}
+
+// TestMySQLPoolIdentityCacheAndAllFields 验证身份缓存覆盖全部键字段、不修改入参 Config 且支持并发复用。
+func TestMySQLPoolIdentityCacheAndAllFields(t *testing.T) {
+	baseCfg := Config{
+		Host:              "127.0.0.1",
+		Port:              3306,
+		Username:          "cache_user",
+		Password:          "cache_secret",
+		Database:          "ignored_db",
+		Charset:           "",
+		Loc:               "",
+		InterpolateParams: false,
+	}
+	snapshot := baseCfg
+	baseKey := mysqlConnectionIdentity(&baseCfg, "orders")
+	require.Equal(t, snapshot, baseCfg, "缓存计算不得回写调用方 Config 默认值")
+	require.Equal(t, baseKey, mysqlConnectionIdentity(&baseCfg, "orders"))
+
+	cachedVal, ok := mysqlIdentityCache.Load(mysqlIdentityKey{
+		host:              "127.0.0.1",
+		username:          "cache_user",
+		password:          "cache_secret",
+		name:              "orders",
+		charset:           "utf8mb4",
+		loc:               "Local",
+		port:              3306,
+		interpolateParams: false,
+	})
+	require.True(t, ok, "首次计算后应写入 mysqlIdentityCache")
+	require.Equal(t, baseKey, cachedVal)
+
+	// 验证所有影响驱动连接语义的字段变更都不会误命中旧缓存
+	mutations := []struct {
+		name   string
+		dbName string
+		mutate func(*Config)
+	}{
+		{name: "host", dbName: "orders", mutate: func(c *Config) { c.Host = "127.0.0.2" }},
+		{name: "port", dbName: "orders", mutate: func(c *Config) { c.Port = 3307 }},
+		{name: "username", dbName: "orders", mutate: func(c *Config) { c.Username = "other_user" }},
+		{name: "password", dbName: "orders", mutate: func(c *Config) { c.Password = "other_secret" }},
+		{name: "dbName", dbName: "payments", mutate: func(c *Config) {}},
+		{name: "charset", dbName: "orders", mutate: func(c *Config) { c.Charset = "utf8" }},
+		{name: "loc", dbName: "orders", mutate: func(c *Config) { c.Loc = "UTC" }},
+		{name: "interpolateParams", dbName: "orders", mutate: func(c *Config) { c.InterpolateParams = true }},
+	}
+	for _, tc := range mutations {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := baseCfg
+			tc.mutate(&cfg)
+			require.NotEqual(t, baseKey, mysqlConnectionIdentity(&cfg, tc.dbName))
+		})
+	}
+
+	// 验证非键字段（显式默认字符集/时区、连接池与日志参数）复用同一缓存项
+	same := baseCfg
+	same.Database = "another_ignored_db"
+	same.Charset = "utf8mb4"
+	same.Loc = "Local"
+	same.ParseTime = true
+	same.MaxIdleConns = 32
+	same.MaxOpenConns = 64
+	same.MaxLifetime = time.Hour
+	same.IsLog = true
+	require.Equal(t, baseKey, mysqlConnectionIdentity(&same, "orders"))
+
+	// 验证 nil 配置安全兜底
+	require.NotEmpty(t, mysqlConnectionIdentity(nil, "nil_cfg"))
+
+	// 验证高并发读取缓存无数据竞争且返回一致标识
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				require.Equal(t, baseKey, mysqlConnectionIdentity(&baseCfg, "orders"))
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// BenchmarkMySQLConnectionIdentityCached 测量缓存命中时的身份计算耗时与分配开销。
+func BenchmarkMySQLConnectionIdentityCached(b *testing.B) {
+	cfg := &Config{Host: "127.0.0.1", Port: 3306, Username: "bench", Password: "secret"}
+	_ = mysqlConnectionIdentity(cfg, "orders")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = mysqlConnectionIdentity(cfg, "orders")
+	}
 }

@@ -105,8 +105,10 @@ func (p *PrefixedBadgerDB[T]) applyWriteOperationBatch(
 	needSync bool,
 ) (int, error) {
 	newQueueCount := 0
+	minSQKey := ""
 	err := p.updateWriteBehindTransactionKind(localCommitForeground, len(operations), func(txn *badger.Txn) error {
 		newQueueCount = 0
+		minSQKey = ""
 		// 每次实际事务（含TooBig二分重试）独立收集，不跨回滚/已提交前缀复用。
 		var groups map[string]struct{}
 		if p.disposition != nil {
@@ -151,6 +153,9 @@ func (p *PrefixedBadgerDB[T]) applyWriteOperationBatch(
 				continue
 			}
 			prepared := p.copyNewDispositionSnapshot(wrapper, data)
+			if sqKey := p.syncQueueKey(key); minSQKey == "" || sqKey < minSQKey {
+				minSQKey = sqKey
+			}
 			if _, exists := queued[key]; exists {
 				if err := p.ensureDispositionSnapshot(txn, key, prepared, groups); err != nil {
 					return err
@@ -166,10 +171,19 @@ func (p *PrefixedBadgerDB[T]) applyWriteOperationBatch(
 				newQueueCount++
 			}
 		}
-		return p.deleteEmptyDispositionGroups(txn, groups)
+		if err := p.deleteEmptyDispositionGroups(txn, groups); err != nil {
+			return err
+		}
+		if needSync && minSQKey != "" {
+			p.noteSyncQueueWrite(minSQKey)
+		}
+		return nil
 	})
 	if err != nil {
 		return 0, err
+	}
+	if needSync && minSQKey != "" {
+		p.noteSyncQueueWrite(minSQKey)
 	}
 	return newQueueCount, nil
 }

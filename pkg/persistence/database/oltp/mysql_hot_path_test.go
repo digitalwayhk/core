@@ -7,6 +7,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -380,5 +381,172 @@ func TestHealthProbeTimeoutDoesNotEvictPool(t *testing.T) {
 	checkConnectionHealth()
 	if got, ok := connManager.GetConnection(key); !ok || !sameConnectionPool(got, db) {
 		t.Fatal("健康探测超时关闭了共享池")
+	}
+}
+
+// TestConnectionManagerGetConnectionConcurrentRaceAndLastUsed 验证 GetConnection 的 RLock 无锁争用读取、1 秒节流原子更新 lastUsedUnix 及并发快照一致性。
+func TestConnectionManagerGetConnectionConcurrentRaceAndLastUsed(t *testing.T) {
+	manager := NewConnectionManager()
+	db, _ := newPingCountingGorm(t)
+
+	manager.SetConnection("hot", db)
+
+	staleTime := time.Now().Add(-2 * time.Second)
+	staleInfo := &ConnectionInfo{
+		DB:        db,
+		CreatedAt: staleTime,
+		LastUsed:  staleTime,
+	}
+	staleInfo.lastUsedUnix.Store(staleTime.UnixNano())
+	manager.mutex.Lock()
+	manager.connections["stale"] = staleInfo
+	manager.connections["literal_only"] = &ConnectionInfo{
+		DB:        db,
+		CreatedAt: staleTime,
+		LastUsed:  staleTime,
+	}
+	manager.mutex.Unlock()
+
+	// 在 1 秒窗口内再次访问不应触发 lastUsedUnix CAS 写入
+	hotInfo := manager.connections["hot"]
+	initialHotUnix := hotInfo.lastUsedUnix.Load()
+	if got, ok := manager.GetConnection("hot"); !ok || got != db {
+		t.Fatalf("GetConnection(hot) = %v, %v, want %p, true", got, ok, db)
+	}
+	if gotUnix := hotInfo.lastUsedUnix.Load(); gotUnix != initialHotUnix {
+		t.Fatalf("1s 节流期内不应改写 lastUsedUnix: got=%d want=%d", gotUnix, initialHotUnix)
+	}
+
+	// 并发调用 GetConnection、GetOrCreate 与 GetAllConnections，验证 -race 无竞争且快照读取最新原子时间
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			for j := 0; j < 200; j++ {
+				if got, ok := manager.GetConnection("hot"); !ok || got != db {
+					t.Errorf("concurrent GetConnection(hot) failed: %v, %v", got, ok)
+					return
+				}
+				if got, ok := manager.GetConnection("stale"); !ok || got != db {
+					t.Errorf("concurrent GetConnection(stale) failed: %v, %v", got, ok)
+					return
+				}
+				if got, err := manager.GetOrCreate("hot", func() (*gorm.DB, error) {
+					return nil, errors.New("must hit cache")
+				}); err != nil || got != db {
+					t.Errorf("concurrent GetOrCreate(hot) failed: %v, %v", got, err)
+					return
+				}
+				if j%20 == 0 {
+					snap := manager.GetAllConnections()
+					if snap["stale"] == nil || !snap["stale"].LastUsed.After(staleTime) {
+						t.Errorf("GetAllConnections 未反映原子更新后的 LastUsed")
+						return
+					}
+				}
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	snap := manager.GetAllConnections()
+	if snap["stale"] == nil || !snap["stale"].LastUsed.After(staleTime) {
+		t.Fatalf("stale 连接的 LastUsed 应已更新: got=%v staleTime=%v", snap["stale"], staleTime)
+	}
+	if snap["literal_only"] == nil || snap["literal_only"].LastUsed.Before(staleTime) {
+		t.Fatalf("直接构造的 ConnectionInfo 应保留有效 LastUsed: %v", snap["literal_only"])
+	}
+	if _, ok := manager.GetConnection("missing"); ok {
+		t.Fatal("不存在的 key 不应命中")
+	}
+}
+
+type tableProbeConnector struct {
+	queries atomic.Int32
+}
+
+func (c *tableProbeConnector) Connect(context.Context) (driver.Conn, error) {
+	return &tableProbeConn{connector: c}, nil
+}
+
+func (*tableProbeConnector) Driver() driver.Driver { return pingCountingDriver{} }
+
+type tableProbeConn struct {
+	connector *tableProbeConnector
+}
+
+func (*tableProbeConn) Prepare(string) (driver.Stmt, error) { return nil, driver.ErrSkip }
+func (*tableProbeConn) Close() error                        { return nil }
+func (*tableProbeConn) Begin() (driver.Tx, error)           { return nil, driver.ErrSkip }
+func (c *tableProbeConn) QueryContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.connector.queries.Add(1)
+	return &tableProbeCountRows{val: 1}, nil
+}
+
+type tableProbeCountRows struct {
+	val  int64
+	done bool
+}
+
+func (*tableProbeCountRows) Columns() []string { return []string{"count"} }
+func (*tableProbeCountRows) Close() error      { return nil }
+func (r *tableProbeCountRows) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	r.done = true
+	dest[0] = r.val
+	return nil
+}
+
+type hotPathTableProbe struct {
+	ID uint `gorm:"primaryKey"`
+}
+
+func (hotPathTableProbe) TableName() string { return "hot_path_probe" }
+
+// TestMySQLHasTableCacheAndForceMigrateEnv 验证热路径命中 tableCache 且运行时 t.Setenv("DB_FORCE_MIGRATE", "true") 仍可生效。
+func TestMySQLHasTableCacheAndForceMigrateEnv(t *testing.T) {
+	connector := &tableProbeConnector{}
+	sqlDB := sql.OpenDB(connector)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	db, err := gorm.Open(mysql.New(mysql.Config{
+		Conn:                      sqlDB,
+		SkipInitializeWithVersion: true,
+	}), &gorm.Config{DisableAutomaticPing: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	adapter := NewMySQL(&Config{
+		Host:     fmt.Sprintf("table-cache-%d", time.Now().UnixNano()),
+		Port:     3306,
+		Database: "hot_path",
+	})
+	adapter.Name = "hot_path"
+	adapter.db = db
+	connKey := adapter.getConnectionKey()
+	cacheKey := TableCacheKey{DBPath: connKey, TableName: "hot_path_probe"}
+	tableCache.Store(cacheKey, true)
+	t.Cleanup(func() { tableCache.Delete(cacheKey) })
+
+	if err := adapter.HasTable(&hotPathTableProbe{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := connector.queries.Load(); got != 0 {
+		t.Fatalf("命中 tableCache 时不应查询数据库: got=%d", got)
+	}
+
+	// 运行时动态设置 DB_FORCE_MIGRATE=true 必须跳过缓存重新探测表结构
+	t.Setenv("DB_FORCE_MIGRATE", "true")
+	if err := adapter.HasTable(&hotPathTableProbe{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := connector.queries.Load(); got == 0 {
+		t.Fatal("设置 DB_FORCE_MIGRATE=true 后必须跳过 tableCache 重新查询数据库")
 	}
 }

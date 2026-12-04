@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zeromicro/go-zero/core/logx"
@@ -46,9 +47,45 @@ type connectionCreation struct {
 	err  error
 }
 type ConnectionInfo struct {
-	DB        *gorm.DB
-	CreatedAt time.Time
-	LastUsed  time.Time
+	DB           *gorm.DB
+	CreatedAt    time.Time
+	LastUsed     time.Time
+	lastUsedUnix atomic.Int64
+}
+
+func newConnectionInfo(db *gorm.DB) *ConnectionInfo {
+	now := time.Now()
+	info := &ConnectionInfo{
+		DB:        db,
+		CreatedAt: now,
+		LastUsed:  now,
+	}
+	info.lastUsedUnix.Store(now.UnixNano())
+	return info
+}
+
+func (info *ConnectionInfo) touchLastUsed() {
+	if info == nil {
+		return
+	}
+	now := time.Now().UnixNano()
+	prev := info.lastUsedUnix.Load()
+	if now-prev >= int64(time.Second) {
+		info.lastUsedUnix.CompareAndSwap(prev, now)
+	}
+}
+
+func (info *ConnectionInfo) effectiveLastUsed() time.Time {
+	if info == nil {
+		return time.Time{}
+	}
+	last := info.LastUsed
+	if unixNano := info.lastUsedUnix.Load(); unixNano != 0 {
+		if t := time.Unix(0, unixNano); t.After(last) {
+			last = t
+		}
+	}
+	return last
 }
 
 func GetConnectionManager() *ConnectionManager {
@@ -58,20 +95,31 @@ func (cm *ConnectionManager) GetAllConnections() map[string]*ConnectionInfo {
 	cm.mutex.RLock()
 	defer cm.mutex.RUnlock()
 
-	// 返回连接的副本以避免并发修改
-	copy := make(map[string]*ConnectionInfo)
+	// 返回连接信息副本，合并原子更新的最后使用时间以避免并发读写竞争
+	snapshot := make(map[string]*ConnectionInfo, len(cm.connections))
 	for k, v := range cm.connections {
-		copy[k] = v
+		if v == nil {
+			continue
+		}
+		lastUsed := v.effectiveLastUsed()
+		cloned := &ConnectionInfo{
+			DB:        v.DB,
+			CreatedAt: v.CreatedAt,
+			LastUsed:  lastUsed,
+		}
+		if !lastUsed.IsZero() {
+			cloned.lastUsedUnix.Store(lastUsed.UnixNano())
+		}
+		snapshot[k] = cloned
 	}
-	return copy
+	return snapshot
 }
 func (cm *ConnectionManager) GetConnection(key string) (*gorm.DB, bool) {
-	cm.mutex.Lock()
-	defer cm.mutex.Unlock()
+	cm.mutex.RLock()
+	defer cm.mutex.RUnlock()
 
-	if info, exists := cm.connections[key]; exists {
-		//  更新最后使用时间
-		info.LastUsed = time.Now()
+	if info, exists := cm.connections[key]; exists && info != nil {
+		info.touchLastUsed()
 		return info.DB, true
 	}
 	return nil, false
@@ -83,9 +131,18 @@ func (cm *ConnectionManager) GetOrCreate(key string, create func() (*gorm.DB, er
 	if create == nil {
 		return nil, fmt.Errorf("connection factory is required")
 	}
+	cm.mutex.RLock()
+	if info, exists := cm.connections[key]; exists && info != nil && info.DB != nil {
+		info.touchLastUsed()
+		db := info.DB
+		cm.mutex.RUnlock()
+		return db, nil
+	}
+	cm.mutex.RUnlock()
+
 	cm.mutex.Lock()
-	if info, exists := cm.connections[key]; exists && info.DB != nil {
-		info.LastUsed = time.Now()
+	if info, exists := cm.connections[key]; exists && info != nil && info.DB != nil {
+		info.touchLastUsed()
 		db := info.DB
 		cm.mutex.Unlock()
 		return db, nil
@@ -106,13 +163,13 @@ func (cm *ConnectionManager) GetOrCreate(key string, create func() (*gorm.DB, er
 	var unused *gorm.DB
 	cm.mutex.Lock()
 	if createErr == nil {
-		if info, exists := cm.connections[key]; exists && info.DB != nil {
+		if info, exists := cm.connections[key]; exists && info != nil && info.DB != nil {
 			flight.db = info.DB
 			if !sameConnectionPool(info.DB, created) {
 				unused = created
 			}
 		} else {
-			cm.connections[key] = &ConnectionInfo{DB: created, CreatedAt: time.Now(), LastUsed: time.Now()}
+			cm.connections[key] = newConnectionInfo(created)
 			flight.db = created
 		}
 	} else {
@@ -161,11 +218,7 @@ func (cm *ConnectionManager) SetConnection(key string, db *gorm.DB) {
 
 	if db != nil {
 		// 连接池参数由 configureConnectionPool() 在 newDB() 中设置，此处不再覆盖
-		cm.connections[key] = &ConnectionInfo{
-			DB:        db,
-			CreatedAt: time.Now(),
-			LastUsed:  time.Now(),
-		}
+		cm.connections[key] = newConnectionInfo(db)
 	} else {
 		delete(cm.connections, key)
 	}

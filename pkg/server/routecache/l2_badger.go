@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/dgraph-io/badger/v4"
+	"github.com/dgraph-io/badger/v4/options"
 	"github.com/digitalwayhk/core/internal/badgeropen"
 	"github.com/digitalwayhk/core/pkg/server/config"
 )
@@ -43,7 +44,17 @@ func NewBadgerL2(cfg config.RouteCacheL2Config) (*BadgerL2, error) {
 		return nil, err
 	}
 	open := func() (*badger.DB, error) {
-		return badgeropen.Open(badger.DefaultOptions(cfg.Path).WithLogger(nil))
+		opts := badger.DefaultOptions(cfg.Path).
+			WithLogger(nil).
+			WithCompression(options.None).
+			WithBlockCacheSize(0).
+			WithIndexCacheSize(8 << 20).
+			WithMemTableSize(8 << 20).
+			WithNumMemtables(2).
+			WithBaseTableSize(2 << 20).
+			WithNumCompactors(2)
+		opts.TableSizeMultiplier = 1
+		return badgeropen.Open(opts)
 	}
 	db, err := open()
 	if err != nil && cfg.CorruptionPolicy == "reset" {

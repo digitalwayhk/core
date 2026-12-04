@@ -80,3 +80,146 @@ func TestLoadSkipCountExecutesOneSelect(t *testing.T) {
 	require.NotContains(t, sql, "COUNT(")
 	require.Equal(t, 1, strings.Count(sql, "SELECT"), statements.String())
 }
+
+type filteredScopeRecord struct {
+	ID        uint `gorm:"primaryKey"`
+	AccountID string
+	Name      string
+}
+
+func (filteredScopeRecord) TableName() string { return "filtered_scope_records" }
+
+func (*filteredScopeRecord) ScopesHandler() func(*gorm.DB) *gorm.DB {
+	// 返回带 Where 的 clone==0 DB，验证 Count 与 Find 不会互相污染 Statement
+	return func(db *gorm.DB) *gorm.DB {
+		return db.Where("account_id = ?", "account-a")
+	}
+}
+
+type nilScopeRecord struct {
+	ID   uint `gorm:"primaryKey"`
+	Name string
+}
+
+func (*nilScopeRecord) ScopesHandler() func(*gorm.DB) *gorm.DB {
+	return nil
+}
+
+type customTableScopeRecord struct {
+	ID   uint `gorm:"primaryKey"`
+	Name string
+}
+
+func (*customTableScopeRecord) ScopesHandler() func(*gorm.DB) *gorm.DB {
+	return func(db *gorm.DB) *gorm.DB {
+		return db.Table("custom_scoped_records")
+	}
+}
+
+// TestApplyPaginateBoundaries 验证 applyPaginate 与原 paginate 边界语义完全一致并直接写入 Offset/Limit。
+func TestApplyPaginateBoundaries(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&scopedLoadRecord{}))
+	for i := 1; i <= 15; i++ {
+		require.NoError(t, db.Create(&scopedLoadRecord{ID: uint(i), AccountID: "a", Name: "n"}).Error)
+	}
+
+	var pageZero []scopedLoadRecord
+	require.NoError(t, applyPaginate(db.Model(&scopedLoadRecord{}), 0, 0).Order("id ASC").Find(&pageZero).Error)
+	require.Len(t, pageZero, 10, "size<=0 应沿用默认页大小 10")
+	require.Equal(t, uint(1), pageZero[0].ID)
+
+	var negativePage []scopedLoadRecord
+	require.NoError(t, applyPaginate(db.Model(&scopedLoadRecord{}), -3, -5).Order("id ASC").Find(&negativePage).Error)
+	require.Len(t, negativePage, 10, "负页码与负页大小应回退到第 1 页与默认 10")
+	require.Equal(t, uint(1), negativePage[0].ID)
+
+	var pageTwo []scopedLoadRecord
+	require.NoError(t, applyPaginate(db.Model(&scopedLoadRecord{}), 2, 5).Order("id ASC").Find(&pageTwo).Error)
+	require.Len(t, pageTwo, 5)
+	require.Equal(t, uint(6), pageTwo[0].ID)
+	require.Equal(t, uint(10), pageTwo[4].ID)
+
+	// 验证 size > 5000 被上限截断为 5000
+	drySQL := db.Session(&gorm.Session{DryRun: true})
+	stmt := applyPaginate(drySQL.Model(&scopedLoadRecord{}), 1, 9999).Find(&pageZero).Statement
+	require.Contains(t, strings.ToUpper(stmt.SQL.String()), "LIMIT 5000")
+}
+
+// TestLoadScopedAndUnscopedEmptyWhereOrder 验证空 WhereList 不生成空 WHERE 且带 Scopes 的 Count/Find 相互隔离。
+func TestLoadScopedAndUnscopedEmptyWhereOrder(t *testing.T) {
+	var statements bytes.Buffer
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.New(
+		log.New(&statements, "", 0),
+		logger.Config{SlowThreshold: time.Second, LogLevel: logger.Info},
+	)})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&scopedLoadRecord{}, &filteredScopeRecord{}))
+	require.NoError(t, db.Create(&scopedLoadRecord{ID: 1, AccountID: "a", Name: "beta"}).Error)
+	require.NoError(t, db.Create(&scopedLoadRecord{ID: 2, AccountID: "a", Name: "alpha"}).Error)
+	require.NoError(t, db.Create(&filteredScopeRecord{ID: 1, AccountID: "account-a", Name: "one"}).Error)
+	require.NoError(t, db.Create(&filteredScopeRecord{ID: 2, AccountID: "account-b", Name: "two"}).Error)
+	require.NoError(t, db.Create(&filteredScopeRecord{ID: 3, AccountID: "account-a", Name: "three"}).Error)
+
+	// 1. IScopes + SkipCount + 空 WhereList + 显式排序
+	statements.Reset()
+	q1 := &types.SearchItem{Page: 1, Size: 10, Model: &scopedLoadRecord{}, SkipCount: true}
+	q1.AddSortN("Name", false)
+	var r1 []*scopedLoadRecord
+	require.NoError(t, load(db, q1, &r1))
+	require.Len(t, r1, 2)
+	require.Equal(t, "alpha", r1[0].Name)
+	sql1 := strings.ToUpper(statements.String())
+	require.NotContains(t, sql1, " WHERE ")
+	require.Contains(t, sql1, "ORDER BY")
+
+	// 2. IScopes（返回带 Where 的 clone==0 DB）+ Count + Find 协同工作
+	statements.Reset()
+	q2 := &types.SearchItem{Page: 1, Size: 1, Model: &filteredScopeRecord{}, SkipCount: false}
+	var r2 []*filteredScopeRecord
+	require.NoError(t, load(db, q2, &r2))
+	require.EqualValues(t, 2, q2.Total)
+	require.Len(t, r2, 1)
+	require.Equal(t, "account-a", r2[0].AccountID)
+	require.Equal(t, uint(3), r2[0].ID, "默认排序 id DESC 应返回 account-a 最新一条")
+
+	// 3. 非 IScopes + 空 WhereList
+	statements.Reset()
+	q3 := &types.SearchItem{Page: 1, Size: 10, Model: &changingHashRecord{}, SkipCount: true}
+	require.NoError(t, db.AutoMigrate(&changingHashRecord{}))
+	require.NoError(t, db.Create(&changingHashRecord{ID: 1, Name: "u1", Hashcode: "h1"}).Error)
+	statements.Reset()
+	var r3 []*changingHashRecord
+	require.NoError(t, load(db, q3, &r3))
+	require.Len(t, r3, 1)
+	require.NotContains(t, strings.ToUpper(statements.String()), " WHERE ")
+}
+
+// TestDataScopesNilAndTableFallback 验证 createData/updateData/deleteData 内联 ScopesHandler 支持 nil 回退与自定义表作用域。
+func TestDataScopesNilAndTableFallback(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&nilScopeRecord{}))
+	require.NoError(t, db.Table("custom_scoped_records").AutoMigrate(&customTableScopeRecord{}))
+
+	nilRec := &nilScopeRecord{ID: 1, Name: "init"}
+	require.NoError(t, createData(db, nilRec))
+	nilRec.Name = "updated"
+	require.NoError(t, updateData(db, nilRec))
+	var gotNil nilScopeRecord
+	require.NoError(t, db.First(&gotNil, 1).Error)
+	require.Equal(t, "updated", gotNil.Name)
+	require.NoError(t, deleteData(db, nilRec))
+	require.ErrorIs(t, db.First(&gotNil, 1).Error, gorm.ErrRecordNotFound)
+
+	scopedRec := &customTableScopeRecord{ID: 10, Name: "scoped-init"}
+	require.NoError(t, createData(db, scopedRec))
+	scopedRec.Name = "scoped-updated"
+	require.NoError(t, updateData(db, scopedRec))
+	var gotScoped customTableScopeRecord
+	require.NoError(t, db.Table("custom_scoped_records").First(&gotScoped, 10).Error)
+	require.Equal(t, "scoped-updated", gotScoped.Name)
+	require.NoError(t, deleteData(db, scopedRec))
+	require.ErrorIs(t, db.Table("custom_scoped_records").First(&gotScoped, 10).Error, gorm.ErrRecordNotFound)
+}
