@@ -3,8 +3,12 @@ package manage
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/digitalwayhk/core/pkg/server/router"
 	"github.com/digitalwayhk/core/pkg/server/smodels"
 	servertype "github.com/digitalwayhk/core/pkg/server/types"
 	manageservice "github.com/digitalwayhk/core/service/manage"
@@ -133,4 +137,38 @@ func (s *manageRoleBindingStoreStub) EnsurePermissions(_ context.Context, rows [
 
 func permissionBindingKey(roleCode, service, path, command string) string {
 	return roleCode + "\x00" + service + "\x00" + path + "\x00" + command
+}
+
+func TestBindMenuThroughRouterExecRetainsControllerOwner(t *testing.T) {
+	role := smodels.NewManageRoleModel()
+	role.Code = "ops.operator"
+	role.Enabled = true
+	role.Policy = servertype.ManageRolePolicyExplicit
+	menu := smodels.NewMenuModel()
+	menu.Url = "/api/manage/orders/ordermanage"
+	for _, command := range []string{"view", "search"} {
+		permission := smodels.NewPermissionsModel()
+		permission.Name = command
+		permission.Url = menu.Url + "/" + command
+		menu.Permissions = append(menu.Permissions, permission)
+	}
+	store := &manageRoleBindingStoreStub{role: role, menu: menu}
+	manager := NewManageRolePermissionManage()
+	manager.bindingStore = store
+
+	var bindRoute servertype.IRouter
+	for _, r := range manager.Routers() {
+		if r.RouterInfo().GetCommand() == "bindmenu" {
+			bindRoute = r
+			break
+		}
+	}
+	require.NotNil(t, bindRoute)
+	info := bindRoute.RouterInfo()
+	info.Freeze("server")
+
+	req := httptest.NewRequest(http.MethodPost, info.GetPath(), strings.NewReader(`{"roleCode":"ops.operator","service":"orders","path":"/api/manage/orders/ordermanage"}`))
+	resp := info.Exec(router.NewRequest(&router.ServiceRouter{}, req))
+	require.True(t, resp.GetSuccess(), "BindMenu via RouterInfo.Exec must keep controller owner: %v", resp.GetError())
+	require.Len(t, store.saved, 2)
 }

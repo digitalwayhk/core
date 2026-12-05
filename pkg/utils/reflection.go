@@ -231,12 +231,15 @@ func GetPropertyValue(target interface{}, name string) interface{} {
 
 // SetPropertyValue 按不区分大小写的字段名转换并设置值。
 func SetPropertyValue(sender interface{}, name string, value interface{}) error {
+	if isNilInterfaceValue(value) {
+		return nil
+	}
 	stype, sv := GetTypeAndValue(sender)
 	if stype != nil && sv.IsValid() && stype.Kind() == reflect.Struct {
 		vv := sv.FieldByNameFunc(func(fieldName string) bool {
 			return strings.EqualFold(fieldName, name)
 		})
-		if vv.CanSet() && value != nil {
+		if vv.CanSet() {
 			v, err := valueToTypeValue(value, vv.Type())
 			if err != nil {
 				return fmt.Errorf("设置%s属性值%v异常:%s", name, value, err)
@@ -245,6 +248,19 @@ func SetPropertyValue(sender interface{}, name string, value interface{}) error 
 		}
 	}
 	return nil
+}
+
+func isNilInterfaceValue(value interface{}) bool {
+	if value == nil {
+		return true
+	}
+	rv := reflect.ValueOf(value)
+	switch rv.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Slice, reflect.Map, reflect.Chan, reflect.Func:
+		return rv.IsNil()
+	default:
+		return false
+	}
 }
 
 func valueToTypeValue(value interface{}, changeType reflect.Type) (reflect.Value, error) {

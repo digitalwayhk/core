@@ -21,6 +21,16 @@ func (m *ownedRuntimeMetrics) add(r *ownership.Runtime) {
 	defer m.mu.Unlock()
 	m.runtimes = append(m.runtimes, r)
 }
+func (m *ownedRuntimeMetrics) remove(r *ownership.Runtime) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i, cur := range m.runtimes {
+		if cur == r {
+			m.runtimes = append(m.runtimes[:i], m.runtimes[i+1:]...)
+			return
+		}
+	}
+}
 
 // RuntimeMetricSnapshot 汇总本实例有限运行时，保留累计计数与实际在途数。
 func (m *ownedRuntimeMetrics) RuntimeMetricSnapshot(ctx context.Context) observability.RuntimeComponentSnapshot {

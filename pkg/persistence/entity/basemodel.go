@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/digitalwayhk/core/pkg/persistence/types"
+	servertypes "github.com/digitalwayhk/core/pkg/server/types"
 	"github.com/digitalwayhk/core/pkg/utils"
 )
 
@@ -40,22 +41,22 @@ func (own *BaseModel) GetHash() string {
 
 func (own *BaseModel) AddValid() error {
 	if own.ID == 0 {
-		return errors.New("id不能为空")
+		return servertypes.NewPublicError(servertypes.ErrorKindValidation, servertypes.PublicCodeValidation, "id不能为空", errors.New("id不能为空"))
 	}
 	if own.Code == "" {
-		return errors.New("code不能为空")
+		return servertypes.NewPublicError(servertypes.ErrorKindValidation, servertypes.PublicCodeValidation, "code不能为空", errors.New("code不能为空"))
 	}
 	return nil
 }
 func (own *BaseModel) UpdateValid(old interface{}) error {
 	if own.Code == "" {
-		return errors.New("code不能为空")
+		return servertypes.NewPublicError(servertypes.ErrorKindValidation, servertypes.PublicCodeValidation, "code不能为空", errors.New("code不能为空"))
 	}
 	return nil
 }
 func (own *BaseModel) RemoveValid() error {
 	if own.State > 0 {
-		return errors.New("当前状态不能删除")
+		return servertypes.NewPublicError(servertypes.ErrorKindBusiness, servertypes.PublicCodeBusiness, "当前状态不能删除", errors.New("当前状态不能删除"))
 	}
 	return nil
 }

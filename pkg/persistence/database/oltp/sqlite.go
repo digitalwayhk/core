@@ -3,6 +3,8 @@ package oltp
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -428,10 +430,13 @@ func (own *Sqlite) Load(item *types.SearchItem, result interface{}) error {
 	}
 
 	if item.IsStatistical {
+		if own.isTansaction && own.tx != nil {
+			return sum(own.tx, item, result)
+		}
 		return sum(own.db, item, result)
 	}
 
-	if own.isTansaction {
+	if own.isTansaction && own.tx != nil {
 		return load(own.tx, item, result)
 	}
 
@@ -587,7 +592,11 @@ func (own *Sqlite) Raw(sql string, data interface{}) error {
 		return err
 	}
 
-	return own.db.Raw(sql).Scan(data).Error
+	db := own.db
+	if own.isTansaction && own.tx != nil {
+		db = own.tx
+	}
+	return db.Raw(sql).Scan(data).Error
 }
 
 // Exec 执行 SQL
@@ -602,7 +611,11 @@ func (own *Sqlite) Exec(sql string, data interface{}) error {
 		return err
 	}
 
-	return own.db.Exec(sql, data).Error
+	db := own.db
+	if own.isTansaction && own.tx != nil {
+		db = own.tx
+	}
+	return db.Exec(sql, data).Error
 }
 
 // Clone 返回一个共享底层连接池但拥有独立事务状态的新实例，
@@ -611,6 +624,7 @@ func (own *Sqlite) Clone() types.IDataAction {
 	clone := &Sqlite{
 		Name:         own.Name,
 		Size:         own.Size,
+		MmapSize:     own.MmapSize,
 		UpdateTime:   own.UpdateTime,
 		Path:         own.Path,
 		tables:       own.tables,
@@ -665,10 +679,10 @@ func (own *Sqlite) Commit() error {
 
 // Rollback 回滚事务
 func (own *Sqlite) Rollback() error {
+	own.isTansaction = false
 	if own.tx != nil {
 		err := own.tx.Rollback().Error
 		own.tx = nil
-		own.isTansaction = false
 		return err
 	}
 	return nil
@@ -767,9 +781,27 @@ func (own *Sqlite) GetDBName(data interface{}) error {
 
 // getPath 获取数据库路径
 func (own *Sqlite) getPath() (string, error) {
-	key := own.Name
+	key := strings.TrimSpace(own.Name)
 	if key == "" {
 		key = "models"
+	}
+	if own.fixedName && filepath.IsAbs(key) {
+		slash := filepath.ToSlash(key)
+		for _, seg := range strings.Split(slash, "/") {
+			if seg == ".." {
+				return "", errors.New("invalid db path")
+			}
+		}
+		cleaned := filepath.Clean(key)
+		if cleaned == string(filepath.Separator) {
+			return "", errors.New("invalid db path")
+		}
+		if err := os.MkdirAll(filepath.Dir(cleaned), 0o750); err != nil {
+			return "", errors.New("create db dir error:" + err.Error())
+		}
+		dns := strings.TrimSuffix(cleaned, ".ldb") + ".ldb"
+		own.Path = dns
+		return dns, nil
 	}
 
 	path, err := local.GetDbPath(key)

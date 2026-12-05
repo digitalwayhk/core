@@ -227,14 +227,49 @@ func (m *MySQL) GetSyncPoolKey(data interface{}) string {
 		if dbName == "" {
 			dbName = idb.GetLocalDBName()
 		}
+		if validateMySQLDBName(dbName) != nil {
+			return ""
+		}
 	}
 	if dbName == "" {
 		dbName = m.Name
 	}
-	if dbName == "" {
+	if validateMySQLDBName(dbName) != nil {
 		return ""
 	}
 	return m.storageKey(dbName)
+}
+
+func validateMySQLDBName(name string) error {
+	if name == "" {
+		return errors.New("db name is empty")
+	}
+	if name == "__unbound_market__" {
+		return errors.New("db name is unbound")
+	}
+	if len(name) > 64 {
+		return fmt.Errorf("invalid mysql database name: %q", name)
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return fmt.Errorf("invalid mysql database name: %q", name)
+		}
+	}
+	return nil
+}
+
+func validateMySQLCharset(charset string) error {
+	if len(charset) == 0 || len(charset) > 32 {
+		return fmt.Errorf("invalid mysql charset: %q", charset)
+	}
+	for i := 0; i < len(charset); i++ {
+		c := charset[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return fmt.Errorf("invalid mysql charset: %q", charset)
+		}
+	}
+	return nil
 }
 
 // ==================== 核心方法（与 SQLite 保持一致）====================
@@ -403,26 +438,32 @@ func (m *MySQL) GetDBName(data interface{}) error {
 
 func (m *MySQL) resolveDBName(data interface{}) (string, error) {
 	// 1⃣ config 中硬编码的数据库名优先级最高（静态配置场景）
-	if m.config.Database != "" {
+	if m.config != nil && m.config.Database != "" {
+		if err := validateMySQLDBName(m.config.Database); err != nil {
+			return "", err
+		}
 		return m.config.Database, nil
 	}
 
-	// 2⃣ 从模型动态获取数据库名（多库路由场景：每次调用都取，不缓存）
-	// 先于静态缓存 m.Name 检查，确保 TradeRecordModel/OrderDoneRecordModel
-	// 等多交易对模型能按各自的 GetRemoteDBName() 路由到正确的库，
-	// 而不会被第一次调用时的结果固化。
-	if idb, ok := data.(types.IDBName); ok {
-		dbName := idb.GetRemoteDBName()
-		if dbName == "" {
-			dbName = idb.GetLocalDBName()
-		}
-		if dbName != "" {
+	// 2⃣ 从模型动态获取数据库名（多库路由场景：fail-closed，实现 IDBName 时为空/未绑定/非法即报错，不得回退 m.Name）
+	if data != nil {
+		if idb, ok := data.(types.IDBName); ok {
+			dbName := idb.GetRemoteDBName()
+			if dbName == "" {
+				dbName = idb.GetLocalDBName()
+			}
+			if err := validateMySQLDBName(dbName); err != nil {
+				return "", err
+			}
 			return dbName, nil
 		}
 	}
 
-	// 3⃣ 使用缓存的 m.Name（模型未提供 GetRemoteDBName 时的兜底）
+	// 3⃣ 仅未实现 IDBName 时（如 nil 管理调用或切片）使用并校验缓存 m.Name
 	if m.Name != "" {
+		if err := validateMySQLDBName(m.Name); err != nil {
+			return "", err
+		}
 		return m.Name, nil
 	}
 
@@ -679,9 +720,9 @@ func (m *MySQL) getConnectionKey() string {
 
 // ensureDatabase 确保数据库存在
 func (m *MySQL) ensureDatabase(db *gorm.DB) error {
-	//  验证数据库名不为空
-	if m.Name == "" {
-		return errors.New("database name is empty, cannot create database")
+	//  验证数据库名合法性，防止非法标识符拼入 DDL
+	if err := validateMySQLDBName(m.Name); err != nil {
+		return fmt.Errorf("invalid database name: %w", err)
 	}
 
 	// 检查数据库是否存在
@@ -696,6 +737,9 @@ func (m *MySQL) ensureDatabase(db *gorm.DB) error {
 		charset := m.config.Charset
 		if charset == "" {
 			charset = "utf8mb4"
+		}
+		if err := validateMySQLCharset(charset); err != nil {
+			return err
 		}
 		createSQL := fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s` CHARACTER SET %s COLLATE %s_general_ci",
 			m.Name, charset, charset)
@@ -781,6 +825,28 @@ func (m *MySQL) hasTableWithResolved(model interface{}, dbNameResolved bool, con
 		if _, cached := tableCache.Load(cacheKey); cached {
 			return nil
 		}
+	}
+
+	if m.isTansaction {
+		// 事务内严禁执行 CreateTable / safeAutoMigrate 等会引发 MySQL 隐式提交的 DDL；
+		// 仅通过当前连接查询表是否存在，存在则写入缓存，缺失则立即报错。
+		queryDB := m.tx
+		if queryDB == nil {
+			queryDB = m.db
+		}
+		if queryDB == nil {
+			return errors.New("transaction database connection is nil")
+		}
+		var count int64
+		if err := queryDB.Raw("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = ? AND table_name = ?",
+			m.Name, tableName).Scan(&count).Error; err != nil {
+			return err
+		}
+		if count > 0 {
+			tableCache.Store(cacheKey, true)
+			return nil
+		}
+		return fmt.Errorf("表 %s.%s 不存在，事务内禁止执行建表 DDL", m.Name, tableName)
 	}
 
 	migrationLock.Lock()
@@ -992,21 +1058,26 @@ func (m *MySQL) Load(item *types.SearchItem, result interface{}) error {
 		return err
 	}
 	if item.IsStatistical {
-		runSum := func() error { return sum(m.db, item, result) }
+		runSum := func() error {
+			if m.isTansaction && m.tx != nil {
+				return sum(m.tx, item, result)
+			}
+			return sum(m.db, item, result)
+		}
 		return m.retryReadAfterConnectionError(runSum(), m.isTansaction, runSum)
 	}
 
 	runLoad := func() error {
-		if m.isTansaction {
+		if m.isTansaction && m.tx != nil {
 			return load(m.tx, item, result)
 		}
 		return load(m.db, item, result)
 	}
 
 	loadErr := runLoad()
-	if loadErr != nil && m.isTableNotExistsError(loadErr) {
+	if loadErr != nil && !m.isTansaction && m.isTableNotExistsError(loadErr) {
 		// ensureTable 建表后仍收到 Error 1146（极罕见，如并发 DROP 或路由切库）
-		// 清除缓存强制重建，然后重试一次
+		// 清除缓存强制重建，然后重试一次（事务内禁止执行建表 DDL）
 		logx.Infof(" Load 检测到表不存在，尝试重建: %v", loadErr)
 		tableName := modelTableName(m.db.NamingStrategy, reflect.TypeOf(item.Model))
 		if connKey == "" {
@@ -1027,7 +1098,13 @@ func (m *MySQL) Raw(sql string, data interface{}) error {
 	if err != nil {
 		return err
 	}
-	runRaw := func() error { return m.db.Raw(sql).Scan(data).Error }
+	runRaw := func() error {
+		db := m.db
+		if m.isTansaction && m.tx != nil {
+			db = m.tx
+		}
+		return db.Raw(sql).Scan(data).Error
+	}
 	return m.retryReadAfterConnectionError(runRaw(), m.isTansaction, runRaw)
 }
 
@@ -1036,7 +1113,11 @@ func (m *MySQL) Exec(sql string, data interface{}) error {
 	if err != nil {
 		return err
 	}
-	err = m.db.Exec(sql, data).Error
+	execDB := m.db
+	if m.isTansaction && m.tx != nil {
+		execDB = m.tx
+	}
+	err = execDB.Exec(sql, data).Error
 	if !m.isTansaction && isConnectionError(err) {
 		// Exec 可承载任意写入，连接错误时提交结果未知，不得自动重放。
 		m.forgetFailedConnection(err)
@@ -1050,14 +1131,14 @@ func (m *MySQL) Exec(sql string, data interface{}) error {
 func (m *MySQL) Clone() types.IDataAction {
 	clone := &MySQL{
 		Name:         m.Name,
-		txDBName:     m.txDBName,
+		txDBName:     "",
 		tables:       m.tables, // 共享表缓存（map 只读，无并发写）
 		IsLog:        m.IsLog,
 		config:       m.config, // 共享配置（只读）
 		isClone:      true,     // 标记为 clone，ensureValidConnection 时用 Session 包装
-		isTansaction: m.isTansaction,
-		txOptions:    m.txOptions,
-		// tx、isTansaction、UpdateTime 均由新实例独立持有
+		isTansaction: false,
+		tx:           nil,
+		txOptions:    nil,
 	}
 	if m.db != nil {
 		// Session(NewDB:true) 创建独立 Statement 但共享底层 *sql.DB 连接池的新实例，
@@ -1096,6 +1177,13 @@ func (m *MySQL) TransactionWithOptions(opts *sql.TxOptions) error {
 
 // errorHandler 错误处理（MySQL 版本 - 增强版）
 func (m *MySQL) errorHandler(err error, data interface{}, fn func(db *gorm.DB, data interface{}) error) error {
+	if m.isTansaction {
+		// 事务内禁止执行 HasTable/CreateTable 等 DDL（会隐式提交）或向 m.db 重放写入
+		if err == nil && m.tx != nil {
+			return fn(m.tx, data)
+		}
+		return err
+	}
 	if err == nil {
 		return fn(m.db, data)
 	}
@@ -1206,6 +1294,9 @@ func (m *MySQL) Insert(data interface{}) error {
 
 	//  只有在插入失败时才检查表
 	if insertErr != nil {
+		if m.isTansaction {
+			return normalizePersistenceError(insertErr)
+		}
 		// 检查是否是"表不存在"错误
 		if m.isTableNotExistsError(insertErr) {
 			// 创建表
@@ -1276,6 +1367,9 @@ func (m *MySQL) Update(data interface{}) error {
 	}
 
 	if updateErr != nil {
+		if m.isTansaction {
+			return normalizePersistenceError(updateErr)
+		}
 		if m.isTableNotExistsError(updateErr) {
 			if err := m.ensureTable(data); err != nil {
 				return normalizePersistenceError(err)
@@ -1310,6 +1404,9 @@ func (m *MySQL) Delete(data interface{}) error {
 		if m.isTableNotExistsError(deleteErr) {
 			// 删除操作遇到表不存在，直接返回成功（表都不存在了）
 			return nil
+		}
+		if m.isTansaction {
+			return normalizePersistenceError(deleteErr)
 		}
 		return normalizePersistenceError(m.errorHandler(deleteErr, data, deleteData))
 	}
@@ -1352,6 +1449,9 @@ func (m *MySQL) Rollback() error {
 
 // DeleteDB 删除数据库
 func (m *MySQL) DeleteDB() error {
+	if err := validateMySQLDBName(m.Name); err != nil {
+		return fmt.Errorf("cannot drop database with invalid name: %w", err)
+	}
 	// 关闭所有连接
 	if err := m.closeAllConnections(); err != nil {
 		logx.Errorf("关闭数据库连接失败: %v", err)

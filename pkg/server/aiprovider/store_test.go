@@ -117,6 +117,21 @@ func TestMergeProbeInputKeepsStoredKey(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "m2", merged.Model)
 	require.Equal(t, "stored", merged.APIKey)
+
+	_, err = MergeProbeInput(Config{
+		Model:   "m2",
+		BaseURL: "https://attacker.example.com/v1",
+		APIKey:  MaskedAPIKey,
+	})
+	require.Error(t, err, "changing BaseURL without supplying explicit apiKey must fail closed")
+
+	explicit, err := MergeProbeInput(Config{
+		Model:   "m2",
+		BaseURL: "https://other.example.com/v1",
+		APIKey:  "explicit-key",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "explicit-key", explicit.APIKey)
 }
 
 func TestProxyChatCompletionsForwardsWithServerKeyAndModel(t *testing.T) {

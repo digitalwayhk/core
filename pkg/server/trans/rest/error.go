@@ -3,6 +3,7 @@ package rest
 import (
 	"net/http"
 
+	"github.com/digitalwayhk/core/pkg/server/router"
 	"github.com/digitalwayhk/core/pkg/server/types"
 	"github.com/zeromicro/go-zero/rest/httpx"
 )
@@ -90,6 +91,25 @@ func writePublicErrorContract(w http.ResponseWriter, contract types.PublicErrorC
 		Code:    contract.Code,
 		Message: contract.Message,
 	})
+}
+
+func writeServicePublicError(w http.ResponseWriter, r *http.Request, sc *router.ServiceContext, err error) {
+	contract := types.ResolvePublicError(err)
+	if sc != nil && sc.Service != nil {
+		if custom, ok := sc.Service.Instance.(types.IPreAuthErrorResponse); ok {
+			if res := custom.NewPreAuthErrorResponse(err); res != nil {
+				if setter, ok := res.(types.ISetResponseData); ok {
+					if r != nil {
+						setter.SetTraceId(ensureAuthRequestTraceID(r))
+					}
+					setter.SetHost(sc.RuntimeAddress())
+				}
+				httpx.WriteJson(w, contract.HTTPStatus, res)
+				return
+			}
+		}
+	}
+	writePublicErrorContract(w, contract)
 }
 
 // 获取错误类型名称

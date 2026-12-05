@@ -21,12 +21,12 @@ type grpcPreDrain struct {
 }
 
 var (
-	errPreDrainInvalidArgs      = errors.New("grpc pre-drain: context and positive handoff window are required")
-	errPreDrainMissingDeadline  = errors.New("grpc pre-drain: context must have a deadline")
-	errPreDrainShortDeadline    = errors.New("grpc pre-drain: deadline must cover the handoff window")
-	errPreDrainMigrationActive  = errors.New("grpc pre-drain: discovery provider migration must be idle")
-	errPreDrainUnavailable      = errors.New("grpc pre-drain: requires a running Redis stable or legacy AutoMachineID service with the standard gRPC listener")
-	errPreDrainHandoffMismatch  = errors.New("grpc pre-drain: retry requires the original handoff window")
+	errPreDrainInvalidArgs     = errors.New("grpc pre-drain: context and positive handoff window are required")
+	errPreDrainMissingDeadline = errors.New("grpc pre-drain: context must have a deadline")
+	errPreDrainShortDeadline   = errors.New("grpc pre-drain: deadline must cover the handoff window")
+	errPreDrainMigrationActive = errors.New("grpc pre-drain: discovery provider migration must be idle")
+	errPreDrainUnavailable     = errors.New("grpc pre-drain: requires a running Redis stable or legacy AutoMachineID service with the standard gRPC listener")
+	errPreDrainHandoffMismatch = errors.New("grpc pre-drain: retry requires the original handoff window")
 )
 
 // PrepareGRPCDrain 对运行中的 Redis stable 或 legacy AutoMachineID 服务执行 gRPC 预排空：

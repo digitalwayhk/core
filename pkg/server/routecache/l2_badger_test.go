@@ -100,6 +100,29 @@ func TestBadgerL2CorruptionResetRequiresExplicitPolicy(t *testing.T) {
 	require.NoError(t, l2.Close())
 }
 
+func TestBadgerL2RejectsUnsafePathsAndDoesNotDeleteLockedDirectory(t *testing.T) {
+	for _, raw := range []string{"", "   ", ".", "..", "/"} {
+		_, err := NewBadgerL2(testBadgerL2Config(raw))
+		require.Error(t, err, "unsafe path %q must be rejected", raw)
+	}
+
+	path := t.TempDir()
+	holder, err := NewBadgerL2(testBadgerL2Config(path))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = holder.Close() })
+	require.NoError(t, holder.Set("alive", json.RawMessage(`1`), time.Minute))
+
+	resetCfg := testBadgerL2Config(path)
+	resetCfg.CorruptionPolicy = "reset"
+	_, err = NewBadgerL2(resetCfg)
+	require.Error(t, err, "lock conflict must fail closed without deleting active directory")
+
+	val, ok, err := holder.Get("alive")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.JSONEq(t, `1`, string(val))
+}
+
 func TestRouteCachePromotesL2HitToL1(t *testing.T) {
 	cfg := config.RouteCacheConfig{
 		Mode: "local",

@@ -31,7 +31,7 @@ func (own *QueryConfig) Do(req types.IRequest) (interface{}, error) {
 	if sc == nil || sc.Config == nil {
 		return nil, errors.New("目标服务不存在")
 	}
-	if req.GetValue("view") == "admin" {
+	if !req.Authorized() || req.GetValue("view") == "admin" {
 		return config.AdminView(sc.Config)
 	}
 	return sc.Config, nil

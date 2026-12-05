@@ -15,9 +15,9 @@ func ServiceRequestRateQuery(service, window string) (string, error) {
 		return "", err
 	}
 	svc := observability.NormalizeServiceLabel(service)
-	// 合并 HTTP 入站与 Core 入站（gRPC），避免只统计一种协议。
+	// 合并 HTTP 入站与 Core 入站（gRPC），避免 + 优先级高于 or 导致表达式吞掉求和项。
 	return fmt.Sprintf(
-		`sum(rate(http_server_requests_code_total{service=%q,path!~%q}[%s])) or vector(0) + sum(rate(core_service_request_requests_total{service=%q,route!~%q}[%s])) or vector(0)`,
+		`(sum(rate(http_server_requests_code_total{service=%q,path!~%q}[%s])) or vector(0)) + (sum(rate(core_service_request_requests_total{service=%q,route!~%q}[%s])) or vector(0))`,
 		svc, controlPlaneRoutePattern, window, svc, controlPlaneRoutePattern, window,
 	), nil
 }

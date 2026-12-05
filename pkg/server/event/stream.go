@@ -19,15 +19,19 @@ type ControlHandler func(env *Envelope) error
 // It is used when no external MQ provider is configured (mode=off or auto without connectivity).
 type Stream struct {
 	mu          sync.RWMutex
-	handlers    map[string][]Handler // keyed by event Type
+	handlers    map[string][]*handlerSubscription // keyed by event Type
 	controls    map[string][]*controlSubscription
-	anyHandlers []Handler
+	anyHandlers []*handlerSubscription
 	anyControls []*controlSubscription
 }
 
 // NewStream returns an initialised local event stream.
 func NewStream() *Stream {
-	return &Stream{handlers: make(map[string][]Handler), controls: make(map[string][]*controlSubscription)}
+	return &Stream{handlers: make(map[string][]*handlerSubscription), controls: make(map[string][]*controlSubscription)}
+}
+
+type handlerSubscription struct {
+	handler Handler
 }
 
 // controlSubscription 的入口标记只保存在Core内，不进入Envelope或业务payload。
@@ -93,21 +97,27 @@ func (s *Stream) subscribeControl(kind string, anyType, brokerOnly bool, subject
 // Subscribe registers handler to be called for events of the given type.
 // Returns a cancel function to unsubscribe and a nil error (reserved for future use).
 func (s *Stream) Subscribe(eventType string, handler Handler) (func(), error) {
+	if handler == nil {
+		return nil, errors.New("event handler is nil")
+	}
+	entry := &handlerSubscription{handler: handler}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.handlers[eventType] = append(s.handlers[eventType], handler)
-	key := fmt.Sprintf("%p", handler)
+	s.handlers[eventType] = append(s.handlers[eventType], entry)
+	s.mu.Unlock()
+	var once sync.Once
 	cancel := func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		list := s.handlers[eventType]
-		updated := make([]Handler, 0, len(list))
-		for _, h := range list {
-			if fmt.Sprintf("%p", h) != key {
-				updated = append(updated, h)
+		once.Do(func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			list := s.handlers[eventType]
+			updated := make([]*handlerSubscription, 0, len(list))
+			for _, h := range list {
+				if h != entry {
+					updated = append(updated, h)
+				}
 			}
-		}
-		s.handlers[eventType] = updated
+			s.handlers[eventType] = updated
+		})
 	}
 	return cancel, nil
 }
@@ -117,21 +127,24 @@ func (s *Stream) SubscribeAny(handler Handler) (func(), error) {
 	if handler == nil {
 		return nil, errors.New("event handler is nil")
 	}
+	entry := &handlerSubscription{handler: handler}
 	s.mu.Lock()
-	s.anyHandlers = append(s.anyHandlers, handler)
-	key := fmt.Sprintf("%p", handler)
+	s.anyHandlers = append(s.anyHandlers, entry)
 	s.mu.Unlock()
+	var once sync.Once
 	return func() {
-		s.mu.Lock()
-		list := s.anyHandlers
-		updated := make([]Handler, 0, len(list))
-		for _, h := range list {
-			if fmt.Sprintf("%p", h) != key {
-				updated = append(updated, h)
+		once.Do(func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			list := s.anyHandlers
+			updated := make([]*handlerSubscription, 0, len(list))
+			for _, h := range list {
+				if h != entry {
+					updated = append(updated, h)
+				}
 			}
-		}
-		s.anyHandlers = updated
-		s.mu.Unlock()
+			s.anyHandlers = updated
+		})
 	}, nil
 }
 
@@ -142,9 +155,13 @@ func (s *Stream) Publish(_ context.Context, env *Envelope) error {
 		return nil
 	}
 	s.mu.RLock()
-	handlers := make([]Handler, len(s.handlers[env.Type]))
-	copy(handlers, s.handlers[env.Type])
-	handlers = append(handlers, s.anyHandlers...)
+	handlers := make([]Handler, 0, len(s.handlers[env.Type])+len(s.anyHandlers))
+	for _, entry := range s.handlers[env.Type] {
+		handlers = append(handlers, entry.handler)
+	}
+	for _, entry := range s.anyHandlers {
+		handlers = append(handlers, entry.handler)
+	}
 	s.mu.RUnlock()
 
 	for _, h := range handlers {

@@ -2,6 +2,8 @@ package router
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	stdjson "encoding/json"
 	"errors"
 	"fmt"
@@ -2256,10 +2258,30 @@ func (own *ServiceContext) CallServiceUseApiWithPreSendReselect(ctx context.Cont
 	return own.callServiceSync(ctx, payload, &servicePreSendAlternate{})
 }
 
+var (
+	processTracePrefix = initProcessTracePrefix()
+	processTraceSeq    atomic.Uint64
+)
+
+func initProcessTracePrefix() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return "tr-" + hex.EncodeToString(b[:]) + "-"
+	}
+	return "tr-" + strconv.FormatInt(time.Now().UnixNano(), 36) + "-"
+}
+
+func nextServiceTraceID() string {
+	seq := processTraceSeq.Add(1)
+	var buf [48]byte
+	n := copy(buf[:], processTracePrefix)
+	return string(strconv.AppendUint(buf[:n], seq, 36))
+}
+
 func (own *ServiceContext) serviceAPIPayload(api types.IRouter) *types.PayLoad {
 	info := api.RouterInfo()
 	return &types.PayLoad{
-		TraceID:       strconv.Itoa(int(own.NewID())),
+		TraceID:       nextServiceTraceID(),
 		SourceService: own.Service.Name,
 		SourcePath:    "",
 		TargetService: info.GetServiceName(),
@@ -2583,15 +2605,27 @@ func (own *ServiceContext) makeCrossNodeSender() cluster.CrossNodeSender {
 		if attempts <= 0 {
 			attempts = 1
 		}
+		preflightCtx, cancel := withBoundedPreflightContext(ctx, 3*time.Second)
 		selection, err := transport.SelectWithRetry(
-			ctx, own.TransportSelector, payload, endpoints,
+			preflightCtx, own.TransportSelector, payload, endpoints,
 			attempts, own.Config.Transport.RetryDelay,
 		)
+		cancel()
 		if err != nil {
 			return nil, err
 		}
 		return transport.SendSelection(ctx, own.TransportSelector, selection, payload)
 	}
+}
+
+func withBoundedPreflightContext(ctx context.Context, maxWait time.Duration) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		return context.WithTimeout(context.Background(), maxWait)
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= maxWait {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, maxWait)
 }
 
 func initCluster(sc *ServiceContext) error {

@@ -576,7 +576,7 @@ func (own *RouterInfo) ExecDo(api IRouter, req IRequest) (resp IResponse) {
 	}
 
 	if own.useCache {
-		if cache := own.getCache(api); cache != nil {
+		if cache := own.getCacheForRequest(api, req); cache != nil {
 			// 🆕 记录缓存命中
 			own.recordCacheHit()
 
@@ -591,7 +591,7 @@ func (own *RouterInfo) ExecDo(api IRouter, req IRequest) (resp IResponse) {
 	var data interface{}
 	usedTakeRuntime := false
 	if own.useCache {
-		data, err, usedTakeRuntime = own.takeCache(api, func() (interface{}, error) {
+		data, err, usedTakeRuntime = own.takeCacheForRequest(api, req, func() (interface{}, error) {
 			return api.Do(req)
 		})
 	}
@@ -603,7 +603,7 @@ func (own *RouterInfo) ExecDo(api IRouter, req IRequest) (resp IResponse) {
 		err = NewTypeErrorWithCause(own.ServiceName, own.Path, "do", msg, 800, err)
 	} else {
 		if own.useCache && !usedTakeRuntime && data != nil {
-			own.setCache(api, data)
+			own.setCacheForRequest(api, req, data)
 		}
 	}
 
@@ -611,7 +611,52 @@ func (own *RouterInfo) ExecDo(api IRouter, req IRequest) (resp IResponse) {
 	return resp
 }
 
+type scopedRouteCacheSource struct {
+	PathType   ApiType     `json:"pathType"`
+	UserID     string      `json:"userId"`
+	HasHashKey bool        `json:"hasHashKey,omitempty"`
+	HashKey    uint64      `json:"hashKey,omitempty"`
+	Source     interface{} `json:"source,omitempty"`
+}
+
+// ScopedHashKey exposes an O(1) route cache key contract for routecache.BuildKey without reflection/JSON.
+func (s scopedRouteCacheSource) ScopedHashKey() (pathType string, userID string, hashKey uint64, ok bool) {
+	if !s.HasHashKey {
+		return "", "", 0, false
+	}
+	return string(s.PathType), s.UserID, s.HashKey, true
+}
+
+func (own *RouterInfo) scopedCacheSource(api IRouter, req IRequest) interface{} {
+	if api == nil {
+		return nil
+	}
+	// 自定义 GetCacheKey 的路由显式拥有缓存键与主动失效契约，保留原始 source
+	if _, ok := api.(interface{ GetCacheKey() string }); ok {
+		return api
+	}
+	if own.GetAuth() && req != nil {
+		uid, _ := req.GetUser()
+		scoped := scopedRouteCacheSource{
+			PathType: own.GetPathType(),
+			UserID:   strings.TrimSpace(uid),
+		}
+		if hk, ok := api.(IRouterHashKey); ok {
+			scoped.HasHashKey = true
+			scoped.HashKey = hk.GetHashKey()
+		} else {
+			scoped.Source = api
+		}
+		return scoped
+	}
+	return api
+}
+
 func (own *RouterInfo) takeCache(api IRouter, loader func() (interface{}, error)) (interface{}, error, bool) {
+	return own.takeCacheForRequest(api, nil, loader)
+}
+
+func (own *RouterInfo) takeCacheForRequest(api IRouter, req IRequest, loader func() (interface{}, error)) (interface{}, error, bool) {
 	own.assertMetadataFrozen()
 	own.RLock()
 	runtime := own.cacheRuntime
@@ -622,7 +667,7 @@ func (own *RouterInfo) takeCache(api IRouter, loader func() (interface{}, error)
 	if !ok {
 		return nil, nil, false
 	}
-	value, err := takeRuntime.TakeBestEffort(path, api, ttl, loader)
+	value, err := takeRuntime.TakeBestEffort(path, own.scopedCacheSource(api, req), ttl, loader)
 	return value, err, true
 }
 
@@ -652,13 +697,16 @@ func (own *RouterInfo) UseCache(cacheTime time.Duration) {
 	}
 }
 func (own *RouterInfo) getCache(api IRouter) *cacheObject {
+	return own.getCacheForRequest(api, nil)
+}
+func (own *RouterInfo) getCacheForRequest(api IRouter, req IRequest) *cacheObject {
 	own.assertMetadataFrozen()
 	own.RLock()
 	runtime := own.cacheRuntime
 	path := own.Path
 	own.RUnlock()
 	if runtime != nil {
-		value, ok, err := runtime.Get(path, api)
+		value, ok, err := runtime.Get(path, own.scopedCacheSource(api, req))
 		if err != nil || !ok {
 			return nil
 		}
@@ -667,6 +715,9 @@ func (own *RouterInfo) getCache(api IRouter) *cacheObject {
 	return nil
 }
 func (own *RouterInfo) setCache(api IRouter, value interface{}) {
+	own.setCacheForRequest(api, nil, value)
+}
+func (own *RouterInfo) setCacheForRequest(api IRouter, req IRequest, value interface{}) {
 	own.assertMetadataFrozen()
 	own.RLock()
 	runtime := own.cacheRuntime
@@ -674,7 +725,7 @@ func (own *RouterInfo) setCache(api IRouter, value interface{}) {
 	ttl := own.cacheTime
 	own.RUnlock()
 	if runtime != nil {
-		if err := runtime.Set(path, api, value, ttl); err != nil {
+		if err := runtime.Set(path, own.scopedCacheSource(api, req), value, ttl); err != nil {
 			logx.Errorw("route_cache_set_failed",
 				logx.Field("service", own.ServiceName),
 				logx.Field("route", path),

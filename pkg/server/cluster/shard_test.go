@@ -35,10 +35,10 @@ func TestShardRouter_NoRule_ReturnsAll(t *testing.T) {
 func TestShardRouter_ExactMatch(t *testing.T) {
 	r := cluster.NewServiceShardRouter()
 	r.AddRule("svc", cluster.ServiceShardRule{
-		MetadataKey: "accountTypeid",
-		PayloadKey:  "accountTypeid",
-		Mode:        cluster.ShardModeExact,
-		MissingKey:  cluster.MissingKeyPolicyFallback,
+		MetadataKey:    "accountTypeid",
+		PayloadKey:     "accountTypeid",
+		Mode:           cluster.ShardModeExact,
+		MissingKey:     cluster.MissingKeyPolicyFallback,
 		EmptyCandidate: cluster.EmptyCandidatePolicyFallback,
 	})
 	nodes := makeMetaNodes([]struct{ id, val string }{
@@ -81,10 +81,10 @@ func TestShardRouter_ExactMatch_Contract(t *testing.T) {
 func TestShardRouter_MissingKeyError(t *testing.T) {
 	r := cluster.NewServiceShardRouter()
 	r.AddRule("svc", cluster.ServiceShardRule{
-		MetadataKey: "accountTypeid",
-		PayloadKey:  "accountTypeid",
-		Mode:        cluster.ShardModeExact,
-		MissingKey:  cluster.MissingKeyPolicyError,
+		MetadataKey:    "accountTypeid",
+		PayloadKey:     "accountTypeid",
+		Mode:           cluster.ShardModeExact,
+		MissingKey:     cluster.MissingKeyPolicyError,
 		EmptyCandidate: cluster.EmptyCandidatePolicyFallback,
 	})
 	nodes := makeMetaNodes([]struct{ id, val string }{{"n1", "spot"}})

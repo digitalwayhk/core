@@ -26,7 +26,7 @@ type ViewModel struct {
 	ShowComvtp    bool              `json:"showComvtp"` //是否显示左边工具栏
 	AutoSearch    bool              `json:"autoSearch"` //左边工具栏是否自动搜索
 	//描述,用于说明该模块的功能Ï
-	Desc string             `json:"desc"`
+	Desc string `json:"desc"`
 }
 
 func (own *ViewModel) ViewField(name string) *FieldModel {
@@ -217,10 +217,16 @@ type SearchItem struct {
 }
 
 func (own *SearchItem) ToSearchItem() *types.SearchItem {
+	if own == nil {
+		return &types.SearchItem{}
+	}
 	item := &types.SearchItem{}
 	vsTops(own, item)
 	if own.View != nil {
 		for _, w := range item.WhereList {
+			if w == nil {
+				continue
+			}
 			field := own.View.ViewField(w.Column)
 			if field == nil {
 				continue
@@ -281,9 +287,15 @@ type ForeigData struct {
 }
 
 func vsTops(vs *SearchItem, ps *types.SearchItem) {
+	if vs == nil || ps == nil {
+		return
+	}
 	ps.Page = vs.Page
 	ps.Size = vs.Size
 	for _, w := range vs.WhereList {
+		if w == nil {
+			continue
+		}
 		ps.AddWhere(&types.WhereItem{
 			Column:   w.Name,
 			Value:    w.Value,
@@ -294,6 +306,9 @@ func vsTops(vs *SearchItem, ps *types.SearchItem) {
 		})
 	}
 	for _, s := range vs.SortList {
+		if s == nil {
+			continue
+		}
 		ps.AddSort(&types.SortItem{
 			Column: s.Name,
 			IsDesc: s.Isdesc,

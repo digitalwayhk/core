@@ -175,7 +175,11 @@ func (p *outboxPublisher) run(ctx context.Context) {
 	for {
 		var retryWake <-chan time.Time
 		if len(p.blocked) > 0 && !p.retryAt.IsZero() {
-			retry.Reset(time.Until(p.retryAt))
+			wait := time.Until(p.retryAt)
+			if wait < 0 {
+				wait = 0
+			}
+			retry.Reset(wait)
 			retryWake = retry.C
 		} else {
 			retry.Stop()

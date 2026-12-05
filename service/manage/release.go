@@ -1,8 +1,6 @@
 package manage
 
 import (
-	"errors"
-
 	pt "github.com/digitalwayhk/core/pkg/persistence/types"
 	"github.com/digitalwayhk/core/pkg/server/types"
 )
@@ -17,10 +15,13 @@ func NewRelease[T pt.IModel](instance interface{}) *Release[T] {
 	}
 }
 func (own *Release[T]) New(instance interface{}) types.IRouter {
-	if own.instance == nil {
-		own.Operation.New(instance)
+	owner, boundInPlace := own.Operation.resolveNewOwner(own, instance)
+	if boundInPlace {
+		return own
 	}
-	return own
+	next := NewRelease[T](owner)
+	next.initList()
+	return next
 }
 func (own *Release[T]) Validation(req types.IRequest) error {
 	err, stop := own.Operation.ValidationBefore(own, req)
@@ -34,9 +35,12 @@ func (own *Release[T]) Validation(req types.IRequest) error {
 	return err
 }
 func (own *Release[T]) Do(req types.IRequest) (interface{}, error) {
+	if own.Model == nil {
+		return nil, newRecordIDRequiredError()
+	}
 	id := (*own.Model).GetID()
 	if id == 0 {
-		return nil, errors.New("id is 0")
+		return nil, newRecordIDRequiredError()
 	}
 
 	// Prefer the typed IReleaseHook[T] over the generic DoBefore.
@@ -54,9 +58,17 @@ func (own *Release[T]) Do(req types.IRequest) (interface{}, error) {
 		}
 	}
 
-	err := own.list.Update(own.Model)
-	if err != nil {
+	if err := own.list.Update(own.Model); err != nil {
 		return nil, err
+	}
+	if err := own.list.Save(); err != nil {
+		return nil, err
+	}
+	if release, ok := own.instance.(IManageService); ok {
+		data, err := release.DoAfter(own, req)
+		if err != nil || data != nil {
+			return data, err
+		}
 	}
 	return own.Model, nil
 }

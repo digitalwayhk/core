@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,7 +21,10 @@ import (
 	"github.com/zeromicro/go-zero/core/syncx"
 )
 
-var ErrManagerClosed = errors.New("route cache manager closed")
+var (
+	ErrManagerClosed = errors.New("route cache manager closed")
+	ErrEmptyCacheKey = errors.New("route cache empty key")
+)
 
 type ManagerState uint32
 
@@ -576,6 +580,9 @@ func (m *Manager) cacheKey(route string, source interface{}) (string, bool, erro
 	}
 	key, err := BuildKey(source)
 	if err != nil {
+		if errors.Is(err, ErrEmptyCacheKey) {
+			return "", false, nil
+		}
 		return "", false, err
 	}
 	return fmt.Sprintf("%sg%d:%s", m.routePrefix(route), policy.generation, key), true, nil
@@ -658,10 +665,21 @@ func (m *Manager) degrade() {
 
 func BuildKey(source interface{}) (string, error) {
 	if keyer, ok := source.(interface{ GetCacheKey() string }); ok {
-		return "key:" + keyer.GetCacheKey(), nil
+		cacheKey := strings.TrimSpace(keyer.GetCacheKey())
+		if cacheKey == "" {
+			return "", ErrEmptyCacheKey
+		}
+		return "key:" + cacheKey, nil
 	}
 	if keyer, ok := source.(interface{ GetHashKey() uint64 }); ok {
 		return "hash:" + strconv.FormatUint(keyer.GetHashKey(), 10), nil
+	}
+	if keyer, ok := source.(interface {
+		ScopedHashKey() (pathType string, userID string, hashKey uint64, ok bool)
+	}); ok {
+		if pathType, userID, hashKey, hasHash := keyer.ScopedHashKey(); hasHash {
+			return "scoped:" + pathType + ":" + strconv.Itoa(len(userID)) + ":" + userID + ":" + strconv.FormatUint(hashKey, 10), nil
+		}
 	}
 	typeName := "<nil>"
 	if source != nil {

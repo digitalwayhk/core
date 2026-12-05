@@ -37,8 +37,8 @@ func newExternalRouterHandler(
 	authTypeOverride types.AuthType,
 ) http.Handler {
 	if sc == nil || sc.Router == nil || info == nil {
-		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			writePublicErrorContract(w, types.NewPublicError(types.ErrorKindUnavailable, 0, "", nil).PublicErrorContract())
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeServicePublicError(w, r, sc, types.NewPublicError(types.ErrorKindUnavailable, 0, "", nil))
 		})
 	}
 	var routeAuthType *types.AuthType

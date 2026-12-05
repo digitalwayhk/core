@@ -74,3 +74,36 @@ func TestResponseLegacyDoStageCodeFailsClosed(t *testing.T) {
 	require.Equal(t, 500, contract.HTTPStatus)
 	require.Equal(t, "internal server error", contract.Message)
 }
+
+func TestResponseRoundTripPreservesPayloadTooLargeAndCustomCodes(t *testing.T) {
+	cases := []struct {
+		name   string
+		code   int
+		msg    string
+		kind   types.ErrorKind
+		status int
+	}{
+		{name: "payload too large", code: types.PublicCodePayloadTooLarge, msg: "request entity too large", kind: types.ErrorKindPayloadTooLarge, status: 413},
+		{name: "custom validation", code: 40017, msg: "bad input", kind: types.ErrorKindValidation, status: 400},
+		{name: "custom unauthenticated", code: 40117, msg: "token expired", kind: types.ErrorKindUnauthenticated, status: 401},
+		{name: "custom forbidden", code: 40317, msg: "no permission", kind: types.ErrorKindForbidden, status: 403},
+		{name: "custom not found", code: 40417, msg: "missing item", kind: types.ErrorKindNotFound, status: 404},
+		{name: "custom conflict", code: 40917, msg: "duplicate item", kind: types.ErrorKindConflict, status: 409},
+		{name: "custom payload", code: 41317, msg: "too large", kind: types.ErrorKindPayloadTooLarge, status: 413},
+		{name: "custom business", code: 42217, msg: "balance low", kind: types.ErrorKindBusiness, status: 422},
+		{name: "custom rate limit", code: 42917, msg: "slow down", kind: types.ErrorKindRateLimited, status: 429},
+		{name: "custom unavailable", code: 50317, msg: "upstream down", kind: types.ErrorKindUnavailable, status: 503},
+		{name: "custom internal", code: 50017, msg: "internal failure", kind: types.ErrorKindInternal, status: 500},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			decoded := &Response{ErrorCode: tc.code, ErrorMessage: tc.msg, Success: false}
+			contract := types.ResolvePublicError(decoded.GetError())
+			require.Equal(t, tc.kind, contract.Kind)
+			require.Equal(t, tc.code, contract.Code)
+			require.Equal(t, tc.status, contract.HTTPStatus)
+			require.Equal(t, tc.msg, contract.Message)
+		})
+	}
+}

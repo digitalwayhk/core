@@ -112,9 +112,13 @@ reservedSlots:
 func (p *PrefixedBadgerDB[T]) processIndependentGroupBatch(ctx context.Context, limit int) (int, error) {
 	rt := p.disposition
 	g := rt.groups
+	retryInterval := rt.policy.MinRetryInterval
+	if retryInterval <= 0 {
+		retryInterval = 10 * time.Millisecond
+	}
 	// 通知推进新写/决策；同一手动调用另沿原最小重试间隔复查到期资格，
 	// 不依赖无关在途target退出，也不绕过持久NextAttemptAt或有限预算。
-	retryTimer := time.NewTimer(rt.policy.MinRetryInterval)
+	retryTimer := time.NewTimer(retryInterval)
 	defer retryTimer.Stop()
 	for {
 		changed := g.changeSignal()
@@ -126,7 +130,7 @@ func (p *PrefixedBadgerDB[T]) processIndependentGroupBatch(ctx context.Context, 
 			if !busy {
 				return 0, nil
 			}
-			retryTimer.Reset(rt.policy.MinRetryInterval)
+			retryTimer.Reset(retryInterval)
 			select {
 			case <-changed:
 				continue
@@ -210,6 +214,9 @@ func (p *PrefixedBadgerDB[T]) syncWithIndependentGroups() {
 			historyNext = time.Now().Add(time.Second)
 		}
 		delay := rt.policy.MinRetryInterval
+		if delay <= 0 {
+			delay = 10 * time.Millisecond
+		}
 		if len(jobs) > 0 {
 			delay = p.manager.config.SyncBacklogDrainDelay
 		}

@@ -2,7 +2,7 @@ package entity
 
 import "github.com/digitalwayhk/core/pkg/utils"
 
-//基础数据发布记录
+// 基础数据发布记录
 type BaseModelReleaseRecord struct {
 	*Model
 	SourceID        uint `json:"sourceid,string" gorm:"column:sourceid"`

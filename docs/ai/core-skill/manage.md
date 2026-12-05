@@ -365,7 +365,11 @@ func NewRetry[T persisttypes.IModel](own interface{}) *Retry[T] {
 
 // New 为每次请求创建独立命令实例，并保留最终 Manage owner。
 func (own *Retry[T]) New(instance interface{}) stypes.IRouter {
-    return NewRetry[T](instance)
+    owner := own.GetInstance()
+    if owner == nil {
+        owner = instance
+    }
+    return NewRetry[T](owner)
 }
 
 func (own *Retry[T]) RouterInfo() *stypes.RouterInfo {

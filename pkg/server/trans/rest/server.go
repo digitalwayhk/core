@@ -74,7 +74,6 @@ func NewServer(context *router.ServiceContext, isWebSocket, isCors bool, origin 
 	}
 	ser.IsWebSocket = isWebSocket
 	if ser.IsWebSocket {
-		context.Config.Timeout = 0
 		restConf.Timeout = 0
 	}
 	ser.IsCors = isCors
@@ -285,8 +284,8 @@ func handers(own *Server, api *types.RouterInfo) error {
 
 func externalRateLimitHandler(sc *router.ServiceContext, api *types.RouterInfo, next http.Handler) http.Handler {
 	if next == nil {
-		next = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			writePublicErrorContract(w, types.NewPublicError(types.ErrorKindUnavailable, 0, "", nil).PublicErrorContract())
+		next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeServicePublicError(w, r, sc, types.NewPublicError(types.ErrorKindUnavailable, 0, "", nil))
 		})
 	}
 	policy := api.GetExternalRateLimit()
@@ -299,7 +298,7 @@ func externalRateLimitHandler(sc *router.ServiceContext, api *types.RouterInfo, 
 			return
 		}
 		if sc == nil || sc.Config == nil || sc.PublicRateLimiter == nil {
-			writePublicErrorContract(w, types.NewPublicError(types.ErrorKindUnavailable, 0, "", nil).PublicErrorContract())
+			writeServicePublicError(w, r, sc, types.NewPublicError(types.ErrorKindUnavailable, 0, "", nil))
 			return
 		}
 		clientIP := utils.ClientPublicIP(r, sc.Config.TrustedProxies...)
@@ -316,7 +315,7 @@ func externalRateLimitHandler(sc *router.ServiceContext, api *types.RouterInfo, 
 			logx.Field("route", api.GetPath()),
 			logx.Field("client", maskClientIP(clientIP)),
 		)
-		writePublicErrorContract(w, types.NewPublicError(types.ErrorKindRateLimited, 0, "", nil).PublicErrorContract())
+		writeServicePublicError(w, r, sc, types.NewPublicError(types.ErrorKindRateLimited, 0, "", nil))
 	})
 }
 
@@ -403,7 +402,7 @@ func routeHandler(rou *router.ServiceRouter, authTypeOverride *types.AuthType) h
 			if err != nil {
 				contract := types.ResolvePublicError(err)
 				logAuthRequestDenied(rou.Service, info, authType, identity, contract)
-				writePublicErrorContract(w, contract)
+				writeServicePublicError(w, r, rou.Service, err)
 				return
 			}
 		}

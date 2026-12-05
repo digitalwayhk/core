@@ -320,7 +320,7 @@ func (p *RedisProvider) publishSnapshot(ctx context.Context, serviceName string,
 	}
 	parts := make([]string, 0, len(nodes))
 	for _, node := range nodes {
-		parts = append(parts, node.ID+"@"+node.Address)
+		parts = append(parts, fmt.Sprintf("%s@%s:%d/%d#%d:%s:%s", node.ID, node.Address, node.Port, node.GRPCPort, node.Weight, node.Status, node.ServiceInstanceID))
 	}
 	fingerprint := strings.Join(parts, ",")
 	if fingerprint == *previous {

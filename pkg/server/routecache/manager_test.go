@@ -229,3 +229,38 @@ func TestRouteCacheTakeBestEffortDoesNotCacheLoaderError(t *testing.T) {
 
 	assert.Equal(t, int32(2), loads.Load())
 }
+
+type blankCacheKey string
+
+func (k blankCacheKey) GetCacheKey() string { return string(k) }
+
+func TestRouteCacheSkipsEmptyCustomCacheKey(t *testing.T) {
+	manager := newWeightedL1Manager(t, 16, 1024, 4096)
+	_, err := routecache.BuildKey(blankCacheKey(""))
+	require.ErrorIs(t, err, routecache.ErrEmptyCacheKey)
+
+	require.NoError(t, manager.Set("/api/items", blankCacheKey("   "), map[string]string{"v": "x"}, time.Second))
+	_, ok, err := manager.Get("/api/items", blankCacheKey(""))
+	require.NoError(t, err)
+	assert.False(t, ok)
+}
+
+type scopedHashTestSource struct {
+	pathType string
+	userID   string
+	hashKey  uint64
+	hasHash  bool
+}
+
+func (s scopedHashTestSource) ScopedHashKey() (string, string, uint64, bool) {
+	return s.pathType, s.userID, s.hashKey, s.hasHash
+}
+
+func TestRouteCacheScopedHashKeyCollisionFreeAndFast(t *testing.T) {
+	k1, err := routecache.BuildKey(scopedHashTestSource{pathType: "private", userID: "1", hashKey: 23, hasHash: true})
+	require.NoError(t, err)
+	k2, err := routecache.BuildKey(scopedHashTestSource{pathType: "private", userID: "12", hashKey: 3, hasHash: true})
+	require.NoError(t, err)
+	assert.NotEqual(t, k1, k2)
+	assert.Contains(t, k1, "scoped:private:")
+}

@@ -37,14 +37,15 @@ type BadgerL2 struct {
 }
 
 func NewBadgerL2(cfg config.RouteCacheL2Config) (*BadgerL2, error) {
-	if strings.TrimSpace(cfg.Path) == "" {
-		return nil, errors.New("routeCache.l2.path is required")
+	cleanPath, err := validateBadgerL2Path(cfg.Path)
+	if err != nil {
+		return nil, err
 	}
-	if err := os.MkdirAll(cfg.Path, 0o700); err != nil {
+	if err := os.MkdirAll(cleanPath, 0o700); err != nil {
 		return nil, err
 	}
 	open := func() (*badger.DB, error) {
-		opts := badger.DefaultOptions(cfg.Path).
+		opts := badger.DefaultOptions(cleanPath).
 			WithLogger(nil).
 			WithCompression(options.None).
 			WithBlockCacheSize(0).
@@ -57,11 +58,11 @@ func NewBadgerL2(cfg config.RouteCacheL2Config) (*BadgerL2, error) {
 		return badgeropen.Open(opts)
 	}
 	db, err := open()
-	if err != nil && cfg.CorruptionPolicy == "reset" {
-		if removeErr := os.RemoveAll(cfg.Path); removeErr != nil {
+	if err != nil && cfg.CorruptionPolicy == "reset" && !isBadgerLockConflictError(err) {
+		if removeErr := os.RemoveAll(cleanPath); removeErr != nil {
 			return nil, removeErr
 		}
-		if mkdirErr := os.MkdirAll(cfg.Path, 0o700); mkdirErr != nil {
+		if mkdirErr := os.MkdirAll(cleanPath, 0o700); mkdirErr != nil {
 			return nil, mkdirErr
 		}
 		db, err = open()
@@ -69,7 +70,29 @@ func NewBadgerL2(cfg config.RouteCacheL2Config) (*BadgerL2, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &BadgerL2{db: db, path: cfg.Path, maxBytes: cfg.MaxBytes}, nil
+	return &BadgerL2{db: db, path: cleanPath, maxBytes: cfg.MaxBytes}, nil
+}
+
+func validateBadgerL2Path(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("routeCache.l2.path is required")
+	}
+	cleaned := filepath.Clean(trimmed)
+	if cleaned == "." || cleaned == ".." || cleaned == string(filepath.Separator) || cleaned == filepath.Dir(cleaned) {
+		return "", errors.New("routeCache.l2.path is unsafe")
+	}
+	return cleaned, nil
+}
+
+func isBadgerLockConflictError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "cannot acquire directory lock") ||
+		strings.Contains(msg, "another process is using this badger") ||
+		strings.Contains(msg, "resource temporarily unavailable")
 }
 
 func (b *BadgerL2) Get(key string) (json.RawMessage, bool, error) {

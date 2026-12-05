@@ -37,3 +37,12 @@ func TestHTTPTransportRejectsOversizedResponse(t *testing.T) {
 	_, err := New().Send(context.Background(), &coretypes.PayLoad{Instance: limitedHTTPResponse{limit: 1024}}, server.URL)
 	require.ErrorContains(t, err, "response exceeds")
 }
+
+func TestHTTPTransportHealthRejects5xx(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	err := New().Health(context.Background(), server.URL)
+	require.ErrorContains(t, err, "503")
+}

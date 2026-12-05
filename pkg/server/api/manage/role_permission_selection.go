@@ -34,8 +34,23 @@ type PermissionSelection struct {
 func NewPermissionSelection(instance interface{}) *PermissionSelection {
 	return &PermissionSelection{Operation: m.NewOperation[smodels.ManageRolePermissionModel](instance)}
 }
-func (*PermissionSelection) New(instance interface{}) st.IRouter {
-	return NewPermissionSelection(instance)
+func (own *PermissionSelection) New(instance interface{}) st.IRouter {
+	owner := own.GetInstance()
+	if owner == nil {
+		owner = instance
+	}
+	return NewPermissionSelection(owner)
+}
+
+// Clean 归还池前清理未导出请求状态。
+func (own *PermissionSelection) Clean() {
+	own.Operation.Clean()
+	own.input = rolePermissionInput{}
+}
+
+// Reset 再次借用前恢复初始状态。
+func (own *PermissionSelection) Reset() {
+	own.Clean()
 }
 func (own *PermissionSelection) Parse(req st.IRequest) error { return req.Bind(&own.input) }
 func (own *PermissionSelection) Validation(st.IRequest) error {
@@ -57,8 +72,24 @@ type SavePermissionSelection struct {
 func NewSavePermissionSelection(instance interface{}) *SavePermissionSelection {
 	return &SavePermissionSelection{Operation: m.NewOperation[smodels.ManageRolePermissionModel](instance)}
 }
-func (*SavePermissionSelection) New(instance interface{}) st.IRouter {
-	return NewSavePermissionSelection(instance)
+func (own *SavePermissionSelection) New(instance interface{}) st.IRouter {
+	owner := own.GetInstance()
+	if owner == nil {
+		owner = instance
+	}
+	return NewSavePermissionSelection(owner)
+}
+
+// Clean 归还池前清理未导出请求状态。
+func (own *SavePermissionSelection) Clean() {
+	own.Operation.Clean()
+	own.input = rolePermissionInput{}
+	own.hasSelection = false
+}
+
+// Reset 再次借用前恢复初始状态。
+func (own *SavePermissionSelection) Reset() {
+	own.Clean()
 }
 func (own *SavePermissionSelection) Parse(req st.IRequest) error {
 	var input struct {

@@ -295,7 +295,13 @@ func (g *GRPCTransport) health(ctx context.Context, target, serverName string) e
 	if err != nil {
 		return err
 	}
-	resp, err := grpc_health_v1.NewHealthClient(client.Conn()).Check(ctx, &grpc_health_v1.HealthCheckRequest{}, g.callTimeoutOption(ctx))
+	healthCtx := ctx
+	var cancel context.CancelFunc
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 3*time.Second {
+		healthCtx, cancel = context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+	}
+	resp, err := grpc_health_v1.NewHealthClient(client.Conn()).Check(healthCtx, &grpc_health_v1.HealthCheckRequest{}, g.callTimeoutOption(healthCtx))
 	if err != nil {
 		return err
 	}
