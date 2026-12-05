@@ -39,7 +39,10 @@ func TrustedInternalCallerFromContext(ctx context.Context) (string, bool) {
 
 // AuthorizeInternalCaller 在路由执行前统一校验可信调用方白名单。
 func (own *RouterInfo) AuthorizeInternalCaller(req IRequest) error {
-	allowed := own.GetInternalCallers()
+	own.RLock()
+	defer own.RUnlock()
+	own.assertMetadataFrozenLocked()
+	allowed := own.InternalCallers
 	if len(allowed) == 0 {
 		return nil
 	}

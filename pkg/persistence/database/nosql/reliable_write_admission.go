@@ -36,6 +36,7 @@ type WriteAdmissionController struct {
 	totalNanos          atomic.Int64
 	limit               syncx.TimeoutLimit
 	config              WriteAdmissionConfig
+	backlogActive       atomic.Bool
 	backlogMu           sync.Mutex
 	backlogAt           time.Time
 	rejectedConcurrency atomic.Uint64
@@ -54,6 +55,11 @@ func newWriteAdmissionController(config WriteAdmissionConfig) *WriteAdmissionCon
 		limit:  syncx.NewTimeoutLimit(config.MaxConcurrent),
 		config: config,
 	}
+}
+
+// HasHardDiskLimit 返回是否启用了 Badger 磁盘字节数硬上限检查。
+func (controller *WriteAdmissionController) HasHardDiskLimit() bool {
+	return controller != nil && controller.config.HardDiskBytes > 0
 }
 
 // Acquire 检查 pending 和磁盘边界后获取一个并发写入槽位。
@@ -128,14 +134,24 @@ func (controller *WriteAdmissionController) Metrics() WriteAdmissionMetrics {
 }
 
 func (controller *WriteAdmissionController) backlogExpired(pending int, now time.Time) bool {
-	controller.backlogMu.Lock()
-	defer controller.backlogMu.Unlock()
-	if controller.config.SoftPending <= 0 || pending < controller.config.SoftPending {
-		controller.backlogAt = time.Time{}
+	if controller.config.SoftPending <= 0 {
 		return false
 	}
+	if pending < controller.config.SoftPending {
+		if !controller.backlogActive.Load() {
+			return false
+		}
+		controller.backlogMu.Lock()
+		controller.backlogAt = time.Time{}
+		controller.backlogActive.Store(false)
+		controller.backlogMu.Unlock()
+		return false
+	}
+	controller.backlogMu.Lock()
+	defer controller.backlogMu.Unlock()
 	if controller.backlogAt.IsZero() {
 		controller.backlogAt = now
+		controller.backlogActive.Store(true)
 		return false
 	}
 	return controller.config.MaxBacklogDuration > 0 && now.Sub(controller.backlogAt) >= controller.config.MaxBacklogDuration

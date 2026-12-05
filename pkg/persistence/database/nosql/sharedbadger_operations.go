@@ -115,8 +115,10 @@ func (p *PrefixedBadgerDB[T]) applyWriteOperationBatch(
 			groups = make(map[string]struct{})
 		}
 		wrappers := make(map[string]*SyncQueueItem[T], len(operations))
-		loaded := make(map[string]struct{}, len(operations))
-		queued := make(map[string]struct{}, len(operations))
+		var queuedSQKeys map[string]string
+		if needSync {
+			queuedSQKeys = make(map[string]string, len(operations))
+		}
 		for index, operation := range operations {
 			if operation.Item == nil {
 				return fmt.Errorf("%w: 第 %d 项 item 不能为空", ErrInvalidWriteOperation, index)
@@ -125,16 +127,22 @@ func (p *PrefixedBadgerDB[T]) applyWriteOperationBatch(
 			if key == "" {
 				return fmt.Errorf("%w: 第 %d 项 key 不能为空", ErrInvalidWriteOperation, index)
 			}
-			if _, ok := loaded[key]; !ok {
-				wrapper, err := readSyncQueueItem[T](txn, key)
+			wrapper, ok := wrappers[key]
+			if !ok {
+				var err error
+				if operation.Type == WriteOperationSave {
+					// 首个操作为 Save 时仅解析外层元数据，跳过后续会被覆盖的旧 *T 反序列化与堆分配。
+					wrapper, err = readSyncQueueMetaOnly[T](txn, key)
+				} else {
+					wrapper, err = readSyncQueueItem[T](txn, key)
+				}
 				if err != nil {
 					return err
 				}
 				wrappers[key] = wrapper
-				loaded[key] = struct{}{}
 			}
 
-			wrapper, changed, err := applyWriteOperation(key, wrappers[key], operation)
+			wrapper, changed, err := applyWriteOperation(key, wrapper, operation)
 			if err != nil {
 				return fmt.Errorf("第 %d 项提交失败: %w", index, err)
 			}
@@ -153,20 +161,24 @@ func (p *PrefixedBadgerDB[T]) applyWriteOperationBatch(
 				continue
 			}
 			prepared := p.copyNewDispositionSnapshot(wrapper, data)
-			if sqKey := p.syncQueueKey(key); minSQKey == "" || sqKey < minSQKey {
-				minSQKey = sqKey
-			}
-			if _, exists := queued[key]; exists {
+			if sqKey, exists := queuedSQKeys[key]; exists {
+				if minSQKey == "" || sqKey < minSQKey {
+					minSQKey = sqKey
+				}
 				if err := p.ensureDispositionSnapshot(txn, key, prepared, groups); err != nil {
 					return err
 				}
 				continue
 			}
-			created, err := p.ensureSyncQueueSnapshot(txn, key, prepared, groups)
+			sqKey := p.syncQueueKey(key)
+			if minSQKey == "" || sqKey < minSQKey {
+				minSQKey = sqKey
+			}
+			created, err := p.ensureSyncQueueSnapshotWithKey(txn, key, sqKey, prepared, groups)
 			if err != nil {
 				return err
 			}
-			queued[key] = struct{}{}
+			queuedSQKeys[key] = sqKey
 			if created {
 				newQueueCount++
 			}
@@ -186,6 +198,40 @@ func (p *PrefixedBadgerDB[T]) applyWriteOperationBatch(
 		p.noteSyncQueueWrite(minSQKey)
 	}
 	return newQueueCount, nil
+}
+
+type syncQueueMetaOnly struct {
+	Key       string     `json:"key"`
+	CreatedAt time.Time  `json:"created_at"`
+	SyncedAt  *time.Time `json:"synced_at,omitempty"`
+	IsDeleted bool       `json:"is_deleted,omitempty"`
+	DeletedAt *time.Time `json:"deleted_at,omitempty"`
+}
+
+func readSyncQueueMetaOnly[T types.IModel](txn *badger.Txn, key string) (*SyncQueueItem[T], error) {
+	item, err := txn.Get([]byte(key))
+	if errors.Is(err, badger.ErrKeyNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var meta syncQueueMetaOnly
+	if err := item.Value(func(value []byte) error { return json.Unmarshal(value, &meta) }); err != nil {
+		return nil, err
+	}
+	wrapper := &SyncQueueItem[T]{
+		Key:       meta.Key,
+		CreatedAt: meta.CreatedAt,
+		IsDeleted: meta.IsDeleted,
+	}
+	if meta.SyncedAt != nil {
+		wrapper.SyncedAt = *meta.SyncedAt
+	}
+	if meta.DeletedAt != nil {
+		wrapper.DeletedAt = *meta.DeletedAt
+	}
+	return wrapper, nil
 }
 
 func readSyncQueueItem[T types.IModel](txn *badger.Txn, key string) (*SyncQueueItem[T], error) {

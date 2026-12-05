@@ -32,7 +32,7 @@ type externalSubscriptionRef struct {
 	keyConcurrency int
 	sharedKeys     bool
 	prefetch       int64
-	batchMu        sync.Mutex
+	batchMu        sync.RWMutex
 	batchMax       int
 	batchHandlers  []*sharedKeyBatchHandler
 }

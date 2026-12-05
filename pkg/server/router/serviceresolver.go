@@ -9,11 +9,15 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/digitalwayhk/core/pkg/server/cluster"
 	"github.com/digitalwayhk/core/pkg/server/transport"
 	"github.com/digitalwayhk/core/pkg/server/types"
 )
+
+const resolverEmptyRefreshInterval = 100 * time.Millisecond
 
 var ErrTargetServiceUnavailable = errors.New("target service unavailable")
 
@@ -27,8 +31,9 @@ type ResolvedService struct {
 }
 
 type resolverEntry struct {
-	nodes  []*cluster.NodeInfo
-	cancel func()
+	nodes            []*cluster.NodeInfo
+	cancel           func()
+	lastRefreshNanos atomic.Int64
 }
 
 // ServiceResolver 把服务名解析为同进程 ServiceContext 或集群健康节点。
@@ -105,10 +110,27 @@ func (r *ServiceResolver) ResolveInstance(ctx context.Context, serviceName, inst
 	nodes := entry.nodes
 	protocols := r.protocols
 	r.mu.RUnlock()
-	for _, node := range nodes {
-		if node != nil && node.ServiceInstanceID == instanceID && node.Status == cluster.NodeStatusRunning && node.Address != "" && nodeSupportsProtocols(node, protocols) {
-			return &ResolvedService{NodeID: node.ID, ServiceInstanceID: node.ServiceInstanceID, Info: &types.TargetInfo{TargetAddress: node.Address, TargetService: serviceName, TargetPort: node.Port, TargetGRPCPort: node.GRPCPort}, Endpoints: serviceTransportEndpoints(node.Address, node.Port, node.GRPCPort)}, nil
+	node := findHealthyInstance(nodes, protocols, instanceID)
+	if node == nil {
+		if refreshed := r.refreshEntryIfNeeded(ctx, serviceName, entry); refreshed != nil {
+			r.mu.RLock()
+			protocols = r.protocols
+			r.mu.RUnlock()
+			node = findHealthyInstance(refreshed, protocols, instanceID)
 		}
+	}
+	if node != nil {
+		return &ResolvedService{
+			NodeID:            node.ID,
+			ServiceInstanceID: node.ServiceInstanceID,
+			Info: &types.TargetInfo{
+				TargetAddress:  node.Address,
+				TargetService:  serviceName,
+				TargetPort:     node.Port,
+				TargetGRPCPort: node.GRPCPort,
+			},
+			Endpoints: serviceTransportEndpoints(node.Address, node.Port, node.GRPCPort),
+		}, nil
 	}
 	return nil, ErrTargetServiceUnavailable
 }
@@ -170,10 +192,13 @@ func (r *ServiceResolver) resolve(ctx context.Context, serviceName, hashKey stri
 	nodes := entry.nodes
 	protocols := r.protocols
 	r.mu.RUnlock()
-	healthy := make([]*cluster.NodeInfo, 0, len(nodes))
-	for _, node := range nodes {
-		if node != nil && node.Status == cluster.NodeStatusRunning && node.Address != "" && nodeSupportsProtocols(node, protocols) {
-			healthy = append(healthy, node)
+	healthy := filterHealthyNodes(nodes, protocols)
+	if len(healthy) == 0 {
+		if refreshed := r.refreshEntryIfNeeded(ctx, serviceName, entry); refreshed != nil {
+			r.mu.RLock()
+			protocols = r.protocols
+			r.mu.RUnlock()
+			healthy = filterHealthyNodes(refreshed, protocols)
 		}
 	}
 	if len(healthy) == 0 {
@@ -246,6 +271,7 @@ func (r *ServiceResolver) ensureEntry(ctx context.Context, serviceName string) (
 		return nil, fmt.Errorf("%w: list %s: %v", ErrTargetServiceUnavailable, serviceName, err)
 	}
 	entry := &resolverEntry{nodes: cloneResolverNodes(nodes)}
+	entry.lastRefreshNanos.Store(time.Now().UnixNano())
 	cancel, err := r.provider.Watch(context.Background(), serviceName, func(updated []*cluster.NodeInfo) {
 		r.mu.Lock()
 		if current := r.entries[serviceName]; current != nil && !r.closed {
@@ -259,6 +285,62 @@ func (r *ServiceResolver) ensureEntry(ctx context.Context, serviceName string) (
 	entry.cancel = cancel
 	r.entries[serviceName] = entry
 	return entry, nil
+}
+
+func filterHealthyNodes(nodes []*cluster.NodeInfo, protocols map[string]struct{}) []*cluster.NodeInfo {
+	healthy := make([]*cluster.NodeInfo, 0, len(nodes))
+	for _, node := range nodes {
+		if node != nil && node.Status == cluster.NodeStatusRunning && node.Address != "" && nodeSupportsProtocols(node, protocols) {
+			healthy = append(healthy, node)
+		}
+	}
+	return healthy
+}
+
+func findHealthyInstance(nodes []*cluster.NodeInfo, protocols map[string]struct{}, instanceID string) *cluster.NodeInfo {
+	for _, node := range nodes {
+		if node != nil && node.ServiceInstanceID == instanceID && node.Status == cluster.NodeStatusRunning && node.Address != "" && nodeSupportsProtocols(node, protocols) {
+			return node
+		}
+	}
+	return nil
+}
+
+// refreshEntryIfNeeded 在本地缓存无可用健康节点时节流向发现后端主动拉取最新节点列表。
+func (r *ServiceResolver) refreshEntryIfNeeded(ctx context.Context, serviceName string, entry *resolverEntry) []*cluster.NodeInfo {
+	if entry == nil {
+		return nil
+	}
+	nowNanos := time.Now().UnixNano()
+	prevNanos := entry.lastRefreshNanos.Load()
+	if nowNanos-prevNanos < int64(resolverEmptyRefreshInterval) {
+		return nil
+	}
+	if !entry.lastRefreshNanos.CompareAndSwap(prevNanos, nowNanos) {
+		return nil
+	}
+	r.mu.RLock()
+	closed := r.closed
+	provider := r.provider
+	stillCurrent := !closed && r.entries[serviceName] == entry
+	r.mu.RUnlock()
+	if !stillCurrent || provider == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	nodes, err := provider.List(ctx, serviceName, cluster.NodeStatusRunning)
+	if err != nil {
+		return nil
+	}
+	cloned := cloneResolverNodes(nodes)
+	r.mu.Lock()
+	if !r.closed && r.entries[serviceName] == entry {
+		entry.nodes = cloned
+	}
+	r.mu.Unlock()
+	return cloned
 }
 
 func (r *ServiceResolver) SetProvider(provider cluster.DiscoveryProvider) {

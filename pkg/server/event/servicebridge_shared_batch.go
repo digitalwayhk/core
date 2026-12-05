@@ -52,7 +52,10 @@ func (b *ServiceEventBridge) SubscribeSharedKeyBatchEvent(sub SharedKeyBatchSubs
 		}
 		ref.count++
 		ref.batchMu.Lock()
-		ref.batchHandlers = append(ref.batchHandlers, entry)
+		next := make([]*sharedKeyBatchHandler, len(ref.batchHandlers)+1)
+		copy(next, ref.batchHandlers)
+		next[len(ref.batchHandlers)] = entry
+		ref.batchHandlers = next
 		ref.batchMu.Unlock()
 	} else {
 		ref = &externalSubscriptionRef{count: 1, keyConcurrency: sub.KeyConcurrency, sharedKeys: true, prefetch: sub.Prefetch, batchMax: sub.MaxBatch, batchHandlers: []*sharedKeyBatchHandler{entry}}
@@ -82,7 +85,10 @@ func (b *ServiceEventBridge) SubscribeSharedKeyBatchEvent(sub SharedKeyBatchSubs
 				ref.batchMu.Lock()
 				for i, h := range ref.batchHandlers {
 					if h == entry {
-						ref.batchHandlers = append(ref.batchHandlers[:i], ref.batchHandlers[i+1:]...)
+						next := make([]*sharedKeyBatchHandler, 0, len(ref.batchHandlers)-1)
+						next = append(next, ref.batchHandlers[:i]...)
+						next = append(next, ref.batchHandlers[i+1:]...)
+						ref.batchHandlers = next
 						break
 					}
 				}
@@ -100,28 +106,29 @@ func (b *ServiceEventBridge) SubscribeSharedKeyBatchEvent(sub SharedKeyBatchSubs
 }
 
 func (b *ServiceEventBridge) deliverSharedKeyBatch(ctx context.Context, ref *externalSubscriptionRef, rows []*Envelope) (result error) {
-	b.handlerMu.Lock()
+	b.handlerMu.RLock()
 	if b.closed.Load() {
-		b.handlerMu.Unlock()
+		b.handlerMu.RUnlock()
 		return ErrServiceEventBridgeClosed
 	}
 	b.wg.Add(1)
-	b.handlerMu.Unlock()
+	b.handlerMu.RUnlock()
 	defer b.wg.Done()
-	ref.batchMu.Lock()
-	handlers := append([]*sharedKeyBatchHandler(nil), ref.batchHandlers...)
-	ref.batchMu.Unlock()
+	ref.batchMu.RLock()
+	handlers := ref.batchHandlers
+	ref.batchMu.RUnlock()
 	if len(handlers) == 0 {
 		return ErrServiceEventBridgeClosed
 	}
 
 	// 只有连续同类型且唯一匹配的处理器可合并；重叠处理器保留原逐条执行顺序。
+	var matchBuf [4]*sharedKeyBatchHandler
 	for first := 0; first < len(rows); {
 		env := rows[first]
 		if env == nil {
 			return ErrInvalidPublishRequest
 		}
-		var matching []*sharedKeyBatchHandler
+		matching := matchBuf[:0]
 		for _, h := range handlers {
 			if env.Subject == h.subscription.Subject && (h.subscription.EventType == "" || h.subscription.EventType == env.Type) {
 				matching = append(matching, h)
@@ -133,10 +140,29 @@ func (b *ServiceEventBridge) deliverSharedKeyBatch(ctx context.Context, ref *ext
 				end++
 			}
 		}
+		var firstErr error
 		var failures []error
 		for _, entry := range matching {
-			work, cancel := context.WithCancel(ctx)
-			stop := context.AfterFunc(entry.ctx, cancel)
+			var work context.Context
+			var cancel context.CancelFunc
+			var stop func() bool
+			if ctx == b.ctx || ctx == nil || ctx == context.Background() || ctx == context.TODO() {
+				// entry.ctx 已由 b.ctx 派生；当入站 ctx 同为 b.ctx 或无取消源时，免去 WithCancel/AfterFunc 对共享父 context 的锁竞争。
+				work = entry.ctx
+			} else if ctx.Done() == nil {
+				work = sharedBatchValueContext{Context: entry.ctx, values: ctx}
+			} else {
+				if err := entry.ctx.Err(); err != nil {
+					firstErr, failures = appendBatchDeliveryError(firstErr, failures, err)
+					continue
+				}
+				if err := ctx.Err(); err != nil {
+					firstErr, failures = appendBatchDeliveryError(firstErr, failures, err)
+					continue
+				}
+				work, cancel = context.WithCancel(ctx)
+				stop = context.AfterFunc(entry.ctx, cancel)
+			}
 			err := func() (err error) {
 				defer func() {
 					if recover() != nil {
@@ -146,19 +172,56 @@ func (b *ServiceEventBridge) deliverSharedKeyBatch(ctx context.Context, ref *ext
 				if entry.ctx.Err() != nil {
 					return entry.ctx.Err()
 				}
-				if work.Err() != nil {
+				if work != entry.ctx && work.Err() != nil {
 					return work.Err()
 				}
 				return entry.subscription.Handler(work, rows[first:end])
 			}()
-			failures = append(failures, err, entry.ctx.Err(), work.Err())
-			stop()
-			cancel()
+			firstErr, failures = appendBatchDeliveryError(firstErr, failures, err)
+			firstErr, failures = appendBatchDeliveryError(firstErr, failures, entry.ctx.Err())
+			if work != entry.ctx {
+				firstErr, failures = appendBatchDeliveryError(firstErr, failures, work.Err())
+			}
+			if stop != nil {
+				stop()
+			}
+			if cancel != nil {
+				cancel()
+			}
 		}
-		if err := errors.Join(failures...); err != nil {
-			return err
+		if failures != nil {
+			return errors.Join(failures...)
+		}
+		if firstErr != nil {
+			return firstErr
 		}
 		first = end
 	}
 	return nil
+}
+
+type sharedBatchValueContext struct {
+	context.Context
+	values context.Context
+}
+
+func (c sharedBatchValueContext) Value(key any) any {
+	if v := c.values.Value(key); v != nil {
+		return v
+	}
+	return c.Context.Value(key)
+}
+
+func appendBatchDeliveryError(firstErr error, failures []error, e error) (error, []error) {
+	if e == nil {
+		return firstErr, failures
+	}
+	if firstErr == nil {
+		return e, failures
+	}
+	if failures == nil {
+		failures = make([]error, 0, 4)
+		failures = append(failures, firstErr)
+	}
+	return firstErr, append(failures, e)
 }

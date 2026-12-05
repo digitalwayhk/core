@@ -1,8 +1,10 @@
 package safe
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -505,4 +507,124 @@ func TestCasdoorTokenRejectsAmbiguousAuthorityService(t *testing.T) {
 			require.ErrorContains(t, err, "auth_authority_service")
 		})
 	}
+}
+
+func TestValidateAccessTokenCacheHitExpiryAndMutationIsolation(t *testing.T) {
+	now := time.Unix(1_900_000_000, 0).UTC()
+	secret := "cache-test-secret"
+	claims := NewClaims("user-cache-1", "缓存用户")
+	claims.AddData("role", "vip")
+	require.NoError(t, claims.ConfigureSecretData(secret, types.AuthTypeUser))
+	require.NoError(t, claims.AddSecretData("api_key", "secret-val"))
+
+	pair, err := IssueTokenPair(TokenIssueRequest{
+		Claims:              claims,
+		AuthType:            types.AuthTypeUser,
+		IssuedAt:            now,
+		AccessSecret:        secret,
+		AccessExpireSeconds: 120,
+	})
+	require.NoError(t, err)
+
+	secretHash := sha256.Sum256([]byte(secret))
+	key := accessTokenCacheKey{
+		expectedAuthType: types.AuthTypeUser,
+		token:            pair.AccessToken,
+		secretHash:       secretHash,
+	}
+	shard := &verifiedAccessTokenCache[accessTokenCacheShardIndex(pair.AccessToken, types.AuthTypeUser, secretHash)]
+
+	// 第一次验证应写入缓存。
+	first, err := ValidateAccessToken(pair.AccessToken, secret, types.AuthTypeUser, now.Add(10*time.Second))
+	require.NoError(t, err)
+	require.Equal(t, "vip", first.Claims["role"])
+	require.Equal(t, "secret-val", first.SecretClaims["api_key"])
+
+	// 调用方修改返回 map 不得污染缓存副本。
+	first.Claims["role"] = "tampered"
+	first.Claims["extra"] = "injected"
+	first.SecretClaims["api_key"] = "tampered-secret"
+
+	second, err := ValidateAccessToken(pair.AccessToken, secret, types.AuthTypeUser, now.Add(20*time.Second))
+	require.NoError(t, err)
+	require.Equal(t, "vip", second.Claims["role"])
+	require.NotContains(t, second.Claims, "extra")
+	require.Equal(t, "secret-val", second.SecretClaims["api_key"])
+
+	// 人工 now 达到过期或早于签发时间时必须绕过命中并拒绝。
+	_, err = ValidateAccessToken(pair.AccessToken, secret, types.AuthTypeUser, now.Add(120*time.Second))
+	require.ErrorContains(t, err, "过期")
+	_, err = ValidateAccessToken(pair.AccessToken, secret, types.AuthTypeUser, now.Add(-time.Second))
+	require.ErrorContains(t, err, "过期")
+
+	// 错误 secret 或错误 authType 不得命中缓存。
+	_, err = ValidateAccessToken(pair.AccessToken, "wrong-secret", types.AuthTypeUser, now.Add(10*time.Second))
+	require.Error(t, err)
+	_, err = ValidateAccessToken(pair.AccessToken, secret, types.AuthTypeManage, now.Add(10*time.Second))
+	require.Error(t, err)
+
+	// 2s TTL 过期后重新解析并刷新缓存时间戳。
+	shard.mu.Lock()
+	entry := shard.entries[key]
+	require.NotNil(t, entry)
+	expiredAt := time.Now().Add(-3 * time.Second)
+	shard.entries[key] = &accessTokenCacheEntry{
+		identity:      entry.identity,
+		issuedAtUnix:  entry.issuedAtUnix,
+		expiresAtUnix: entry.expiresAtUnix,
+		cachedMono:    expiredAt,
+	}
+	shard.mu.Unlock()
+
+	third, err := ValidateAccessToken(pair.AccessToken, secret, types.AuthTypeUser, now.Add(30*time.Second))
+	require.NoError(t, err)
+	require.Equal(t, "vip", third.Claims["role"])
+
+	shard.mu.RLock()
+	refreshed := shard.entries[key]
+	shard.mu.RUnlock()
+	require.NotNil(t, refreshed)
+	require.True(t, refreshed.cachedMono.After(expiredAt))
+}
+
+func TestValidateAccessTokenCacheBoundedAndConcurrent(t *testing.T) {
+	var testShard accessTokenCacheShard
+	for i := 0; i < accessTokenCacheMaxPerShard+50; i++ {
+		k := accessTokenCacheKey{
+			expectedAuthType: types.AuthTypeUser,
+			token:            fmt.Sprintf("tok-%d", i),
+		}
+		putCachedAccessToken(&testShard, k, &accessTokenCacheEntry{
+			identity:      &AccessTokenIdentity{UID: fmt.Sprintf("u-%d", i)},
+			issuedAtUnix:  1,
+			expiresAtUnix: 9999999999,
+			cachedMono:    time.Now(),
+		})
+	}
+	require.LessOrEqual(t, len(testShard.entries), accessTokenCacheMaxPerShard)
+
+	now := time.Unix(1_900_000_000, 0).UTC()
+	secret := "concurrent-cache-secret"
+	pair, err := IssueTokenPair(TokenIssueRequest{
+		Claims:              NewClaims("user-race", "并发用户"),
+		AuthType:            types.AuthTypeUser,
+		IssuedAt:            now,
+		AccessSecret:        secret,
+		AccessExpireSeconds: 300,
+	})
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				id, err := ValidateAccessToken(pair.AccessToken, secret, types.AuthTypeUser, now.Add(time.Second))
+				require.NoError(t, err)
+				id.Claims["mut"] = i
+			}
+		}()
+	}
+	wg.Wait()
 }

@@ -44,6 +44,7 @@ type KafkaProvider struct {
 	subs          map[string]context.CancelFunc
 	subSeq        atomic.Uint64
 	topicReady    sync.Map // topic -> struct{}
+	subjectTopics sync.Map // subject -> topic
 	topicGroup    singleflight.Group
 
 	lifecycleMu      sync.RWMutex
@@ -55,38 +56,38 @@ type KafkaProvider struct {
 	logDirGroup      singleflight.Group
 
 	deliveryMetrics struct {
-		published        atomic.Int64
-		publishFailed    atomic.Int64
-		acked            atomic.Int64
-		ackFailed        atomic.Int64
-		scheduled        atomic.Int64
-		handlerCalls     atomic.Int64
-		handlerNanos     atomic.Int64
-		batchCalls       atomic.Int64
-		batchMessages    atomic.Int64
-		batchAcked       atomic.Int64
-		batchFailed      atomic.Int64
-		batchPeak        atomic.Int64
-		inflight         atomic.Int64
-		peakInflight     atomic.Int64
+		published     atomic.Int64
+		publishFailed atomic.Int64
+		acked         atomic.Int64
+		ackFailed     atomic.Int64
+		scheduled     atomic.Int64
+		handlerCalls  atomic.Int64
+		handlerNanos  atomic.Int64
+		batchCalls    atomic.Int64
+		batchMessages atomic.Int64
+		batchAcked    atomic.Int64
+		batchFailed   atomic.Int64
+		batchPeak     atomic.Int64
+		inflight      atomic.Int64
+		peakInflight  atomic.Int64
 	}
 
 	wg sync.WaitGroup
 }
 
 var (
-	_ MQProvider                        = (*KafkaProvider)(nil)
-	_ BatchMQProvider                   = (*KafkaProvider)(nil)
-	_ AtomicKeyedBatchMQProvider        = (*KafkaProvider)(nil)
-	_ ReliableMQProvider                = (*KafkaProvider)(nil)
-	_ KeyedReliableMQProvider           = (*KafkaProvider)(nil)
-	_ OrderedReliableMQProvider         = (*KafkaProvider)(nil)
-	_ SharedKeyReliableMQProvider       = (*KafkaProvider)(nil)
-	_ SharedKeyBatchReliableMQProvider  = (*KafkaProvider)(nil)
-	_ LifecycleMQProvider               = (*KafkaProvider)(nil)
-	_ LifecycleConformanceProvider      = (*KafkaProvider)(nil)
-	_ OwnedReliableMQProvider           = (*KafkaProvider)(nil)
-	_ DynamicOwnedReliableMQProvider    = (*KafkaProvider)(nil)
+	_ MQProvider                          = (*KafkaProvider)(nil)
+	_ BatchMQProvider                     = (*KafkaProvider)(nil)
+	_ AtomicKeyedBatchMQProvider          = (*KafkaProvider)(nil)
+	_ ReliableMQProvider                  = (*KafkaProvider)(nil)
+	_ KeyedReliableMQProvider             = (*KafkaProvider)(nil)
+	_ OrderedReliableMQProvider           = (*KafkaProvider)(nil)
+	_ SharedKeyReliableMQProvider         = (*KafkaProvider)(nil)
+	_ SharedKeyBatchReliableMQProvider    = (*KafkaProvider)(nil)
+	_ LifecycleMQProvider                 = (*KafkaProvider)(nil)
+	_ LifecycleConformanceProvider        = (*KafkaProvider)(nil)
+	_ OwnedReliableMQProvider             = (*KafkaProvider)(nil)
+	_ DynamicOwnedReliableMQProvider      = (*KafkaProvider)(nil)
 	_ observability.RuntimeMetricProvider = (*KafkaProvider)(nil)
 )
 
@@ -309,7 +310,12 @@ func sanitizeKafkaSegment(s string) string {
 }
 
 func (p *KafkaProvider) topicForSubject(subject string) string {
-	return sanitizeKafkaSegment(p.prefix) + "." + sanitizeKafkaSegment(strings.TrimSpace(subject))
+	if cached, ok := p.subjectTopics.Load(subject); ok {
+		return cached.(string)
+	}
+	topic := sanitizeKafkaSegment(p.prefix) + "." + sanitizeKafkaSegment(strings.TrimSpace(subject))
+	actual, _ := p.subjectTopics.LoadOrStore(subject, topic)
+	return actual.(string)
 }
 
 func (p *KafkaProvider) ensureTopic(ctx context.Context, topic string, configs map[string]*string) error {
@@ -362,29 +368,33 @@ func (p *KafkaProvider) ensureTopic(ctx context.Context, topic string, configs m
 }
 
 func (p *KafkaProvider) buildRecord(subject string, data []byte, opts *PublishOptions) *kgo.Record {
-	rec := &kgo.Record{
-		Topic: p.topicForSubject(subject),
-		Value: data,
-		Headers: []kgo.RecordHeader{
-			{Key: kafkaHeaderSubject, Value: []byte(subject)},
-		},
-	}
+	var rec kgo.Record
+	p.fillRecord(&rec, p.topicForSubject(subject), subject, data, opts)
+	return &rec
+}
+
+func (p *KafkaProvider) fillRecord(rec *kgo.Record, topic, subject string, data []byte, opts *PublishOptions) {
+	headers := make([]kgo.RecordHeader, 0, 3)
+	headers = append(headers, kgo.RecordHeader{Key: kafkaHeaderSubject, Value: []byte(subject)})
+	rec.Topic = topic
+	rec.Value = data
 	if opts != nil {
 		if opts.OrderingKey != "" {
-			rec.Key = []byte(opts.OrderingKey)
-			rec.Headers = append(rec.Headers, kgo.RecordHeader{
+			orderingKeyBytes := []byte(opts.OrderingKey)
+			rec.Key = orderingKeyBytes
+			headers = append(headers, kgo.RecordHeader{
 				Key:   kafkaHeaderOrderingKey,
-				Value: []byte(opts.OrderingKey),
+				Value: orderingKeyBytes,
 			})
 		}
 		if opts.IdempotencyKey != "" {
-			rec.Headers = append(rec.Headers, kgo.RecordHeader{
+			headers = append(headers, kgo.RecordHeader{
 				Key:   kafkaHeaderIdempotencyKey,
 				Value: []byte(opts.IdempotencyKey),
 			})
 		}
 	}
-	return rec
+	rec.Headers = headers
 }
 
 func (p *KafkaProvider) Publish(ctx context.Context, subject string, data []byte, opts *PublishOptions) error {
@@ -403,8 +413,9 @@ func (p *KafkaProvider) Publish(ctx context.Context, subject string, data []byte
 		p.deliveryMetrics.publishFailed.Add(1)
 		return err
 	}
-	rec := p.buildRecord(subject, data, opts)
-	if err := prod.ProduceSync(ctx, rec).FirstErr(); err != nil {
+	var rec kgo.Record
+	p.fillRecord(&rec, topic, subject, data, opts)
+	if err := prod.ProduceSync(ctx, &rec).FirstErr(); err != nil {
 		p.deliveryMetrics.publishFailed.Add(1)
 		return err
 	}
@@ -432,8 +443,19 @@ func (p *KafkaProvider) PublishBatch(ctx context.Context, items []BatchPublishIt
 	}
 
 	ensured := make(map[string]struct{}, 4)
+	singleSubject := ""
+	singleTopic := ""
 	for _, item := range items {
-		t := p.topicForSubject(item.Subject)
+		var t string
+		if singleTopic != "" && item.Subject == singleSubject {
+			t = singleTopic
+		} else {
+			t = p.topicForSubject(item.Subject)
+			if singleTopic == "" {
+				singleSubject = item.Subject
+				singleTopic = t
+			}
+		}
 		if _, ok := ensured[t]; !ok {
 			if err := p.ensureTopic(ctx, t, nil); err != nil {
 				for i := range errs {
@@ -446,9 +468,15 @@ func (p *KafkaProvider) PublishBatch(ctx context.Context, items []BatchPublishIt
 		}
 	}
 
+	recordBuf := make([]kgo.Record, len(items))
 	records := make([]*kgo.Record, len(items))
 	for i, item := range items {
-		records[i] = p.buildRecord(item.Subject, item.Data, item.Options)
+		t := singleTopic
+		if item.Subject != singleSubject {
+			t = p.topicForSubject(item.Subject)
+		}
+		p.fillRecord(&recordBuf[i], t, item.Subject, item.Data, item.Options)
+		records[i] = &recordBuf[i]
 	}
 	results := prod.ProduceSync(ctx, records...)
 	blockedKeys := make(map[string]error)
@@ -569,7 +597,11 @@ func (p *KafkaProvider) registerSubscription(key string, cancel context.CancelFu
 }
 
 func kafkaRecordID(rec *kgo.Record) string {
-	return strconv.FormatInt(int64(rec.Partition), 10) + "-" + strconv.FormatInt(rec.Offset, 10)
+	var buf [48]byte
+	b := strconv.AppendInt(buf[:0], int64(rec.Partition), 10)
+	b = append(b, '-')
+	b = strconv.AppendInt(b, rec.Offset, 10)
+	return string(b)
 }
 
 func kafkaRecordHeader(rec *kgo.Record, key string) string {

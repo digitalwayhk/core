@@ -29,6 +29,24 @@ type verifiedAccessContext struct {
 	claims   map[string]interface{}
 }
 
+// claimsContext 将已验证身份和全部声明封装为单层 context.Context，避免逐个 key 构造链表。
+type claimsContext struct {
+	context.Context
+	access verifiedAccessContext
+}
+
+func (c *claimsContext) Value(key any) any {
+	if _, ok := key.(verifiedAccessContextKey); ok {
+		return c.access
+	}
+	if ks, ok := key.(string); ok {
+		if v, exists := c.access.claims[ks]; exists {
+			return v
+		}
+	}
+	return c.Context.Value(key)
+}
+
 // authRequestHandler 在认证中间件已经验证签名后，执行框架用途隔离、撤销校验和业务授权 Hook。
 func authRequestHandler(
 	sc *router.ServiceContext,
@@ -63,7 +81,7 @@ func authRequestHandlerWithAuthority(
 			writePublicErrorContract(w, contract)
 			return
 		}
-		identity, claims, err := verifiedRequestIdentity(r, sc, authType)
+		identity, claims, err := verifiedRequestIdentityReadOnly(r, sc, authType)
 		if err == nil && identity.Provider == types.AuthProviderCasdoor {
 			if manager == nil {
 				err = requestAuthenticationError(errors.New("revocation authority unavailable"))
@@ -117,7 +135,7 @@ func authRequestHandlerWithAuthority(
 	})
 }
 
-func verifiedRequestIdentity(
+func verifiedRequestIdentityReadOnly(
 	r *http.Request,
 	sc *router.ServiceContext,
 	authType types.AuthType,
@@ -132,7 +150,19 @@ func verifiedRequestIdentity(
 	if verified.identity.AuthType != authType || strings.TrimSpace(verified.identity.UID) == "" {
 		return types.AuthIdentity{}, nil, requestAuthenticationError(errors.New("verified access identity invalid"))
 	}
-	return verified.identity, types.CloneAuthClaims(verified.claims), nil
+	return verified.identity, verified.claims, nil
+}
+
+func verifiedRequestIdentity(
+	r *http.Request,
+	sc *router.ServiceContext,
+	authType types.AuthType,
+) (types.AuthIdentity, map[string]interface{}, error) {
+	identity, claims, err := verifiedRequestIdentityReadOnly(r, sc, authType)
+	if err != nil {
+		return types.AuthIdentity{}, nil, err
+	}
+	return identity, types.CloneAuthClaims(claims), nil
 }
 
 func bearerAccessToken(header string) (string, bool) {
@@ -223,14 +253,13 @@ func internalJWTAuthorize(
 }
 
 func serveVerifiedAccess(w http.ResponseWriter, r *http.Request, verified *safe.AccessTokenIdentity, next http.Handler) {
-	ctx := r.Context()
-	for key, value := range verified.Claims {
-		ctx = context.WithValue(ctx, key, value)
+	var ctx context.Context = &claimsContext{
+		Context: r.Context(),
+		access: verifiedAccessContext{
+			identity: verified.Identity,
+			claims:   verified.Claims,
+		},
 	}
-	ctx = context.WithValue(ctx, verifiedAccessContextKey{}, verifiedAccessContext{
-		identity: verified.Identity,
-		claims:   types.CloneAuthClaims(verified.Claims),
-	})
 	if len(verified.SecretClaims) > 0 {
 		ctx = safe.WithVerifiedSecretClaims(ctx, verified.SecretClaims)
 	}

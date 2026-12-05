@@ -139,7 +139,7 @@ type ServiceEventBridge struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 	// handlerMu 保护入站工作准入与Close的Wait，不在应用执行期间持有。
-	handlerMu sync.Mutex
+	handlerMu sync.RWMutex
 	closed    atomic.Bool
 	once      sync.Once
 
@@ -393,13 +393,13 @@ func (b *ServiceEventBridge) SubscribeEvent(sub Subscription) (func(), error) {
 			if !match(env) {
 				return nil
 			}
-			b.handlerMu.Lock()
+			b.handlerMu.RLock()
 			if b.closed.Load() {
-				b.handlerMu.Unlock()
+				b.handlerMu.RUnlock()
 				return ErrServiceEventBridgeClosed
 			}
 			b.wg.Add(1)
-			b.handlerMu.Unlock()
+			b.handlerMu.RUnlock()
 			defer b.wg.Done()
 			work, cancel := context.WithCancel(ctx)
 			defer cancel()

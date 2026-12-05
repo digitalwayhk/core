@@ -281,11 +281,15 @@ func (store *ReliableWriteStore[T]) submitBatch(
 	if err := ctx.Err(); err != nil {
 		return BatchWriteResult{}, err
 	}
-	size := store.db.StorageSize()
+	var diskBytes int64
+	if store.admission.HasHardDiskLimit() {
+		size := store.db.StorageSize()
+		diskBytes = size.LSMBytes + size.VLogBytes
+	}
 	release, err := store.admission.Acquire(
 		ctx,
 		store.db.GetCachedPendingSyncCount(),
-		size.LSMBytes+size.VLogBytes,
+		diskBytes,
 		time.Now(),
 	)
 	if err != nil {

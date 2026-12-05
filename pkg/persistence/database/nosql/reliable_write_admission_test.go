@@ -78,3 +78,45 @@ func TestWriteAdmissionHonorsCanceledContext(t *testing.T) {
 	_, err := controller.Acquire(ctx, 0, 0, time.Now())
 	require.ErrorIs(t, err, context.Canceled)
 }
+
+func TestWriteAdmissionHasHardDiskLimitAndBacklogFastPath(t *testing.T) {
+	noDisk := newWriteAdmissionController(WriteAdmissionConfig{
+		MaxConcurrent:      2,
+		AcquireTimeout:     time.Millisecond,
+		SoftPending:        5,
+		MaxBacklogDuration: 5 * time.Second,
+		HardDiskBytes:      0,
+	})
+	require.False(t, noDisk.HasHardDiskLimit())
+	require.False(t, (*WriteAdmissionController)(nil).HasHardDiskLimit())
+
+	withDisk := newWriteAdmissionController(WriteAdmissionConfig{
+		MaxConcurrent: 2,
+		HardDiskBytes: 1024,
+	})
+	require.True(t, withDisk.HasHardDiskLimit())
+
+	base := time.Unix(1000, 0)
+	for i := range 4 {
+		rel, err := noDisk.Acquire(context.Background(), i, 0, base.Add(time.Duration(i)*time.Second))
+		require.NoError(t, err)
+		rel()
+		require.False(t, noDisk.backlogActive.Load())
+	}
+
+	rel, err := noDisk.Acquire(context.Background(), 5, 0, base.Add(10*time.Second))
+	require.NoError(t, err)
+	rel()
+	require.True(t, noDisk.backlogActive.Load())
+
+	// 回落到 SoftPending 以下后必须清理积压状态并重置原子标记。
+	rel, err = noDisk.Acquire(context.Background(), 2, 0, base.Add(12*time.Second))
+	require.NoError(t, err)
+	rel()
+	require.False(t, noDisk.backlogActive.Load())
+
+	rel, err = noDisk.Acquire(context.Background(), 5, 0, base.Add(16*time.Second))
+	require.NoError(t, err, "积压清零后重新达到 SoftPending 不得沿用旧开始时间")
+	rel()
+	require.True(t, noDisk.backlogActive.Load())
+}

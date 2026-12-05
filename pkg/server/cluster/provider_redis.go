@@ -270,8 +270,9 @@ func (p *RedisProvider) Watch(ctx context.Context, serviceName string, onChange 
 }
 
 func (p *RedisProvider) runWatch(ctx context.Context, serviceName string, onChange func([]*NodeInfo), previous *string) {
+	// 先捕获当前流尾游标再读取 SMEMBERS，确保窗口内新注册节点不会等到对账周期才被发现。
+	lastID := p.latestEventID(ctx)
 	p.publishSnapshot(ctx, serviceName, onChange, previous)
-	lastID := "$"
 	reconcileEvery := p.ttl / 2
 	if reconcileEvery < 100*time.Millisecond {
 		reconcileEvery = 100 * time.Millisecond
@@ -302,6 +303,14 @@ func (p *RedisProvider) runWatch(ctx context.Context, serviceName string, onChan
 			}
 		}
 	}
+}
+
+func (p *RedisProvider) latestEventID(ctx context.Context) string {
+	entries, err := p.client.XRevRangeN(ctx, p.eventsKey(), "+", "-", 1).Result()
+	if err != nil || len(entries) == 0 {
+		return "0-0"
+	}
+	return entries[0].ID
 }
 
 func (p *RedisProvider) publishSnapshot(ctx context.Context, serviceName string, onChange func([]*NodeInfo), previous *string) {

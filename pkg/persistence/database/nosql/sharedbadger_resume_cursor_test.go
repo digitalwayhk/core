@@ -480,3 +480,49 @@ func TestMarkPlainSyncEnvelopeWithStampAndMetadataProof(t *testing.T) {
 	require.False(t, proof.matchesMetadataOnly(db, "k1", 7, now.Add(time.Second)))
 	require.False(t, (*syncQueueReadProof)(nil).matchesMetadataOnly(db, "k1", 7, now))
 }
+
+// TestSyncNextUnsyncedBatchCleansStaleBatchAndAdvancesToTail 验证 Phase A 去掉逐键 Get 后，
+// 即使整批都是丢失数据键的孤儿索引，也能在 Phase B 清理并推进游标继续同步后续有效数据。
+func TestSyncNextUnsyncedBatchCleansStaleBatchAndAdvancesToTail(t *testing.T) {
+	path := t.TempDir()
+	cfg := DefaultProductionConfig(path)
+	cfg.AutoSync = false
+	cfg.EnableLogger = false
+	cfg.SyncBatchSize = 4
+
+	db, err := NewSharedBadgerDB[resumeCursorRecord](path, cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = db.Close()
+		_ = CloseSharedManager(path)
+	})
+
+	target := &cursorDirectDeleteTarget{}
+	require.NoError(t, db.UseWriteBehind(target))
+
+	// 注入 8 个（2 倍 batchSize）仅剩 \x00sq: 孤儿索引的键，再写入 2 条有效记录。
+	require.NoError(t, db.manager.db.Update(func(txn *badger.Txn) error {
+		for i := range 8 {
+			sqKey := db.syncQueueKey(fmt.Sprintf("%sa-orphan-%02d", db.prefix, i))
+			if err := txn.Set([]byte(sqKey), nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	for i := range 2 {
+		require.NoError(t, db.Set(&resumeCursorRecord{
+			Model:       entity.NewModel(),
+			Key:         fmt.Sprintf("z-valid-%02d", i),
+			Value:       resumeCursorValue{Seq: i + 1},
+			DeleteAfter: true,
+		}, 0))
+	}
+
+	confirmed, err := db.processSyncQueue()
+	require.NoError(t, err)
+	require.Equal(t, 2, confirmed)
+	pending, err := db.GetPendingSyncCount()
+	require.NoError(t, err)
+	require.Zero(t, pending)
+}

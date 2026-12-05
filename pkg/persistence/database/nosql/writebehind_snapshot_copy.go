@@ -243,13 +243,16 @@ func (p *PrefixedBadgerDB[T]) copyNewDispositionSnapshot(wrapper *SyncQueueItem[
 	reflect.ValueOf(item).Elem().Set(value)
 	snapshot.Item = item
 	snapshot.fromSyncQueue = false
-	// 与原JSON解码一致地去除monotonic clock并恢复时区表示，不把内存time值直接当持久快照。
+	// 与原JSON解码一致地去除monotonic clock并恢复时区表示（不能仅用Round(0)，否则FixedZone名称与JSON反序列化不一致）。
+	var timeBuf [48]byte
 	for _, field := range []*time.Time{&snapshot.CreatedAt, &snapshot.UpdatedAt, &snapshot.SyncedAt, &snapshot.DeletedAt} {
-		data, e := field.MarshalJSON()
-		if e != nil {
+		if y := field.Year(); y < 0 || y > 9999 {
 			return nil
 		}
-		if e = field.UnmarshalJSON(data); e != nil {
+		b := append(timeBuf[:0], '"')
+		b = field.AppendFormat(b, time.RFC3339Nano)
+		b = append(b, '"')
+		if e := field.UnmarshalJSON(b); e != nil {
 			return nil
 		}
 	}

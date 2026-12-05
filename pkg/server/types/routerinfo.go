@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"reflect"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -115,11 +116,28 @@ type routerMetadata struct {
 	pathType             ApiType
 	structName           string
 	instanceName         string
-	instanceType         string
+	instanceType         reflect.Type
 	poolSize             int
 	externalRateLimit    ExternalRateLimitPolicy
 	hasExternalRateLimit bool
-	internalCallers      string
+	internalCallers      []string
+}
+
+func (m routerMetadata) equal(other routerMetadata) bool {
+	return m.id == other.id &&
+		m.path == other.path &&
+		m.serviceName == other.serviceName &&
+		m.auth == other.auth &&
+		m.method == other.method &&
+		m.packPath == other.packPath &&
+		m.pathType == other.pathType &&
+		m.structName == other.structName &&
+		m.instanceName == other.instanceName &&
+		m.instanceType == other.instanceType &&
+		m.poolSize == other.poolSize &&
+		m.externalRateLimit == other.externalRateLimit &&
+		m.hasExternalRateLimit == other.hasExternalRateLimit &&
+		slices.Equal(m.internalCallers, other.internalCallers)
 }
 
 // Freeze 在路由完成注册后冻结身份元数据。重复冻结仅在所有者和元数据一致时幂等。
@@ -135,14 +153,16 @@ func (own *RouterInfo) Freeze(owner string) {
 	}
 	own.owner = owner
 	own.InternalCallers = normalizeInternalCallers(own.InternalCallers)
-	own.frozenMetadata = own.currentMetadataLocked()
+	frozen := own.currentMetadataLocked()
+	frozen.internalCallers = slices.Clone(own.InternalCallers)
+	own.frozenMetadata = frozen
 	own.frozen = true
 }
 
 func (own *RouterInfo) currentMetadataLocked() routerMetadata {
-	instanceType := ""
+	var instanceType reflect.Type
 	if own.instance != nil {
-		instanceType = reflect.TypeOf(own.instance).String()
+		instanceType = reflect.TypeOf(own.instance)
 	}
 	return routerMetadata{
 		id:                   own.ID,
@@ -158,7 +178,7 @@ func (own *RouterInfo) currentMetadataLocked() routerMetadata {
 		poolSize:             own.PoolSize,
 		externalRateLimit:    own.externalRateLimit,
 		hasExternalRateLimit: own.hasExternalRateLimit,
-		internalCallers:      strings.Join(own.InternalCallers, "\x00"),
+		internalCallers:      own.InternalCallers,
 	}
 }
 
@@ -179,7 +199,7 @@ func normalizeInternalCallers(values []string) []string {
 }
 
 func (own *RouterInfo) assertMetadataFrozenLocked() {
-	if own.frozen && own.currentMetadataLocked() != own.frozenMetadata {
+	if own.frozen && !own.currentMetadataLocked().equal(own.frozenMetadata) {
 		panic("router metadata changed after registration")
 	}
 }

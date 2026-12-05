@@ -399,7 +399,7 @@ func routeHandler(rou *router.ServiceRouter, authTypeOverride *types.AuthType) h
 			if authTypeOverride != nil {
 				authType = *authTypeOverride
 			}
-			identity, _, err := verifiedRequestIdentity(r, rou.Service, authType)
+			identity, _, err := verifiedRequestIdentityReadOnly(r, rou.Service, authType)
 			if err != nil {
 				contract := types.ResolvePublicError(err)
 				logAuthRequestDenied(rou.Service, info, authType, identity, contract)

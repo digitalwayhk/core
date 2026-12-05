@@ -7,7 +7,30 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+)
+
+const (
+	localIPCacheTTL             = 30 * time.Second
+	maxTrustedProxyCacheEntries = 64
+)
+
+type localIPCacheEntry struct {
+	ip                string
+	expiresAtUnixNano int64
+}
+
+type trustedProxyCacheEntry struct {
+	normalized []string
+	prefixes   []netip.Prefix
+}
+
+var (
+	localIPCache        atomic.Pointer[localIPCacheEntry]
+	trustedProxyCacheMu sync.Mutex
+	trustedProxyCache   atomic.Pointer[[]trustedProxyCacheEntry]
 )
 
 // GetOutBoundIP 通过 UDP 路由选择取得默认出口 IP。
@@ -22,10 +45,18 @@ func GetOutBoundIP() (ip string, err error) {
 	return
 }
 
-// GetLocalIP 返回枚举到的第一个非回环 IPv4 地址。
+// GetLocalIP 返回枚举到的第一个非回环 IPv4 地址（非空结果缓存 30 秒）。
 func GetLocalIP() string {
+	nowNano := time.Now().UnixNano()
+	if cached := localIPCache.Load(); cached != nil && cached.ip != "" && nowNano < cached.expiresAtUnixNano {
+		return cached.ip
+	}
 	ips, _ := GetLocalIPs()
-	if len(ips) > 0 {
+	if len(ips) > 0 && ips[0] != "" {
+		localIPCache.Store(&localIPCacheEntry{
+			ip:                ips[0],
+			expiresAtUnixNano: time.Now().UnixNano() + int64(localIPCacheTTL),
+		})
 		return ips[0]
 	}
 	return ""
@@ -92,15 +123,26 @@ func ClientPublicIP(r *http.Request, trustedProxies ...string) string {
 		return direct.String()
 	}
 
-	forwarded := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
-	for i := len(forwarded) - 1; i >= 0; i-- {
-		candidate, err := netip.ParseAddr(strings.TrimSpace(forwarded[i]))
-		if err != nil {
-			continue
-		}
-		candidate = candidate.Unmap()
-		if !isUnsafeForwardedClient(candidate) && !containsIP(trusted, candidate) {
-			return candidate.String()
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		// 从右向左扫描可信代理链，避免 strings.Split 产生切片分配。
+		for len(xff) > 0 {
+			idx := strings.LastIndexByte(xff, ',')
+			var part string
+			if idx >= 0 {
+				part = xff[idx+1:]
+				xff = xff[:idx]
+			} else {
+				part = xff
+				xff = ""
+			}
+			candidate, err := netip.ParseAddr(strings.TrimSpace(part))
+			if err != nil {
+				continue
+			}
+			candidate = candidate.Unmap()
+			if !isUnsafeForwardedClient(candidate) && !containsIP(trusted, candidate) {
+				return candidate.String()
+			}
 		}
 	}
 
@@ -141,9 +183,84 @@ func remoteIP(remoteAddr string) (netip.Addr, bool) {
 }
 
 func proxyPrefixes(proxies []string) []netip.Prefix {
-	prefixes := make([]netip.Prefix, 0, len(proxies))
+	if len(proxies) == 0 {
+		return nil
+	}
+	if len(proxies) == 1 && strings.TrimSpace(proxies[0]) == "" {
+		return nil
+	}
+	if cached := trustedProxyCache.Load(); cached != nil {
+		for _, entry := range *cached {
+			if proxyInputMatches(entry.normalized, proxies) {
+				return entry.prefixes
+			}
+		}
+	}
+
+	trustedProxyCacheMu.Lock()
+	defer trustedProxyCacheMu.Unlock()
+
+	var current []trustedProxyCacheEntry
+	if cached := trustedProxyCache.Load(); cached != nil {
+		current = *cached
+		for _, entry := range current {
+			if proxyInputMatches(entry.normalized, proxies) {
+				return entry.prefixes
+			}
+		}
+	}
+
+	normalized := normalizeProxyInputs(proxies)
+	if len(normalized) == 0 {
+		return nil
+	}
+	prefixes := parseProxyPrefixes(normalized)
+
+	nextLen := len(current) + 1
+	start := 0
+	if len(current) >= maxTrustedProxyCacheEntries {
+		start = 1
+		nextLen = maxTrustedProxyCacheEntries
+	}
+	next := make([]trustedProxyCacheEntry, 0, nextLen)
+	next = append(next, current[start:]...)
+	next = append(next, trustedProxyCacheEntry{
+		normalized: normalized,
+		prefixes:   prefixes,
+	})
+	trustedProxyCache.Store(&next)
+	return prefixes
+}
+
+func proxyInputMatches(normalized, proxies []string) bool {
+	i := 0
 	for _, proxy := range proxies {
 		proxy = strings.TrimSpace(proxy)
+		if proxy == "" {
+			continue
+		}
+		if i >= len(normalized) || normalized[i] != proxy {
+			return false
+		}
+		i++
+	}
+	return i == len(normalized)
+}
+
+func normalizeProxyInputs(proxies []string) []string {
+	normalized := make([]string, 0, len(proxies))
+	for _, proxy := range proxies {
+		proxy = strings.TrimSpace(proxy)
+		if proxy != "" {
+			normalized = append(normalized, proxy)
+		}
+	}
+	return normalized
+}
+
+func parseProxyPrefixes(proxies []string) []netip.Prefix {
+	prefixes := make([]netip.Prefix, 0, len(proxies))
+	for _, proxy := range proxies {
 		if prefix, err := netip.ParsePrefix(proxy); err == nil {
 			prefixes = append(prefixes, prefix)
 			continue

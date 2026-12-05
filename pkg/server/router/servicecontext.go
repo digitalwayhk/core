@@ -68,7 +68,7 @@ type ServiceContext struct {
 	shutdownDone             chan struct{}
 	shutdownStarted          chan struct{}
 	shutdownOnce             sync.Once
-	lifecycleMu              sync.Mutex
+	lifecycleMu              sync.RWMutex
 	lifecycleOpOnce          sync.Once
 	lifecycleOp              chan struct{} // 串行化启停和 Provider 切换，但不在 Provider 调用期间持有状态锁。
 	preDrain                 *grpcPreDrain
@@ -174,8 +174,8 @@ func (own *ServiceContext) SetLifecycleTimeout(timeout time.Duration) {
 }
 
 func (own *ServiceContext) lifecycleDuration() time.Duration {
-	own.lifecycleMu.Lock()
-	defer own.lifecycleMu.Unlock()
+	own.lifecycleMu.RLock()
+	defer own.lifecycleMu.RUnlock()
 	if own.lifecycleTimeout > 0 {
 		return own.lifecycleTimeout
 	}
@@ -373,8 +373,8 @@ func (own *ServiceContext) GetAuthRequestRuntime() (*authstate.Manager, types.IA
 	if own == nil {
 		return nil, nil, false
 	}
-	own.lifecycleMu.Lock()
-	defer own.lifecycleMu.Unlock()
+	own.lifecycleMu.RLock()
+	defer own.lifecycleMu.RUnlock()
 	if own.terminated {
 		return nil, nil, false
 	}
@@ -388,8 +388,8 @@ func (own *ServiceContext) GetManageAuthorizationRuntime() (types.IManageRolePro
 	if own == nil {
 		return nil, nil, false
 	}
-	own.lifecycleMu.Lock()
-	defer own.lifecycleMu.Unlock()
+	own.lifecycleMu.RLock()
+	defer own.lifecycleMu.RUnlock()
 	if own.terminated {
 		return nil, nil, false
 	}
@@ -402,8 +402,8 @@ func (own *ServiceContext) GetHMACAuthRuntime() (types.IHMACAuthProvider, bool) 
 	if own == nil {
 		return nil, false
 	}
-	own.lifecycleMu.Lock()
-	defer own.lifecycleMu.Unlock()
+	own.lifecycleMu.RLock()
+	defer own.lifecycleMu.RUnlock()
 	if own.terminated {
 		return nil, false
 	}
@@ -1686,10 +1686,10 @@ func (own *ServiceContext) ClusterProviderSnapshot(
 	}
 	defer own.endLifecycleOperation()
 
-	own.lifecycleMu.Lock()
+	own.lifecycleMu.RLock()
 	provider := own.ClusterProvider
 	terminated := own.terminated
-	own.lifecycleMu.Unlock()
+	own.lifecycleMu.RUnlock()
 	if terminated || provider == nil {
 		return "none", []*cluster.NodeInfo{}, nil
 	}
@@ -1703,10 +1703,10 @@ func (own *ServiceContext) ClusterProviderSnapshot(
 
 func (own *ServiceContext) syncProviderAfterSwitch() error {
 
-	own.lifecycleMu.Lock()
+	own.lifecycleMu.RLock()
 	switcher := own.ClusterSwitcher
 	oldProvider := own.ClusterProvider
-	own.lifecycleMu.Unlock()
+	own.lifecycleMu.RUnlock()
 	if switcher == nil {
 		return nil
 	}
@@ -1715,12 +1715,12 @@ func (own *ServiceContext) syncProviderAfterSwitch() error {
 		return nil
 	}
 
-	own.lifecycleMu.Lock()
+	own.lifecycleMu.RLock()
 	running := own.isStart.Load()
 	membership := own.membership
 	broker := own.CrossNodeBroker
 	nodeID := own.nodeID
-	own.lifecycleMu.Unlock()
+	own.lifecycleMu.RUnlock()
 	if !running {
 		own.lifecycleMu.Lock()
 		own.ClusterProvider = newProvider
@@ -1800,11 +1800,11 @@ func (own *ServiceContext) BeginProviderSwitch(ctx context.Context, to cluster.D
 	}
 	defer own.endLifecycleOperation()
 
-	own.lifecycleMu.Lock()
+	own.lifecycleMu.RLock()
 	terminated := own.terminated
 	preDraining := own.preDrain != nil
 	switcher := own.ClusterSwitcher
-	own.lifecycleMu.Unlock()
+	own.lifecycleMu.RUnlock()
 	if terminated {
 		return closeRejectedSwitchTarget(ctx, to, errors.New("cluster: service context is terminated"))
 	}
@@ -1837,11 +1837,11 @@ func (own *ServiceContext) CompleteProviderSwitch(ctx context.Context) error {
 	own.beginLifecycleOperation()
 	defer own.endLifecycleOperation()
 
-	own.lifecycleMu.Lock()
+	own.lifecycleMu.RLock()
 	terminated := own.terminated
 	running := own.isStart.Load()
 	switcher := own.ClusterSwitcher
-	own.lifecycleMu.Unlock()
+	own.lifecycleMu.RUnlock()
 	if terminated {
 		return errors.New("cluster: service context is terminated")
 	}
@@ -1884,10 +1884,10 @@ func (own *ServiceContext) RollbackProviderSwitch(ctx context.Context) error {
 	own.beginLifecycleOperation()
 	defer own.endLifecycleOperation()
 
-	own.lifecycleMu.Lock()
+	own.lifecycleMu.RLock()
 	terminated := own.terminated
 	switcher := own.ClusterSwitcher
-	own.lifecycleMu.Unlock()
+	own.lifecycleMu.RUnlock()
 	if terminated {
 		return errors.New("cluster: service context is terminated")
 	}
@@ -2398,9 +2398,9 @@ func (own *ServiceContext) invokePayloadWithAlternate(ctx context.Context, paylo
 	if payload == nil || payload.TargetService == "" || payload.TargetPath == "" {
 		return nil, "unknown", fmt.Errorf("%w: target service and path are required", ErrTargetServiceUnavailable)
 	}
-	own.lifecycleMu.Lock()
+	own.lifecycleMu.RLock()
 	resolver, terminated := own.ServiceResolver, own.terminated
-	own.lifecycleMu.Unlock()
+	own.lifecycleMu.RUnlock()
 	if terminated {
 		return nil, "unknown", ErrTargetServiceUnavailable
 	}

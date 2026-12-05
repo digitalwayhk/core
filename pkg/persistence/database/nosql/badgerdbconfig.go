@@ -263,6 +263,10 @@ func defaultBadgerBlockCacheBytes() int64 {
 	return mib << 20
 }
 
+func defaultBadgerDisableCompression() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("CORE_BADGER_DEFAULT_DISABLE_COMPRESSION")), "true")
+}
+
 func defaultBadgerTableSizeMultiplier() int {
 	raw := strings.TrimSpace(os.Getenv("CORE_BADGER_DEFAULT_TABLE_SIZE_MULTIPLIER"))
 	if raw == "" {
@@ -292,16 +296,21 @@ func applyBadgerTuningOptions(opts badger.Options, cfg BadgerDBConfig) badger.Op
 	if cfg.BaseLevelSize > 0 {
 		opts = opts.WithBaseLevelSize(cfg.BaseLevelSize)
 	}
-	if cfg.DisableCompression {
+	envDisableCompression := defaultBadgerDisableCompression()
+	disableCompression := cfg.DisableCompression || envDisableCompression
+	if disableCompression {
 		opts = opts.WithCompression(options.None)
 	}
 	if cfg.BlockCacheSize > 0 {
 		opts = opts.WithBlockCacheSize(cfg.BlockCacheSize)
-	} else if cfg.DisableBlockCache && cfg.DisableCompression {
+	} else if cfg.DisableBlockCache && disableCompression {
 		// Badger v4 panics when Compression != None and BlockCacheSize == 0.
 		opts = opts.WithBlockCacheSize(0)
 	} else if defaultCache := defaultBadgerBlockCacheBytes(); defaultCache > 0 {
 		opts = opts.WithBlockCacheSize(defaultCache)
+	} else if envDisableCompression {
+		// 通过环境变量默认禁用压缩且未配置 BlockCache 时，一并禁用 BlockCache 以避免 256MiB z.Calloc。
+		opts = opts.WithBlockCacheSize(0)
 	} else if opts.Compression != options.None {
 		// Badger 默认 BlockCacheSize=256MiB 过大；启用压缩且未显式配置时收口至 32MiB，避免大内存占用与 BlockCacheSize==0 panic。
 		opts = opts.WithBlockCacheSize(32 << 20)

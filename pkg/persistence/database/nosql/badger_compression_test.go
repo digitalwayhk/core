@@ -74,6 +74,7 @@ func TestSharedBadgerManagerDisableCompressionReopen(t *testing.T) {
 }
 
 func TestBadgerTuningOptionsGuardBlockCachePanicAndApplyFields(t *testing.T) {
+	t.Setenv("CORE_BADGER_DEFAULT_DISABLE_COMPRESSION", "")
 	// DisableCompression=false + DisableBlockCache=true must NOT pass BlockCacheSize=0 (Badger v4 panics).
 	cfg := DefaultProductionConfig(t.TempDir())
 	cfg.EnableLogger = false
@@ -129,6 +130,7 @@ func TestBadgerTuningOptionsGuardBlockCachePanicAndApplyFields(t *testing.T) {
 }
 
 func TestBadgerTableSizeMultiplierAndDefaultCompressedBlockCache(t *testing.T) {
+	t.Setenv("CORE_BADGER_DEFAULT_DISABLE_COMPRESSION", "")
 	t.Setenv("CORE_BADGER_DEFAULT_BLOCK_CACHE_MIB", "")
 	t.Setenv("CORE_BADGER_DEFAULT_TABLE_SIZE_MULTIPLIER", "")
 
@@ -189,6 +191,7 @@ func TestBadgerTableSizeMultiplierAndDefaultCompressedBlockCache(t *testing.T) {
 }
 
 func TestBadgerDefaultBlockCacheEnvCap(t *testing.T) {
+	t.Setenv("CORE_BADGER_DEFAULT_DISABLE_COMPRESSION", "")
 	t.Setenv("CORE_BADGER_DEFAULT_BLOCK_CACHE_MIB", "16")
 
 	// Default compressed DB gets 16 MiB cap instead of Badger's 256 MiB default.
@@ -230,4 +233,70 @@ func TestBadgerDefaultBlockCacheEnvCap(t *testing.T) {
 	require.NoError(t, err)
 	require.Greater(t, dbIgnored.db.Opts().BlockCacheSize, int64(16<<20))
 	require.NoError(t, dbIgnored.Close())
+}
+
+func TestBadgerDefaultDisableCompressionEnv(t *testing.T) {
+	t.Setenv("CORE_BADGER_DEFAULT_BLOCK_CACHE_MIB", "")
+	t.Setenv("CORE_BADGER_DEFAULT_DISABLE_COMPRESSION", " TRUE ")
+
+	// 默认禁用压缩且未配置 BlockCache 时，同时将 BlockCacheSize 归零以避免 256MiB z.Calloc。
+	dir := t.TempDir()
+	cfg := DefaultProductionConfig(dir)
+	cfg.EnableLogger = false
+	cfg.SyncWrites = false
+	db, err := NewBadgerDBWithConfig[compressionTestItem](cfg)
+	require.NoError(t, err)
+	require.Equal(t, options.None, db.db.Opts().Compression)
+	require.Equal(t, int64(0), db.db.Opts().BlockCacheSize)
+	require.NoError(t, db.Set("k1", &compressionTestItem{Key: "k1", Payload: "v1"}, 0))
+	require.NoError(t, db.Close())
+
+	reopened, err := NewBadgerDBWithConfig[compressionTestItem](cfg)
+	require.NoError(t, err)
+	got, err := reopened.Get("k1")
+	require.NoError(t, err)
+	require.Equal(t, "v1", got.Payload)
+	require.NoError(t, reopened.Close())
+
+	// 显式 BlockCacheSize 优先级高于环境变量默认归零。
+	explicit := DefaultProductionConfig(t.TempDir())
+	explicit.EnableLogger = false
+	explicit.SyncWrites = false
+	explicit.BlockCacheSize = 16 << 20
+	dbExplicit, err := NewBadgerDBWithConfig[compressionTestItem](explicit)
+	require.NoError(t, err)
+	require.Equal(t, options.None, dbExplicit.db.Opts().Compression)
+	require.Equal(t, int64(16<<20), dbExplicit.db.Opts().BlockCacheSize)
+	require.NoError(t, dbExplicit.Close())
+
+	// CORE_BADGER_DEFAULT_BLOCK_CACHE_MIB 在未显式 DisableBlockCache 时仍生效；DisableBlockCache=true 仍归零。
+	t.Setenv("CORE_BADGER_DEFAULT_BLOCK_CACHE_MIB", "16")
+	envCacheCfg := DefaultProductionConfig(t.TempDir())
+	envCacheCfg.EnableLogger = false
+	envCacheCfg.SyncWrites = false
+	dbEnvCache, err := NewBadgerDBWithConfig[compressionTestItem](envCacheCfg)
+	require.NoError(t, err)
+	require.Equal(t, options.None, dbEnvCache.db.Opts().Compression)
+	require.Equal(t, int64(16<<20), dbEnvCache.db.Opts().BlockCacheSize)
+	require.NoError(t, dbEnvCache.Close())
+
+	envCacheCfg.Path = t.TempDir()
+	envCacheCfg.DisableBlockCache = true
+	dbDisabledCache, err := NewBadgerDBWithConfig[compressionTestItem](envCacheCfg)
+	require.NoError(t, err)
+	require.Equal(t, options.None, dbDisabledCache.db.Opts().Compression)
+	require.Equal(t, int64(0), dbDisabledCache.db.Opts().BlockCacheSize)
+	require.NoError(t, dbDisabledCache.Close())
+
+	// 非 true 值不启用默认禁用压缩，保持默认压缩与 32MiB BlockCache。
+	t.Setenv("CORE_BADGER_DEFAULT_BLOCK_CACHE_MIB", "")
+	t.Setenv("CORE_BADGER_DEFAULT_DISABLE_COMPRESSION", "false")
+	defaultCfg := DefaultProductionConfig(t.TempDir())
+	defaultCfg.EnableLogger = false
+	defaultCfg.SyncWrites = false
+	dbDefault, err := NewBadgerDBWithConfig[compressionTestItem](defaultCfg)
+	require.NoError(t, err)
+	require.NotEqual(t, options.None, dbDefault.db.Opts().Compression)
+	require.Equal(t, int64(32<<20), dbDefault.db.Opts().BlockCacheSize)
+	require.NoError(t, dbDefault.Close())
 }

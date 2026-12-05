@@ -1,11 +1,13 @@
 package safe
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/digitalwayhk/core/pkg/server/types"
@@ -13,9 +15,32 @@ import (
 )
 
 const (
-	authAuthorityServiceClaim = "auth_authority_service"
-	manageTestIdentityClaim   = "manage_test_identity"
+	authAuthorityServiceClaim   = "auth_authority_service"
+	manageTestIdentityClaim     = "manage_test_identity"
+	accessTokenCacheShards      = 64
+	accessTokenCacheTTL         = 2 * time.Second
+	accessTokenCacheMaxPerShard = 256
 )
+
+type accessTokenCacheKey struct {
+	expectedAuthType types.AuthType
+	token            string
+	secretHash       [32]byte
+}
+
+type accessTokenCacheEntry struct {
+	identity      *AccessTokenIdentity
+	issuedAtUnix  int64
+	expiresAtUnix int64
+	cachedMono    time.Time
+}
+
+type accessTokenCacheShard struct {
+	mu      sync.RWMutex
+	entries map[accessTokenCacheKey]*accessTokenCacheEntry
+}
+
+var verifiedAccessTokenCache [accessTokenCacheShards]accessTokenCacheShard
 
 // TokenPairResponse 是 Callback、TestToken 和 Refresh 共用的 Token 响应。
 type TokenPairResponse struct {
@@ -241,6 +266,17 @@ func ValidateAccessToken(tokenString, secret string, expectedAuthType types.Auth
 		return nil, errors.New("Access Token 认证类型无效")
 	}
 
+	secretHash := sha256.Sum256([]byte(secret))
+	cacheKey := accessTokenCacheKey{
+		expectedAuthType: expectedAuthType,
+		token:            tokenString,
+		secretHash:       secretHash,
+	}
+	shard := &verifiedAccessTokenCache[accessTokenCacheShardIndex(tokenString, expectedAuthType, secretHash)]
+	if cached := getCachedAccessToken(shard, cacheKey, now); cached != nil {
+		return cached, nil
+	}
+
 	parser := jwt.NewParser(
 		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
 		jwt.WithJSONNumber(),
@@ -287,7 +323,7 @@ func ValidateAccessToken(tokenString, secret string, expectedAuthType types.Auth
 	publicClaims := types.CloneAuthClaims(map[string]interface{}(claims))
 	delete(publicClaims, secretArgsClaim)
 
-	return &AccessTokenIdentity{
+	cachedIdentity := &AccessTokenIdentity{
 		UID:          uid,
 		Username:     username,
 		AuthType:     expectedAuthType,
@@ -296,7 +332,98 @@ func ValidateAccessToken(tokenString, secret string, expectedAuthType types.Auth
 		Identity:     identity,
 		Claims:       publicClaims,
 		SecretClaims: types.CloneSecretClaims(secretClaims),
-	}, nil
+	}
+	putCachedAccessToken(shard, cacheKey, &accessTokenCacheEntry{
+		identity:      cachedIdentity,
+		issuedAtUnix:  issuedAt,
+		expiresAtUnix: expiresAt,
+		cachedMono:    time.Now(),
+	})
+	return cloneAccessTokenIdentity(cachedIdentity), nil
+}
+
+func getCachedAccessToken(shard *accessTokenCacheShard, key accessTokenCacheKey, now time.Time) *AccessTokenIdentity {
+	shard.mu.RLock()
+	entry := shard.entries[key]
+	shard.mu.RUnlock()
+	if entry == nil {
+		return nil
+	}
+	elapsed := time.Since(entry.cachedMono)
+	nowUnix := now.Unix()
+	if elapsed < 0 || elapsed >= accessTokenCacheTTL || entry.expiresAtUnix <= nowUnix || entry.issuedAtUnix > nowUnix {
+		return nil
+	}
+	return cloneAccessTokenIdentity(entry.identity)
+}
+
+func putCachedAccessToken(shard *accessTokenCacheShard, key accessTokenCacheKey, entry *accessTokenCacheEntry) {
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	if shard.entries == nil {
+		shard.entries = make(map[accessTokenCacheKey]*accessTokenCacheEntry)
+	}
+	if _, exists := shard.entries[key]; !exists && len(shard.entries) >= accessTokenCacheMaxPerShard {
+		var oldestKey accessTokenCacheKey
+		var oldestTime time.Time
+		hasOldest := false
+		for k, existing := range shard.entries {
+			if time.Since(existing.cachedMono) >= accessTokenCacheTTL {
+				delete(shard.entries, k)
+				continue
+			}
+			if !hasOldest || existing.cachedMono.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = existing.cachedMono
+				hasOldest = true
+			}
+		}
+		if len(shard.entries) >= accessTokenCacheMaxPerShard && hasOldest {
+			delete(shard.entries, oldestKey)
+		}
+	}
+	shard.entries[key] = entry
+}
+
+func cloneAccessTokenIdentity(src *AccessTokenIdentity) *AccessTokenIdentity {
+	if src == nil {
+		return nil
+	}
+	return &AccessTokenIdentity{
+		UID:          src.UID,
+		Username:     src.Username,
+		AuthType:     src.AuthType,
+		IssuedAt:     src.IssuedAt,
+		ExpiresAt:    src.ExpiresAt,
+		Identity:     src.Identity,
+		Claims:       types.CloneAuthClaims(src.Claims),
+		SecretClaims: types.CloneSecretClaims(src.SecretClaims),
+	}
+}
+
+func accessTokenCacheShardIndex(token string, expectedAuthType types.AuthType, secretHash [32]byte) int {
+	const (
+		offset = 14695981039346656037
+		prime  = 1099511628211
+	)
+	h := uint64(offset)
+	for i := 0; i < len(expectedAuthType); i++ {
+		h ^= uint64(expectedAuthType[i])
+		h *= prime
+	}
+	h ^= 0xff
+	h *= prime
+	for i := 0; i < len(token); i++ {
+		h ^= uint64(token[i])
+		h *= prime
+	}
+	h ^= 0xff
+	h *= prime
+	for _, b := range secretHash {
+		h ^= uint64(b)
+		h *= prime
+	}
+	return int(h & (accessTokenCacheShards - 1))
 }
 
 // ValidateRefreshToken 验证签名、算法、用途、认证类型和有效期后返回身份。

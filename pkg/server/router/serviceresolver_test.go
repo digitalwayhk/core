@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -641,4 +643,111 @@ func TestServiceContextCallServiceWithKeyUsesLocalFastPathOnlyForResolvedOwner(t
 	require.NoError(t, err)
 	assert.Equal(t, "target", response.GetData())
 	assert.Empty(t, transport.targets)
+}
+
+type silentWatchDiscoveryProvider struct {
+	mu        sync.Mutex
+	nodes     map[string][]*cluster.NodeInfo
+	listCalls atomic.Int32
+}
+
+func (p *silentWatchDiscoveryProvider) Name() string { return "silent-watch-stub" }
+func (p *silentWatchDiscoveryProvider) Register(_ context.Context, node *cluster.NodeInfo) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.nodes == nil {
+		p.nodes = make(map[string][]*cluster.NodeInfo)
+	}
+	copyNode := *node
+	copyNode.Status = cluster.NodeStatusRunning
+	p.nodes[node.ServiceName] = append(p.nodes[node.ServiceName], &copyNode)
+	return nil
+}
+func (p *silentWatchDiscoveryProvider) Deregister(context.Context, string) error { return nil }
+func (p *silentWatchDiscoveryProvider) Heartbeat(context.Context, string) error  { return nil }
+func (p *silentWatchDiscoveryProvider) Get(context.Context, string) (*cluster.NodeInfo, error) {
+	return nil, cluster.ErrNodeNotFound
+}
+func (p *silentWatchDiscoveryProvider) List(_ context.Context, serviceName string, _ ...cluster.NodeStatus) ([]*cluster.NodeInfo, error) {
+	p.listCalls.Add(1)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	src := p.nodes[serviceName]
+	out := make([]*cluster.NodeInfo, 0, len(src))
+	for _, n := range src {
+		copyNode := *n
+		out = append(out, &copyNode)
+	}
+	return out, nil
+}
+func (p *silentWatchDiscoveryProvider) Watch(context.Context, string, func([]*cluster.NodeInfo)) (func(), error) {
+	// 故意不推送变更，以验证空缓存时的内联节流刷新路径。
+	return func() {}, nil
+}
+func (p *silentWatchDiscoveryProvider) Close() error { return nil }
+
+func TestServiceResolverThrottledInlineRefreshDiscoversNewNodes(t *testing.T) {
+	provider := &silentWatchDiscoveryProvider{}
+	resolver := NewServiceResolver(provider, func(string) *ServiceContext { return nil })
+	defer resolver.Close()
+	ctx := context.Background()
+
+	// 初始 List 返回空后，100ms 节流窗口内的连续失败调用不得反复触发 provider.List。
+	_, err := resolver.Resolve(ctx, "trades")
+	require.ErrorIs(t, err, ErrTargetServiceUnavailable)
+	require.Equal(t, int32(1), provider.listCalls.Load())
+
+	_, err = resolver.ResolveWithKey(ctx, "trades", "market:BTCUSDT")
+	require.ErrorIs(t, err, ErrTargetServiceUnavailable)
+	require.Equal(t, int32(1), provider.listCalls.Load())
+
+	_, err = resolver.ResolveInstance(ctx, "trades", "trades-inst-1")
+	require.ErrorIs(t, err, ErrTargetServiceUnavailable)
+	require.Equal(t, int32(1), provider.listCalls.Load())
+
+	require.NoError(t, provider.Register(ctx, &cluster.NodeInfo{
+		ID:                "trades-node-1",
+		ServiceName:       "trades",
+		ServiceInstanceID: "trades-inst-1",
+		Address:           "10.0.0.21",
+		Port:              8080,
+		GRPCPort:          19090,
+		Weight:            1,
+	}))
+
+	// 等待超过 100ms 节流窗口后，Resolve / ResolveWithKey / ResolveInstance 应内联刷新并立即发现新实例。
+	time.Sleep(resolverEmptyRefreshInterval + 20*time.Millisecond)
+
+	resolved, err := resolver.Resolve(ctx, "trades")
+	require.NoError(t, err)
+	assert.Equal(t, "trades-node-1", resolved.NodeID)
+	assert.Equal(t, int32(2), provider.listCalls.Load())
+
+	keyed, err := resolver.ResolveWithKey(ctx, "trades", "market:BTCUSDT")
+	require.NoError(t, err)
+	assert.Equal(t, "trades-node-1", keyed.NodeID)
+
+	byInst, err := resolver.ResolveInstance(ctx, "trades", "trades-inst-1")
+	require.NoError(t, err)
+	assert.Equal(t, "trades-inst-1", byInst.ServiceInstanceID)
+
+	// 刚上线第二个实例时，ResolveInstance 在超过 100ms 后也应通过内联刷新发现该指定实例。
+	require.NoError(t, provider.Register(ctx, &cluster.NodeInfo{
+		ID:                "trades-node-2",
+		ServiceName:       "trades",
+		ServiceInstanceID: "trades-inst-2",
+		Address:           "10.0.0.22",
+		Port:              8080,
+		GRPCPort:          19090,
+		Weight:            1,
+	}))
+	_, err = resolver.ResolveInstance(ctx, "trades", "trades-inst-2")
+	require.ErrorIs(t, err, ErrTargetServiceUnavailable)
+	require.Equal(t, int32(2), provider.listCalls.Load())
+
+	time.Sleep(resolverEmptyRefreshInterval + 20*time.Millisecond)
+	byInst2, err := resolver.ResolveInstance(ctx, "trades", "trades-inst-2")
+	require.NoError(t, err)
+	assert.Equal(t, "trades-inst-2", byInst2.ServiceInstanceID)
+	assert.Equal(t, int32(3), provider.listCalls.Load())
 }

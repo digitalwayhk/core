@@ -13,11 +13,20 @@ import (
 const dispositionConfirmationMaxItems = 32
 const dispositionConfirmationMaxBytes = 1 << 20
 
+type jsonSizeCounter int
+
+func (c *jsonSizeCounter) Write(p []byte) (int, error) {
+	*c += jsonSizeCounter(len(p))
+	return len(p), nil
+}
+
 // commitDispositionResults 在条数/编码字节预算内落地；真实事务失败不发布该块任何内存结果。
 func (p *PrefixedBadgerDB[T]) commitDispositionResults(selected []WriteBehindFailureRecord[T], success map[string]bool, cause error, contexts ...context.Context) (int, []WriteBehindFailureRecord[T], error) {
 	confirmed := 0
 	var notify []WriteBehindFailureRecord[T]
 	var resultErr error
+	var cw jsonSizeCounter
+	sizeEnc := json.NewEncoder(&cw)
 	for start := 0; start < len(selected); {
 		end, size := start, 0
 		maxItems := dispositionConfirmationMaxItems
@@ -25,12 +34,17 @@ func (p *PrefixedBadgerDB[T]) commitDispositionResults(selected []WriteBehindFai
 			maxItems = p.localConfirmationLimit
 		}
 		for end < len(selected) && end-start < maxItems {
-			b, err := json.Marshal(&selected[end])
-			if err != nil {
+			cw = 0
+			if err := sizeEnc.Encode(&selected[end]); err != nil {
 				return confirmed, notify, errors.Join(resultErr, err)
 			}
+			// Encode 末尾多 1 字节 '\n'；使用计数 Writer 避免为字节预算重复分配临时切片。
+			encodedLen := int(cw) - 1
+			if encodedLen < 0 {
+				encodedLen = 0
+			}
 			// 包括生命周期原件、当前模型副本及索引开销；Badger还独立核验实际写集硬限。
-			cost := 2*len(b) + 4096
+			cost := 2*encodedLen + 4096
 			if cause != nil {
 				cost += len(cause.Error())
 			}

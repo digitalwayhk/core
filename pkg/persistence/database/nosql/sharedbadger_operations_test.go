@@ -3,8 +3,10 @@ package nosql
 
 import (
 	"context"
+	stdjson "encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -499,4 +501,113 @@ func TestDispositionLegacyWriteEntryPoints(t *testing.T) {
 			require.Equal(t, count, store.Metrics().Pending)
 		})
 	}
+}
+
+type operationsDecodeSpyValue struct {
+	Seq int `json:"seq"`
+}
+
+func (v operationsDecodeSpyValue) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		Seq int `json:"seq"`
+	}
+	return stdjson.Marshal(wire{Seq: v.Seq})
+}
+
+func (v *operationsDecodeSpyValue) UnmarshalJSON(b []byte) error {
+	operationsDecodeSpyCalls.Add(1)
+	type wire struct {
+		Seq int `json:"seq"`
+	}
+	var w wire
+	if err := stdjson.Unmarshal(b, &w); err != nil {
+		return err
+	}
+	v.Seq = w.Seq
+	return nil
+}
+
+var operationsDecodeSpyCalls atomic.Int64
+
+type operationsDecodeSpyRecord struct {
+	*entity.Model
+	Key   string                   `json:"key"`
+	Value operationsDecodeSpyValue `json:"value"`
+}
+
+func (r *operationsDecodeSpyRecord) GetLocalKey() string { return r.Key }
+
+type confirmAllSpyTarget struct{}
+
+func (confirmAllSpyTarget) SyncBatch(_ context.Context, items []*SyncQueueItem[operationsDecodeSpyRecord]) (*WriteBehindResult, error) {
+	keys := make([]string, 0, len(items))
+	for _, item := range items {
+		if item != nil {
+			keys = append(keys, item.Key)
+		}
+	}
+	return &WriteBehindResult{ConfirmedKeys: keys}, nil
+}
+
+func TestApplyWriteOperationsSaveSkipsOldItemDecodeAndPreservesDeleteSemantics(t *testing.T) {
+	path := t.TempDir()
+	cfg := DefaultProductionConfig(path)
+	cfg.AutoSync = false
+	db, err := NewSharedBadgerDB[operationsDecodeSpyRecord](path, cfg)
+	require.NoError(t, err)
+	require.NoError(t, db.UseWriteBehind(confirmAllSpyTarget{}))
+	t.Cleanup(func() {
+		_ = db.Close()
+		_ = CloseSharedManager(path)
+	})
+
+	k1First := &operationsDecodeSpyRecord{Model: entity.NewModel(), Key: "k1", Value: operationsDecodeSpyValue{Seq: 1}}
+	k2First := &operationsDecodeSpyRecord{Model: entity.NewModel(), Key: "k2", Value: operationsDecodeSpyValue{Seq: 10}}
+	_, err = db.ApplyWriteOperations([]WriteOperation[operationsDecodeSpyRecord]{
+		{Type: WriteOperationSave, Item: k1First},
+		{Type: WriteOperationSave, Item: k2First},
+	})
+	require.NoError(t, err)
+	w1Before, err := db.getWrapper(db.generateKey(k1First))
+	require.NoError(t, err)
+
+	// 首次操作为 Save 时仅读取外层元数据，跳过旧 *T 反序列化并保留 CreatedAt；同批后续 Delete 保留新项。
+	operationsDecodeSpyCalls.Store(0)
+	k1Second := &operationsDecodeSpyRecord{Model: entity.NewModel(), Key: "k1", Value: operationsDecodeSpyValue{Seq: 2}}
+	_, err = db.ApplyWriteOperations([]WriteOperation[operationsDecodeSpyRecord]{
+		{Type: WriteOperationSave, Item: k1Second},
+	})
+	require.NoError(t, err)
+	require.Zero(t, operationsDecodeSpyCalls.Load(), "已有 key 首个操作为 Save 不应解码旧 *T")
+	w1After, err := db.getWrapper(db.generateKey(k1Second))
+	require.NoError(t, err)
+	require.Equal(t, OpUpdate, w1After.Op)
+	require.Equal(t, w1Before.CreatedAt.UnixNano(), w1After.CreatedAt.UnixNano())
+	require.Equal(t, 2, w1After.Item.Value.Seq)
+
+	// 同批 Save + Delete 仍走元信息 fast path，并保留同批 Save 的新 *T 到 tombstone。
+	operationsDecodeSpyCalls.Store(0)
+	k1Third := &operationsDecodeSpyRecord{Model: entity.NewModel(), Key: "k1", Value: operationsDecodeSpyValue{Seq: 3}}
+	_, err = db.ApplyWriteOperations([]WriteOperation[operationsDecodeSpyRecord]{
+		{Type: WriteOperationSave, Item: k1Third},
+		{Type: WriteOperationDelete, Item: &operationsDecodeSpyRecord{Model: entity.NewModel(), Key: "k1", Value: operationsDecodeSpyValue{Seq: 999}}},
+	})
+	require.NoError(t, err)
+	require.Zero(t, operationsDecodeSpyCalls.Load())
+	w1Deleted, err := db.getWrapper(db.generateKey(k1Third))
+	require.NoError(t, err)
+	require.True(t, w1Deleted.IsDeleted)
+	require.Equal(t, 3, w1Deleted.Item.Value.Seq)
+
+	// 首个操作为 Delete 时必须完整解码已有 *T 以保留原有数据。
+	operationsDecodeSpyCalls.Store(0)
+	_, err = db.ApplyWriteOperations([]WriteOperation[operationsDecodeSpyRecord]{
+		{Type: WriteOperationDelete, Item: &operationsDecodeSpyRecord{Model: entity.NewModel(), Key: "k2", Value: operationsDecodeSpyValue{Seq: 888}}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), operationsDecodeSpyCalls.Load())
+	w2Deleted, err := db.getWrapper(db.generateKey(k2First))
+	require.NoError(t, err)
+	require.True(t, w2Deleted.IsDeleted)
+	require.Equal(t, 10, w2Deleted.Item.Value.Seq)
 }

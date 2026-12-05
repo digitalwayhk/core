@@ -319,32 +319,63 @@ func (p *PrefixedBadgerDB[T]) GetWriteBehindDispositionMetrics() (WriteBehindDis
 }
 
 func (p *PrefixedBadgerDB[T]) completeDisposition(txn *badger.Txn, r *WriteBehindFailureRecord[T], state WriteBehindFailureState, deferredGroups ...map[string]struct{}) (bool, error) {
-	var current SyncQueueItem[T]
 	removed := false
-	err := dispositionRead(txn, r.Snapshot.Key, &current)
+	item, err := txn.Get([]byte(r.Snapshot.Key))
 	if err != nil && !errors.Is(err, badger.ErrKeyNotFound) {
 		return false, err
 	}
-	if err == nil && !current.IsSynced && current.UpdatedAt.Equal(r.Snapshot.UpdatedAt) {
-		b, e := json.Marshal(&current)
-		if e != nil {
-			return false, e
-		}
-		if dispositionHashBytes(b) == r.Fingerprint {
+	if err == nil {
+		matched := false
+		var updatedBytes []byte
+		if valErr := item.Value(func(val []byte) error {
+			// 若持久字节与规范快照指纹完全一致，直接原地改写封套，省去完整业务对象编解码。
+			if state == WriteBehindCompleted && dispositionHashBytes(val) == r.Fingerprint {
+				if envelopeBytes, ok := markPlainSyncEnvelope(val, time.Now().UTC()); ok {
+					updatedBytes = envelopeBytes
+					matched = true
+					return nil
+				}
+			}
+			var current SyncQueueItem[T]
+			if e := json.Unmarshal(val, &current); e != nil {
+				return e
+			}
+			if current.IsSynced || !current.UpdatedAt.Equal(r.Snapshot.UpdatedAt) {
+				return nil
+			}
+			b, e := json.Marshal(&current)
+			if e != nil {
+				return e
+			}
+			if dispositionHashBytes(b) != r.Fingerprint {
+				return nil
+			}
 			current.IsSynced = state == WriteBehindCompleted
 			current.HandedOff = state == WriteBehindHandedOff
 			if current.IsSynced {
 				current.SyncedAt = time.Now().UTC()
 			}
-			if e = dispositionWrite(txn, r.Snapshot.Key, &current); e != nil {
+			b, e = json.Marshal(&current)
+			if e != nil {
+				return e
+			}
+			updatedBytes = b
+			matched = true
+			return nil
+		}); valErr != nil {
+			return false, valErr
+		}
+		if matched {
+			if e := txn.Set([]byte(r.Snapshot.Key), updatedBytes); e != nil {
 				return false, e
 			}
-			_, e = txn.Get([]byte(p.syncQueueKey(r.Snapshot.Key)))
+			sqKeyBytes := []byte(p.syncQueueKey(r.Snapshot.Key))
+			_, e := txn.Get(sqKeyBytes)
 			removed = e == nil
 			if e != nil && !errors.Is(e, badger.ErrKeyNotFound) {
 				return false, e
 			}
-			if e = txn.Delete([]byte(p.syncQueueKey(r.Snapshot.Key))); e != nil {
+			if e = txn.Delete(sqKeyBytes); e != nil {
 				return false, e
 			}
 		}

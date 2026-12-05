@@ -324,6 +324,8 @@ func (own *ModelList[T]) Get(index int) *T {
 }
 func (own *ModelList[T]) searchIdAndHash(id uint, hash string) (*T, error) {
 	item := own.GetSearchItem()
+	item.SkipCount = true
+	item.Size = 1
 	item.AddWhere(&types.WhereItem{Column: "Id", Value: id})
 	item.AddWhere(&types.WhereItem{Column: "Hashcode", Value: hash, Relation: "Or"})
 	err := own.load(item)
@@ -336,7 +338,7 @@ func (own *ModelList[T]) searchIdAndHash(id uint, hash string) (*T, error) {
 	return nil, nil
 }
 func (own *ModelList[T]) SearchId(id uint, fn ...func(item *types.SearchItem)) (*T, error) {
-	list, err := own.SearchWhere("Id", id, fn...)
+	list, err := own.searchWhere("Id", id, true, fn...)
 	if err != nil {
 		return nil, err
 	}
@@ -346,7 +348,7 @@ func (own *ModelList[T]) SearchId(id uint, fn ...func(item *types.SearchItem)) (
 	return nil, nil
 }
 func (own *ModelList[T]) SearchCode(code string, fn ...func(item *types.SearchItem)) (*T, error) {
-	list, err := own.SearchWhere("code", code, fn...)
+	list, err := own.searchWhere("code", code, true, fn...)
 	if err != nil {
 		return nil, err
 	}
@@ -356,7 +358,7 @@ func (own *ModelList[T]) SearchCode(code string, fn ...func(item *types.SearchIt
 	return nil, nil
 }
 func (own *ModelList[T]) SearchHash(hash string, fn ...func(item *types.SearchItem)) (*T, error) {
-	list, err := own.SearchWhere("Hashcode", hash, fn...)
+	list, err := own.searchWhere("Hashcode", hash, true, fn...)
 	if err != nil {
 		return nil, err
 	}
@@ -369,6 +371,8 @@ func (own *ModelList[T]) SearchHash(hash string, fn ...func(item *types.SearchIt
 // Contains 是否包含该数据，如果包含，返回true，并返回ID
 func (own *ModelList[T]) Contains(item interface{}) (bool, uint) {
 	searchItem := own.GetSearchItem()
+	searchItem.SkipCount = true
+	searchItem.Size = 1
 	searchItem.Model = item
 	id := getId(item)
 	if id > 0 {
@@ -405,15 +409,27 @@ func (own *ModelList[T]) SearchName(name string, fn ...func(item *types.SearchIt
 	return list, nil
 }
 func (own *ModelList[T]) SearchWhere(name string, value interface{}, fn ...func(item *types.SearchItem)) ([]*T, error) {
+	return own.searchWhere(name, value, false, fn...)
+}
+
+func (own *ModelList[T]) searchWhere(name string, value interface{}, singleRow bool, fn ...func(item *types.SearchItem)) ([]*T, error) {
 	item := own.GetSearchItem()
 	item.AddWhereN(name, value)
-	// 先记录默认 size，再执行 fn，以便判断调用方是否有意设置了 size
-	defaultSize := item.Size
-	for _, f := range fn {
-		f(item)
+	var defaultSize int
+	if singleRow {
+		item.SkipCount = true
+		item.Size = 1
+	} else {
+		// 先记录默认 size，再执行 fn，以便判断调用方是否有意设置了 size
+		defaultSize = item.Size
 	}
-	// 只有调用方未主动修改 size（仍为默认值）时才应用 500 上限
-	if item.Size == defaultSize {
+	for _, f := range fn {
+		if f != nil {
+			f(item)
+		}
+	}
+	// 只有非单行查询且调用方未主动修改 size（仍为默认值）时才应用 500 上限
+	if !singleRow && item.Size == defaultSize {
 		item.Size = 500
 	}
 	var err error
@@ -436,7 +452,7 @@ func (own *ModelList[T]) SearchWhere(name string, value interface{}, fn ...func(
 
 }
 func (own *ModelList[T]) SearchTraceId(traceid string, fn ...func(item *types.SearchItem)) (*T, error) {
-	items, err := own.SearchWhere("TraceId", traceid, fn...)
+	items, err := own.searchWhere("TraceId", traceid, true, fn...)
 	if err != nil {
 		return nil, err
 	}
@@ -460,11 +476,20 @@ func (own *ModelList[T]) SearchAll(page, size int, fn ...func(item *types.Search
 	return own.searchList, item.Total, err
 }
 func (own *ModelList[T]) SearchOne(fn ...func(item *types.SearchItem)) (*T, error) {
-	items, _, err := own.SearchAll(1, 1, fn...)
-	if len(items) == 0 {
+	item := own.GetSearchItem()
+	item.Page = 1
+	item.Size = 1
+	item.SkipCount = true
+	for _, f := range fn {
+		if f != nil {
+			f(item)
+		}
+	}
+	err := own.LoadList(item)
+	if len(own.searchList) == 0 {
 		return nil, err
 	}
-	return items[0], err
+	return own.searchList[0], err
 }
 
 // 统计查询，默认sum(field),当需要使用max,min,avg等统计时，需要在fn中修改item.Statistical=max
