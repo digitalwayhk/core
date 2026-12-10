@@ -165,7 +165,7 @@ func (m *MySQL) hasTableWithResolvedMode(model interface{}, dbNameResolved bool,
 
 	// 查询数据库确认表是否真实存在
 	var count int64
-	err := m.db.Raw("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = ? AND table_name = ?",
+	err = m.db.Raw("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = ? AND table_name = ?",
 		m.Name, tableName).Scan(&count).Error
 
 	if err != nil {
