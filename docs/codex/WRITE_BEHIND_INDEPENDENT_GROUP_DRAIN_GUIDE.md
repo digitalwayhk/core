@@ -50,7 +50,7 @@ err := store.UseWriteBehindWithFailureHandlerOptions(
 
 07 的组合根 `Service.WriteBehindExecution` 透传到原订单 store；没有 FailurePolicy 却设置独立组时明确拒绝。默认仍是零值。04示例保持默认目标，应用可参照本指南在其可靠 store 层显式绑定，不复制调度循环。
 
-组件测试与性能命令见[专项验收报告](WRITE_BEHIND_INDEPENDENT_GROUP_DRAIN_2026-11-16.md)。Core 本地真实Badger、race、进程恢复和示例通过，不代表消费方已升级、Full-E4功能/UAT或容量通过。
+组件测试与性能命令见[专项验收报告](archive/WRITE_BEHIND_INDEPENDENT_GROUP_DRAIN_2026-11-16.md)。Core 本地真实Badger、race、进程恢复和示例通过，不代表消费方已升级、Full-E4功能/UAT或容量通过。
 
 ### 手动等待通知补丁（v1.13.1）
 
@@ -60,7 +60,7 @@ err := store.UseWriteBehindWithFailureHandlerOptions(
 
 本专项真实新PID恢复覆盖已确认健康组不重放、未知组查应用事实后推进。完整回归另捕获旧有Badger硬杀重开`Create a new file`错误，固定v1.12.1基线与候选各20轮均19通过/1失败，尚未修复；后续单轮普通/race通过不等于所有硬杀恢复已获认证。原FAIL和具体命令见专项报告，不能据此改回调确认或删除卷数据。
 
-上述v1.13.1验收时的零字节memtable重开失败已由v1.13.2专项处理，旧失败原件仍保留。仅针对已验证的空WAL回收中断，不覆盖非空损坏、物理断电或所有平台。详见[恢复修复与平台边界](BADGER_EMPTY_MEMTABLE_RECOVERY_2026-11-16.md)。
+上述v1.13.1验收时的零字节memtable重开失败已由v1.13.2专项处理，旧失败原件仍保留。仅针对已验证的空WAL回收中断，不覆盖非空损坏、物理断电或所有平台。详见[恢复修复与平台边界](archive/BADGER_EMPTY_MEMTABLE_RECOVERY_2026-11-16.md)。
 
 ### 在途组的选批成本
 
@@ -70,4 +70,4 @@ err := store.UseWriteBehindWithFailureHandlerOptions(
 
 独立组结果在真实本地事务开始时再次核对调用者取消和store关闭，取消/未知不借合批提前确认；事务失败整块不发布计数/hook，TooBig只拆本地写集并分别保留已提交与失败块，不重调target。确认、pending计数、hook和失败通知是不同边界，后两者仍由原等待worker在FIFO之外执行。相邻确认不经过前台1ms收集窗口，不扩大原8项/字节量子，不能承诺任何负载下都合批或Save P99固定下降。
 
-仅显式IndependentGroups已绑定的ReliableWriteStore自动采用此内部修复，无新参数/API/卷格式；普通UseWriteBehind与旧有界零值目标接线保留。停稳原回调、保留原卷与policy/StoreID后升级，不清pending/历史；同代格式回退仍须原卷副本和进程验证。真实32组RED、确认前后硬杀恢复、持续性能差轮及升级skill见[验收报告](WRITE_BEHIND_CONFIRMATION_CONVOY_2026-11-16.md)。
+仅显式IndependentGroups已绑定的ReliableWriteStore自动采用此内部修复，无新参数/API/卷格式；普通UseWriteBehind与旧有界零值目标接线保留。停稳原回调、保留原卷与policy/StoreID后升级，不清pending/历史；同代格式回退仍须原卷副本和进程验证。真实32组RED、确认前后硬杀恢复、持续性能差轮及升级skill见[验收报告](archive/WRITE_BEHIND_CONFIRMATION_CONVOY_2026-11-16.md)。

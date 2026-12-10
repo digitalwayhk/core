@@ -13,7 +13,7 @@
 ### Task 1: 固化审计基线
 
 **Files:**
-- Create: `docs/codex/BRANCH_CONSOLIDATION_AUDIT.md`
+- Create: `docs/codex/archive/BRANCH_CONSOLIDATION_AUDIT.md`
 - Reference: `docs/superpowers/specs/2026-07-25-branch-history-consolidation-design.md`
 
 - [ ] **Step 1: 确认相关 worktree 都没有未提交内容**
@@ -48,7 +48,7 @@ Expected:
 
 - [ ] **Step 3: 创建提交去向清单**
 
-创建 `docs/codex/BRANCH_CONSOLIDATION_AUDIT.md`，固定以下表头：
+创建 `docs/codex/archive/BRANCH_CONSOLIDATION_AUDIT.md`，固定以下表头：
 
 ```markdown
 # Core 分支收敛审计
@@ -77,7 +77,7 @@ Expected:
 - [ ] **Step 4: 提交审计基线**
 
 ```bash
-rtk git add docs/codex/BRANCH_CONSOLIDATION_AUDIT.md
+rtk git add docs/codex/archive/BRANCH_CONSOLIDATION_AUDIT.md
 rtk git commit -m "docs: establish branch consolidation audit"
 ```
 
@@ -86,7 +86,7 @@ Expected: 只提交审计文档。
 ### Task 2: 按功能组归类 Web 分支
 
 **Files:**
-- Modify: `docs/codex/BRANCH_CONSOLIDATION_AUDIT.md`
+- Modify: `docs/codex/archive/BRANCH_CONSOLIDATION_AUDIT.md`
 
 - [ ] **Step 1: 生成共同基点之后的有序提交清单**
 
@@ -168,7 +168,7 @@ Run:
 
 ```bash
 rtk git log --reverse --format="%h" 41da968..feat/web-runtime-auth
-rtk rg -o "[0-9a-f]{7}" docs/codex/BRANCH_CONSOLIDATION_AUDIT.md
+rtk rg -o "[0-9a-f]{7}" docs/codex/archive/BRANCH_CONSOLIDATION_AUDIT.md
 ```
 
 Expected: 每个提交至少被一个连续提交范围覆盖，清单不存在未解释范围。
@@ -176,21 +176,21 @@ Expected: 每个提交至少被一个连续提交范围覆盖，清单不存在�
 - [ ] **Step 8: 提交分类结果**
 
 ```bash
-rtk git add docs/codex/BRANCH_CONSOLIDATION_AUDIT.md
+rtk git add docs/codex/archive/BRANCH_CONSOLIDATION_AUDIT.md
 rtk git commit -m "docs: classify legacy web branch history"
 ```
 
 ### Task 3: 处理“需要补入”项
 
 **Files:**
-- Modify: `docs/codex/BRANCH_CONSOLIDATION_AUDIT.md`
+- Modify: `docs/codex/archive/BRANCH_CONSOLIDATION_AUDIT.md`
 
 - [ ] **Step 1: 检查是否存在“需要补入”**
 
 Run:
 
 ```bash
-rtk rg -n "需要补入" docs/codex/BRANCH_CONSOLIDATION_AUDIT.md
+rtk rg -n "需要补入" docs/codex/archive/BRANCH_CONSOLIDATION_AUDIT.md
 ```
 
 Expected:
@@ -212,7 +212,7 @@ Expected: 本计划不包含未知实现占位符，也不会在缺少证据时�
 ### Task 4: 运行删除前门禁
 
 **Files:**
-- Modify: `docs/codex/BRANCH_CONSOLIDATION_AUDIT.md`
+- Modify: `docs/codex/archive/BRANCH_CONSOLIDATION_AUDIT.md`
 
 - [ ] **Step 1: 检查格式与工作树**
 
@@ -245,7 +245,7 @@ Expected: 三个命令均 exit 0，且 release-contract 明确说明未创建 ta
 - [ ] **Step 4: 勾选审计清单门禁并提交**
 
 ```bash
-rtk git add docs/codex/BRANCH_CONSOLIDATION_AUDIT.md
+rtk git add docs/codex/archive/BRANCH_CONSOLIDATION_AUDIT.md
 rtk git commit -m "docs: close branch consolidation audit"
 ```
 
@@ -333,7 +333,7 @@ Expected:
 ### Task 7: 最终交付检查
 
 **Files:**
-- Reference: `docs/codex/BRANCH_CONSOLIDATION_AUDIT.md`
+- Reference: `docs/codex/archive/BRANCH_CONSOLIDATION_AUDIT.md`
 
 - [ ] **Step 1: 证明旧 tip 仍可恢复**
 

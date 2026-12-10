@@ -73,4 +73,4 @@ GOWORK=off go test -race ./pkg/server/trans/websocket/melody -count=1
 
 ## 执行补充
 
-正式能力、Redis/SQL/独立PID/真实WS已实现并逐项保留RED/GREEN。自审补充了满额引用替换、顺序屏障后待办计数、未知元数据启动拒绝、显式停稳epoch下界恢复、原WS中继可信gRPC接线、多scope指标和ServiceEventBridge逻辑组校验。现行合同与精确NOT_RUN见[发布验收](../../codex/RELEASE_V1_4_6_2026-10-21.md)，旧计划不是接入权威。
+正式能力、Redis/SQL/独立PID/真实WS已实现并逐项保留RED/GREEN。自审补充了满额引用替换、顺序屏障后待办计数、未知元数据启动拒绝、显式停稳epoch下界恢复、原WS中继可信gRPC接线、多scope指标和ServiceEventBridge逻辑组校验。现行合同与精确NOT_RUN见[发布验收](../../codex/archive/RELEASE_V1_4_6_2026-10-21.md)，旧计划不是接入权威。

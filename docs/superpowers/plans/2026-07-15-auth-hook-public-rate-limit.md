@@ -501,7 +501,7 @@ rtk git commit -m "test: cover auth hooks and public api limits"
 
 **Files:**
 - Modify: `docs/copilot/AUTH_HOOK_DESIGN.md` only if implementation names differ after verified refactor
-- Create: `docs/codex/AUTH_HOOK_IMPLEMENTATION_REVIEW_PROMPT.md`
+- Create: `docs/codex/archive/AUTH_HOOK_IMPLEMENTATION_REVIEW_PROMPT.md`
 
 - [x] **Step 1: 运行格式化与定向验收**
 
@@ -533,6 +533,6 @@ Expected: PASS。
 - [x] **Step 4: 提交审查提示词**
 
 ```bash
-rtk git add docs/codex/AUTH_HOOK_IMPLEMENTATION_REVIEW_PROMPT.md
+rtk git add docs/codex/archive/AUTH_HOOK_IMPLEMENTATION_REVIEW_PROMPT.md
 rtk git commit -m "docs: add auth hook implementation review prompt"
 ```

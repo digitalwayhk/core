@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"sync"
 
+	"github.com/digitalwayhk/core/pkg/persistence/database/oltp"
 	"github.com/digitalwayhk/core/pkg/persistence/entity"
 	persistencetypes "github.com/digitalwayhk/core/pkg/persistence/types"
 )
@@ -48,12 +49,7 @@ func ensureModelWith(action persistencetypes.IDataAction, model interface{}) err
 
 // EnsureStorage 在事务开始前创建本示例使用的全部模型表。
 func EnsureStorage() error {
-	for _, model := range []interface{}{NewProduct(), NewOrder(), NewPaymentType(), NewPaymentRecord()} {
-		if err := ensureModel(model); err != nil {
-			return err
-		}
-	}
-	return nil
+	return oltp.EnsureModels(getDataAction(), NewProduct(), NewOrder(), NewPaymentType(), NewPaymentRecord())
 }
 
 // RunInTransaction 使用独立事务状态的适配器串行执行业务事务。

@@ -1,6 +1,7 @@
 package casdoorrbacshop
 
 import (
+	"os"
 	"testing"
 
 	"github.com/digitalwayhk/core/examples/05-shop-casdoor-rbac/contract"
@@ -10,6 +11,22 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestShopServiceImplementsInitializeAndPrewarmsStorage(t *testing.T) {
+	workDir := t.TempDir()
+	origDir, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(workDir))
+	t.Cleanup(func() {
+		_ = os.Chdir(origDir)
+	})
+
+	var svc interface{} = &ShopService{}
+	initializer, ok := svc.(types.IInitializeService)
+	require.True(t, ok)
+	require.NoError(t, initializer.Initialize())
+	require.NoError(t, initializer.Initialize())
+}
 
 func TestShopServiceRegistersCompleteInheritanceExample(t *testing.T) {
 	service := &ShopService{}

@@ -66,4 +66,4 @@ Runtime 固定组件 `internal-notification-cache`/`internal-notification-identi
 
 新 Provider 必须分别证明业务可靠生命周期和内部瞬时通知能力；实现普通 MQProvider 或注册同名工厂都不等于内部广播已支持。选择原生广播前，必须存在可读权威、漏通知补偿、连续性检测、有界队列与失败保护；否则保留可靠业务消息并显式声明组和生命周期，不静默降级。
 
-必测 RED → GREEN → race：超过发现上限、两副本与独立进程广播、Broker 重启、慢消费者、异步错误、错误帧、漏发布后的缓存/身份收敛、空闲 WebSocket、初始化/关闭、持续发布无新历史、旧历史保留和业务生命周期不变。结果与 NOT RUN 边界见 [验证记录](CORE_INTERNAL_NOTIFICATION_VERIFICATION.md)。
+必测 RED → GREEN → race：超过发现上限、两副本与独立进程广播、Broker 重启、慢消费者、异步错误、错误帧、漏发布后的缓存/身份收敛、空闲 WebSocket、初始化/关闭、持续发布无新历史、旧历史保留和业务生命周期不变。结果与 NOT RUN 边界见 [验证记录](archive/CORE_INTERNAL_NOTIFICATION_VERIFICATION.md)。

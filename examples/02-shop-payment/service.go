@@ -5,11 +5,19 @@ import (
 	privateapi "github.com/digitalwayhk/core/examples/02-shop-payment/api/private"
 	publicapi "github.com/digitalwayhk/core/examples/02-shop-payment/api/public"
 	"github.com/digitalwayhk/core/examples/02-shop-payment/contract"
+	"github.com/digitalwayhk/core/examples/02-shop-payment/models"
 	"github.com/digitalwayhk/core/pkg/server/types"
 )
 
 // ShopService 组装带支付能力的完整商城示例。
 type ShopService struct{}
+
+var _ types.IInitializeService = (*ShopService)(nil)
+
+// Initialize 在服务接受请求前预热全部持久化模型表。
+func (*ShopService) Initialize() error {
+	return models.EnsureStorage()
+}
 
 // ServiceName 返回支付商城的稳定服务名。
 func (own *ShopService) ServiceName() string { return contract.ServiceName }

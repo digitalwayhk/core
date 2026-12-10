@@ -81,7 +81,7 @@ result, err := admin.ReclaimStorage(ctx, 10)
 
 正式可靠模式仍要求SyncWrites=true、DetectConflicts=true、CorruptionPolicy=fail。本次不接纳消费方私有SyncWrites=false试验，不调整Badger版本或其他配置；恢复可靠配置不反向保证历史异步刷盘阶段的完整性，仍需消费方独立对账。
 
-Core组件通过不等于Bitzoom、Full-E4、业务UAT或容量通过；这些由消费方独立执行。正式证据见[验收报告](WRITE_BEHIND_TERMINAL_RETENTION_2026-11-03.md)。
+Core组件通过不等于Bitzoom、Full-E4、业务UAT或容量通过；这些由消费方独立执行。正式证据见[验收报告](archive/WRITE_BEHIND_TERMINAL_RETENTION_2026-11-03.md)。
 
 
 ## v1.9.1空组迁移补丁
@@ -90,4 +90,4 @@ Core组件通过不等于Bitzoom、Full-E4、业务UAT或容量通过；这些�
 
 不需新开关、重建索引、改StoreID/policy或重新建卷。v1.9.0已经部分迁移的原卷可由补丁在正常独占重开时继续原检查点；不应为升级清标记或重置cursor。两个版本持久格式相同，已用独立进程验证v1.9.0也能重开候选处理后的卷，但原版保留本性能问题；更早版本仍不能直接回开。更新二进制前必须按既有生命周期停稳，不能并行打开或强行中断实际业务回调。
 
-补丁不提供绑定中公开迁移进度API，不保证百万旧记录的完成时限；CPU/I/O活跃不能代替检查点前进，逻辑转换也不等于物理回收。组件同条件对照、真实旧卷/硬杀和NOT_RUN见[修复报告](WRITE_BEHIND_EMPTY_GROUP_MIGRATION_2026-11-03.md)。
+补丁不提供绑定中公开迁移进度API，不保证百万旧记录的完成时限；CPU/I/O活跃不能代替检查点前进，逻辑转换也不等于物理回收。组件同条件对照、真实旧卷/硬杀和NOT_RUN见[修复报告](archive/WRITE_BEHIND_EMPTY_GROUP_MIGRATION_2026-11-03.md)。

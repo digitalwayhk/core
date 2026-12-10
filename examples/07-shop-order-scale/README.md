@@ -203,9 +203,9 @@ GOCACHE=/private/tmp/core-codex-gocache rtk proxy go test ./examples/integration
 
 水平扩容 benchmark 的多个 Badger 目录在逻辑和文件路径上完全隔离，但同机运行时仍共享宿主机 CPU 和物理磁盘，因此结果只用于同机同次趋势评估，不作为固定提升倍数门禁；真实容量评估仍需要按部署拓扑、独立卷、远程库和 MQ 配置重新压测。
 
-真实三进程写入压测使用 `examples/integration/07-shop-order-scale-multi-process` 的 `TestStableOrderWriteLoad`，默认跳过。 `CORE_TEST_LOAD_SECONDS` 可设为 1–600，省略为 30 秒；`CORE_TEST_LOAD_EVIDENCE_DIR` 必须是每轮独立的绝对路径，显式压测将本地身份与 pending 保留在其 `state-*` 子目录，测试结束不自动删除。它保留 HTTP、mTLS、远程幂等探测、本地可靠写、共享 MySQL、Outbox 与 Redis 消费 ACK，并逐笔核对已确认订单；必须显式配置专属依赖与证据目录。历史复现命令、2000 次/秒基线及三层积压见 [压测记录](../../docs/codex/ORDER_WRITE_LOAD_2026-10-18.md)，本次优化及回归结果见 [实施审计](../../docs/codex/TRANSACTIONAL_MESSAGE_PLAN_REVIEW_2026-10-18.md)。
+真实三进程写入压测使用 `examples/integration/07-shop-order-scale-multi-process` 的 `TestStableOrderWriteLoad`，默认跳过。 `CORE_TEST_LOAD_SECONDS` 可设为 1–600，省略为 30 秒；`CORE_TEST_LOAD_EVIDENCE_DIR` 必须是每轮独立的绝对路径，显式压测将本地身份与 pending 保留在其 `state-*` 子目录，测试结束不自动删除。它保留 HTTP、mTLS、远程幂等探测、本地可靠写、共享 MySQL、Outbox 与 Redis 消费 ACK，并逐笔核对已确认订单；必须显式配置专属依赖与证据目录。历史复现命令、2000 次/秒基线及三层积压见 [压测记录](../../docs/codex/archive/ORDER_WRITE_LOAD_2026-10-18.md)，本次优化及回归结果见 [实施审计](../../docs/codex/archive/TRANSACTIONAL_MESSAGE_PLAN_REVIEW_2026-10-18.md)。
 
-独立的原生 go-zero 下单实现放在 [go-zero-reference](go-zero-reference/README.md)，应用不调用 Core 封装；使用 `TestNativeGoZeroOrderWriteLoad` 复用同一负载与数据核对。它比较当前下单及订单创建事件闭环，不替代整个 07 的功能；实现差异与容量证据见 [对照报告](../../docs/codex/GO_ZERO_ORDER_COMPARISON_2026-10-18.md)。
+独立的原生 go-zero 下单实现放在 [go-zero-reference](go-zero-reference/README.md)，应用不调用 Core 封装；使用 `TestNativeGoZeroOrderWriteLoad` 复用同一负载与数据核对。它比较当前下单及订单创建事件闭环，不替代整个 07 的功能；实现差异与容量证据见 [对照报告](../../docs/codex/archive/GO_ZERO_ORDER_COMPARISON_2026-10-18.md)。
 
 ## 质量门禁
 
@@ -232,7 +232,7 @@ bootstrap 可通过 SHOP_IDENTITY_ROOT、SHOP_GENERATOR_REDIS_ADDR、SHOP_GENERA
 
 07在 `remoteMySQLConfig` 显式启用驱动 `InterpolateParams`，字符集固定utf8mb4；Core全局零值仍false，GORM PrepareStmt仍false。完整 `SHOP_ORDER_REMOTE_MYSQL_DSN` 未写 `interpolateParams=true` 时保持旧协议；现有解析器识别出的格式/参数错误在启动阶段拒绝，错误不包含DSN或凭据。DSN入口沿用Config字段映射，不是任意驱动参数直通，未知参数未接线。该选项保留参数绑定，不允许手工拼SQL。
 
-单变量三组结果见[性能记录](../../docs/codex/ORDER_QUEUE_PERFORMANCE_2026-10-19.md)。SQL协议往返减少不等于600秒容量通过，最终组合的独立阶梯与长窗见[最终容量记录](../../docs/codex/ORDER_QUEUE_FINAL_CAPACITY_2026-10-19.md)，修复、回归和未解决边界见[执行记录](../../docs/codex/ORDER_QUEUE_EXECUTION_2026-10-19.md)。
+单变量三组结果见[性能记录](../../docs/codex/archive/ORDER_QUEUE_PERFORMANCE_2026-10-19.md)。SQL协议往返减少不等于600秒容量通过，最终组合的独立阶梯与长窗见[最终容量记录](../../docs/codex/archive/ORDER_QUEUE_FINAL_CAPACITY_2026-10-19.md)，修复、回归和未解决边界见[执行记录](../../docs/codex/archive/ORDER_QUEUE_EXECUTION_2026-10-19.md)。
 
 最终8个阶梯及Core/原生各三轮2000/s×600秒目标测试均已执行，长窗各0/3通过；全部确认请求逐键匹配，仍有守护停发、发送失败/丢弃及超5秒排空。两侧用户facade幂等/去重映射无回收，长期资源边界未关闭。本示例当前不能作为该容量等级已达标的模板。
 
@@ -240,9 +240,9 @@ bootstrap 可通过 SHOP_IDENTITY_ROOT、SHOP_GENERATOR_REDIS_ADDR、SHOP_GENERA
 
 `TestStableOrderWriteLoad` 压测业务下单，不对 Manage API 设吞吐目标。显式设置 `CORE_TEST_LOAD_SEED_RULE=1` 可在计时外经 Manage 一次性配置与内建默认值相同的规则，并让 Core 与原生对照共用该事实；规则缺失仍按现有语义逐次查库后回退，不负缓存。配置完整与缺规则的成绩分别记录。
 
-2026-10-19规则正确性修复后，已配置规则也每次从权威库读取；此前正向缓存参与的成绩只属于其原源码。性能工作已按用户要求停止，不据旧成绩评价新实现。Outbox取批将EventBridge上下文传入实际SQL，可取消锁等待；旧`PendingOutbox(limit)`调用面保留，仍只取未发布项、按ID升序并保持原分页上限。修复与验证见[专项记录](../../docs/codex/ORDER_RULE_AND_OUTBOX_FIXES_2026-10-19.md)。
+2026-10-19规则正确性修复后，已配置规则也每次从权威库读取；此前正向缓存参与的成绩只属于其原源码。性能工作已按用户要求停止，不据旧成绩评价新实现。Outbox取批将EventBridge上下文传入实际SQL，可取消锁等待；旧`PendingOutbox(limit)`调用面保留，仍只取未发布项、按ID升序并保持原分页上限。修复与验证见[专项记录](../../docs/codex/archive/ORDER_RULE_AND_OUTBOX_FIXES_2026-10-19.md)。
 
-`OutboxRuntimeOptions.BatchSize` 非正值保持历史100；07的512试验未通过长窗，当前恢复默认100/并发4。100ms是空闲扫描间隔，有积压时继续drain，不能按100条/100ms推断固定上限。候选只改变每批扫描/确认数量，不降低刷盘、同key顺序或失败屏障；长窗结果见[长尾专项](../../docs/codex/ORDER_TAIL_ROOTCAUSE_2026-10-19.md)。
+`OutboxRuntimeOptions.BatchSize` 非正值保持历史100；07的512试验未通过长窗，当前恢复默认100/并发4。100ms是空闲扫描间隔，有积压时继续drain，不能按100条/100ms推断固定上限。候选只改变每批扫描/确认数量，不降低刷盘、同key顺序或失败屏障；长窗结果见[长尾专项](../../docs/codex/archive/ORDER_TAIL_ROOTCAUSE_2026-10-19.md)。
 
 
 ## 可选的有界失败处置（v1.5.0）
@@ -279,7 +279,7 @@ rtk proxy env CORE_CONFIRM_PERF=1 CORE_CONFIRM_PERF_VARIANT=core CORE_CONFIRM_PE
 
 部署时先确认实际可用CPU：有至少2CPU预算时，可显式使用GOMAXPROCS=2作为对照；1CPU硬配额下仅改环境变量不会获得第二个核。Core不在库初始化时强改全局CPU数。当前示例已有MaxBatch128/CollectBacklog1/CollectWindow1ms/QueueCapacity1024，服务复用一个store，并发Save自动合批，应用已有一批原件可使用SaveBatch；仍须等本地真实提交成功才回复，不能把chan接收当成功。GOMEMLIMIT是Go软预算，不是容器硬限，需另留Badger mmap和业务内存。
 
-本轮2P与250µs窗口组合的实际取舍见[SSD与Go并行度验证](../../docs/codex/WRITE_BEHIND_TWO_PROCS_2026-10-31.md)。250µs仅是试验候选，不因单P试验略好就改为全局默认；不增加前后台第二套队列，不取消事务、版本或顺序保护。本机结果不能冒充Full-E4同档结果。
+本轮2P与250µs窗口组合的实际取舍见[SSD与Go并行度验证](../../docs/codex/archive/WRITE_BEHIND_TWO_PROCS_2026-10-31.md)。250µs仅是试验候选，不因单P试验略好就改为全局默认；不增加前后台第二套队列，不取消事务、版本或顺序保护。本机结果不能冒充Full-E4同档结果。
 
 需要显式验证2P部署时，可叠加`deploy/docker-compose.write-2p.yml`：为订单副本声明2CPU配额上限、GOMAXPROCS=2和Go软内存1GiB，原持久卷、认证和业务配置继续来自主Compose。只读检查合成配置：
 
@@ -293,7 +293,7 @@ rtk proxy docker compose -f examples/07-shop-order-scale/deploy/docker-compose.y
 
 ### 后台选批与Save等待（v1.6.4）
 
-有界write-behind保留原FIFO提交器、1ms合批及可靠刷盘。后台选批现在限定target/group/具体组queue的底层范围，并以既有持久mode版本复用target范围结果；启动绑定时完成冷核验，真实组屏障、attempt、cursor与批次身份仍在原事务中。无需改示例配置或新增应用开关。选批优化不等于前后台完全隔离，也不保证任意机器的Save P99；确认、前台事务、运行时及I/O仍可能造成长尾。详见[升级与验证](../../docs/codex/RELEASE_V1_6_4_2026-10-31.md)。
+有界write-behind保留原FIFO提交器、1ms合批及可靠刷盘。后台选批现在限定target/group/具体组queue的底层范围，并以既有持久mode版本复用target范围结果；启动绑定时完成冷核验，真实组屏障、attempt、cursor与批次身份仍在原事务中。无需改示例配置或新增应用开关。选批优化不等于前后台完全隔离，也不保证任意机器的Save P99；确认、前台事务、运行时及I/O仍可能造成长尾。详见[升级与验证](../../docs/codex/archive/RELEASE_V1_6_4_2026-10-31.md)。
 
 ## PostgreSQL 权威库
 
@@ -305,15 +305,15 @@ models 组合根支持 SHOP_ORDER_REMOTE_DRIVER=postgres，配合 SHOP_ORDER_REM
 
 ## 同事务快照优化升级
 
-v1.11.1 对显式有界 store 的前台新 wrapper 做保守独立快照复用；旧规范指纹/ID逐字保持，不支持类型或双JSON字节不等继续原路径。示例不增加配置或worker，原Save/SaveBatch及FailurePolicy/FailureHandler接线不变；普通UseWriteBehind不变。旧责任读取、失败预算、组前序、可靠刷盘、确认和IsSyncAfterDelete保持，不能据此保证现场下单P99。见[正式验证与接入说明](../../docs/codex/WRITE_BEHIND_TRANSACTION_SNAPSHOT_REUSE_2026-11-11.md)。
+v1.11.1 对显式有界 store 的前台新 wrapper 做保守独立快照复用；旧规范指纹/ID逐字保持，不支持类型或双JSON字节不等继续原路径。示例不增加配置或worker，原Save/SaveBatch及FailurePolicy/FailureHandler接线不变；普通UseWriteBehind不变。旧责任读取、失败预算、组前序、可靠刷盘、确认和IsSyncAfterDelete保持，不能据此保证现场下单P99。见[正式验证与接入说明](../../docs/codex/archive/WRITE_BEHIND_TRANSACTION_SNAPSHOT_REUSE_2026-11-11.md)。
 
 ### Outbox 失败重试（v1.11.2）
 
-继续原 `sc.UseOutbox(...)` / `sc.UseOutboxWithOptions(...)`，无需新配置或业务 worker。健康满批持续时，临时失败的 OrderingKey 也会在既有 Interval 窗口获得重试资格；原前序未成功前不放行同 key 后继。Notify 每窗口最多提前一次，失败原件和批量确认幂等保持。无 SkipBlocked 且失败前缀占满窗口、屏障容量饱和或同批回调未退出时仍有背压边界，不保证固定延迟。[正式行为、验证和升级](../../docs/codex/OUTBOX_RETRY_FAIRNESS_2026-11-12.md)。
+继续原 `sc.UseOutbox(...)` / `sc.UseOutboxWithOptions(...)`，无需新配置或业务 worker。健康满批持续时，临时失败的 OrderingKey 也会在既有 Interval 窗口获得重试资格；原前序未成功前不放行同 key 后继。Notify 每窗口最多提前一次，失败原件和批量确认幂等保持。无 SkipBlocked 且失败前缀占满窗口、屏障容量饱和或同批回调未退出时仍有背压边界，不保证固定延迟。[正式行为、验证和升级](../../docs/codex/archive/OUTBOX_RETRY_FAIRNESS_2026-11-12.md)。
 
 ### 生命周期容量诊断（v1.11.3）
 
-原RequireMessageLifecycle/UseOutbox/SubscribeEvent接线和策略无需新开关。内置owner完整检查超时且整轮预算未尽时补一次独立容量；原deadline仍计数，容量可用不代表完整组前沿已恢复或可回收。unknown与hard reached分别诊断，不通过改observe、提硬限、延长快照新鲜度或清消息来排空。固定原因计数、限频日志和升级边界见[正式验证](../../docs/codex/LIFECYCLE_OWNER_CAPACITY_REFRESH_2026-11-13.md)。
+原RequireMessageLifecycle/UseOutbox/SubscribeEvent接线和策略无需新开关。内置owner完整检查超时且整轮预算未尽时补一次独立容量；原deadline仍计数，容量可用不代表完整组前沿已恢复或可回收。unknown与hard reached分别诊断，不通过改observe、提硬限、延长快照新鲜度或清消息来排空。固定原因计数、限频日志和升级边界见[正式验证](../../docs/codex/archive/LIFECYCLE_OWNER_CAPACITY_REFRESH_2026-11-13.md)。
 
 ### 可选：有界独立组排空
 
@@ -321,8 +321,8 @@ v1.11.1 对显式有界 store 的前台新 wrapper 做保守独立快照复用�
 
 ## 普通同步的技术确认优化
 
-原UseWriteBehind接线无需改动：真实选批仍给target完整T，同批原件身份/实际编码未变时，后续复核和确认免除重复完整业务编解码；本地确认仍可靠提交后才更新pending并调用原清理hook。无需切换有界模式或新增参数，原卷不迁移。该优化降低组件分配，不承诺Save P99、SQL或业务端到端时延；见[原件保护与实际验证](../../docs/codex/PLAIN_WRITE_BEHIND_CONFIRMATION_2026-11-16.md)。
+原UseWriteBehind接线无需改动：真实选批仍给target完整T，同批原件身份/实际编码未变时，后续复核和确认免除重复完整业务编解码；本地确认仍可靠提交后才更新pending并调用原清理hook。无需切换有界模式或新增参数，原卷不迁移。该优化降低组件分配，不承诺Save P99、SQL或业务端到端时延；见[原件保护与实际验证](../../docs/codex/archive/PLAIN_WRITE_BEHIND_CONFIRMATION_2026-11-16.md)。
 
 ## 独立组确认内部补丁
 
-已显式使用IndependentGroups的store升级后，原FIFO自动在8项/字节预算内合并相邻独立结果；不跨前台保存或屏障，不让target/SQL进入提交器，原版本/失败/关闭及组前序保护保持。无需再加参数；示例默认普通/零值接线不因此转模式。组件对照与消费方容量分别验收，详见[确认控制锁专项](../../docs/codex/WRITE_BEHIND_CONFIRMATION_CONVOY_2026-11-16.md)。
+已显式使用IndependentGroups的store升级后，原FIFO自动在8项/字节预算内合并相邻独立结果；不跨前台保存或屏障，不让target/SQL进入提交器，原版本/失败/关闭及组前序保护保持。无需再加参数；示例默认普通/零值接线不因此转模式。组件对照与消费方容量分别验收，详见[确认控制锁专项](../../docs/codex/archive/WRITE_BEHIND_CONFIRMATION_CONVOY_2026-11-16.md)。

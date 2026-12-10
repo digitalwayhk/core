@@ -217,7 +217,7 @@ git diff --exit-code -- api/public-api.txt
 **状态：** 已完成并通过任务 15 最终外部审查；关闭提交为 `c71690c`。
 
 - 将 `api-compat`、`public-api`、`release-contract` 模式接入总验收，但保持任务 16 才负责 CI workflow、required checks 和失败产物上传。
-- 更新 `docs/codex/PROJECT_REVIEW_ACTION_PLAN.md`：记录每小节提交、外部审查结论、命令与耗时。
+- 更新 `docs/codex/archive/PROJECT_REVIEW_ACTION_PLAN.md`：记录每小节提交、外部审查结论、命令与耗时。
 - 任务 15.5 完成后仍不立即重建 skill；待任务 16、17 及总计划其余工作全部完成，再基于最终 API、发布策略和场景指南统一创建 Copilot/Codex skill，禁止从已删除旧文件恢复陈旧内容。
 - 任务 15 的最终外部审查范围必须从任务 14 完成提交之后的基线到任务 15 最终提交，检查跨小节兼容性，而不只看最后一个 diff。
 

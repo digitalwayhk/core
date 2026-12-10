@@ -318,7 +318,7 @@
 | `SharedKeyReliableMQProvider` | 有序、fenced ACK、有限预取声明 | 不声明 | Manager及Bridge启动校验，不能静默降级 |
 | Shared 模式在线 Provider 切换 | 拒绝 | 拒绝 | 建立要求后 SetCurrent/BeginSwitch 拒绝；新上下文维护迁移 |
 
-存量 PEL、旧新版本及回退边界见[共享消费指南](SHARED_KEY_RELIABLE_CONSUMPTION_2026-10-20.md)。
+存量 PEL、旧新版本及回退边界见[共享消费指南](archive/SHARED_KEY_RELIABLE_CONSUMPTION_2026-10-20.md)。
 
 ## v1.4.6持续归属是显式Go能力合同
 
@@ -333,4 +333,4 @@
 | 批量自动DLQ MaxDeliveries>0 | 明确拒绝 | 不支持 | 不猜批内失败归责，旧单条有限重试/DLQ保持 |
 | 原生命周期/安全回收 | 沿原必需组/容量/保留/成功ACK | 不扩展 | 不清PEL、重建组、重置游标或改observe |
 
-固定观测名称及真实验证见[批量指南](SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)。
+固定观测名称及真实验证见[批量指南](archive/SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)。

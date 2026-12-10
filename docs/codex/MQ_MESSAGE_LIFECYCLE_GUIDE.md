@@ -138,7 +138,7 @@ NATS 使用 durable consumer 的 `AckFloor.Stream`、`NumAckPending`、`NumPendi
 
 ## Provider 能力矩阵
 
-Redis单实例阻塞读取与控制命令使用有限独立池，默认command8/blocking16；按部署潜在阻塞订阅数配置读预算并核对PoolStats，见[连接池预算与验证](REDIS_STREAM_POOL_ISOLATION_2026-10-20.md)。连接饥饿可拖慢消费和回收，但不等于已证明capacity reached的唯一根因。隔离连接不改变必需组、保留、安全前沿、主题硬限或回收门禁，不得以扩大容量、observe或清pending掩盖问题。
+Redis单实例阻塞读取与控制命令使用有限独立池，默认command8/blocking16；按部署潜在阻塞订阅数配置读预算并核对PoolStats，见[连接池预算与验证](archive/REDIS_STREAM_POOL_ISOLATION_2026-10-20.md)。连接饥饿可拖慢消费和回收，但不等于已证明capacity reached的唯一根因。隔离连接不改变必需组、保留、安全前沿、主题硬限或回收门禁，不得以扩大容量、observe或清pending掩盖问题。
 
 ### 多实例 worker、预算与容量采集
 
@@ -177,7 +177,7 @@ Redis 在真实投递前持久增加 Subject+Group+Message attempt。Handler 成
 
 JetStream 使用 Broker delivery count；达到上限时以源 stream sequence、Subject 和 group 生成稳定 `Nats-Msg-Id`，同步发布 DLQ 并等待 ACK，之后才 `Term`。发布失败时 NAK 原消息。`MaxAckPending` 使用 Broker 原生背压。
 
-Handler panic 被转为失败。配置 `HandlerTimeout` 后，Core 在到期时把本次投递判为失败；Go 无法强制终止忽略取消的业务 goroutine，因此 Handler 必须自身有界、线程安全，并对其数据库/HTTP 调用设置 context 超时。Redis 显式 `KeyConcurrency>1` 或 `SharedKeys=true` 的可靠订阅在超时/取消后继续占住原 worker，直到真实 handler 退出，防止旧调用与同 key 重试重叠；不合作的 handler 会延迟会话退出和 `Close`。Redis 串行分支及其他 Provider 的既有超时实现未在本次分 key 修复中变更，不能据此推断它们具备同样的退出等待保证。业务幂等仍是硬要求，见[跨窗口修复与验收](REDIS_RELIABLE_CROSS_WINDOW_FIX_2026-10-20.md)。
+Handler panic 被转为失败。配置 `HandlerTimeout` 后，Core 在到期时把本次投递判为失败；Go 无法强制终止忽略取消的业务 goroutine，因此 Handler 必须自身有界、线程安全，并对其数据库/HTTP 调用设置 context 超时。Redis 显式 `KeyConcurrency>1` 或 `SharedKeys=true` 的可靠订阅在超时/取消后继续占住原 worker，直到真实 handler 退出，防止旧调用与同 key 重试重叠；不合作的 handler 会延迟会话退出和 `Close`。Redis 串行分支及其他 Provider 的既有超时实现未在本次分 key 修复中变更，不能据此推断它们具备同样的退出等待保证。业务幂等仍是硬要求，见[跨窗口修复与验收](archive/REDIS_RELIABLE_CROSS_WINDOW_FIX_2026-10-20.md)。
 
 ## 容量与故障窗口
 
@@ -205,7 +205,7 @@ Core Runtime/Prometheus 公开以下低基数聚合：
 
 v1.11.3 加性固定计数：`publish_rejected_reason_not_observed_total`、`publish_rejected_reason_stale_total`、`publish_rejected_reason_state_total`、`publish_rejected_reason_messages_missing_total`、`publish_rejected_reason_bytes_missing_total`、`publish_rejected_reason_hard_reached_total`，以及 `capacity_refresh_attempt_total/success_total/fail_total`。拒绝原因统计发布门禁，不能与整轮reclaim_fail逐条等同；补读成功时reclaim_fail_deadline仍可增加。
 
-逐登记Subject的根因留在原entry固定字段，并用限频状态日志 `mq_lifecycle_publish_blocked` 输出：实际 `snapshot_source=full|capacity`、`reason`、已知时才有的 `snapshot_age_ms`、`last_round_role`、`full_read_error`/`capacity_read_error`。读取类别为none/not_attempted/deadline/canceled/owner_lost/policy_fence/provider，角色表示上次轮次，不冒充当前租约状态。日志同状态一次，状态变化仍最多每既有Interval一次；Prom标签保持服务/组件/固定名，禁止为消息/用户/动态Subject扩维。没有新公开查询API、独立采样线程或每次拒绝再读Broker。详情及NOT_RUN见[专项验证](LIFECYCLE_OWNER_CAPACITY_REFRESH_2026-11-13.md)。
+逐登记Subject的根因留在原entry固定字段，并用限频状态日志 `mq_lifecycle_publish_blocked` 输出：实际 `snapshot_source=full|capacity`、`reason`、已知时才有的 `snapshot_age_ms`、`last_round_role`、`full_read_error`/`capacity_read_error`。读取类别为none/not_attempted/deadline/canceled/owner_lost/policy_fence/provider，角色表示上次轮次，不冒充当前租约状态。日志同状态一次，状态变化仍最多每既有Interval一次；Prom标签保持服务/组件/固定名，禁止为消息/用户/动态Subject扩维。没有新公开查询API、独立采样线程或每次拒绝再读Broker。详情及NOT_RUN见[专项验证](archive/LIFECYCLE_OWNER_CAPACITY_REFRESH_2026-11-13.md)。
 
 指标不存在或 Provider 未采集时省略样本，并用 `not_collected`/`partial`/`unavailable` 表达，不输出假零。指标标签只允许稳定服务、组件和固定指标名；禁止消息 ID、用户 ID、订单 ID、TraceID、动态 Subject 和 payload。日志同样不得输出 payload、凭据或原始消息身份；错误在拥有重试、终止或降级决策的边界记录一次。
 
@@ -274,9 +274,9 @@ go test -race ./pkg/server/mq -count=1
 
 `Subscription{Reliable:true, SharedKeys:true, KeyConcurrency:N, Prefetch:W}` 显式启用跨实例分担；默认仍是单 owner。N 是每实例并发，W 是归一化并受 MaxAckPending 限制后的组级 PEL 预算。使用原 Stream/group 与历史 pending，按 key 执行租约和 fenced ACK，不将 Redis 实现暴露给业务。只有同 subject/group/key 有序，不保证不同 subject 全局用户顺序。NATS 未声明该能力且明确拒绝，不将共享 durable ACK 当有序。
 
-W 与模式持久冻结。启用前必须停旧订阅、确认实际 handler 已退出并等待旧租约释放；禁止旧新模式混跑。原地回退、在线调预算和跨 Broker 热切换不在本轮能力内；不得删组、标记或历史消息绕过。租约过期不证明旧业务调用终止，旧 owner 不能有效 ACK，但业务仍需跨副本事务幂等。具体资源预算、公平性及真实故障证据见[共享消费指南](SHARED_KEY_RELIABLE_CONSUMPTION_2026-10-20.md)和[示例10](../../examples/10-reliable-multi-instance)。
+W 与模式持久冻结。启用前必须停旧订阅、确认实际 handler 已退出并等待旧租约释放；禁止旧新模式混跑。原地回退、在线调预算和跨 Broker 热切换不在本轮能力内；不得删组、标记或历史消息绕过。租约过期不证明旧业务调用终止，旧 owner 不能有效 ACK，但业务仍需跨副本事务幂等。具体资源预算、公平性及真实故障证据见[共享消费指南](archive/SHARED_KEY_RELIABLE_CONSUMPTION_2026-10-20.md)和[示例10](../../examples/10-reliable-multi-instance)。
 
-`message lifecycle capacity reached` 根据 retained 数/字节触发，与单 owner 问题分开诊断。某组 pending=0 时，其他必需组或正常保留期仍可阻止物理回收。真实两组验收和现场缺失证据见[独立容量调查](MQ_LIFECYCLE_CAPACITY_DIAGNOSIS_2026-10-20.md)，不应提容量或改 observe 掩盖。
+`message lifecycle capacity reached` 根据 retained 数/字节触发，与单 owner 问题分开诊断。某组 pending=0 时，其他必需组或正常保留期仍可阻止物理回收。真实两组验收和现场缺失证据见[独立容量调查](archive/MQ_LIFECYCLE_CAPACITY_DIAGNOSIS_2026-10-20.md)，不应提容量或改 observe 掩盖。
 
 ## v1.4.6持续归属可选能力
 
@@ -290,4 +290,4 @@ W 与模式持久冻结。启用前必须停旧订阅、确认实际 handler 已
 
 ## v1.12.1 原观测预算的有限补读
 
-容量证据超时可能发生在acquire或standby，而非完整Inspect。内置worker现在对三条可恢复超时路径共用同一原runCtx余量的一次轻量读取；不会延长整轮TimeBudget、新鲜度或放松元数据/策略验证。原错误仍返回计数，完整前沿不更新、不回收；无证据仍unknown、实际硬限仍背压。发布进程必须升级，不能只升级消费者或仅改某台Interval/TimeBudget（这些值参与冻结fingerprint）。无需配置/格式/原组迁移；保留旧消息、PEL、序号与原fence。详细角色边界与真实证据见[专项](REDIS_PENDING_CAPACITY_BUDGET_2026-11-14.md)。
+容量证据超时可能发生在acquire或standby，而非完整Inspect。内置worker现在对三条可恢复超时路径共用同一原runCtx余量的一次轻量读取；不会延长整轮TimeBudget、新鲜度或放松元数据/策略验证。原错误仍返回计数，完整前沿不更新、不回收；无证据仍unknown、实际硬限仍背压。发布进程必须升级，不能只升级消费者或仅改某台Interval/TimeBudget（这些值参与冻结fingerprint）。无需配置/格式/原组迁移；保留旧消息、PEL、序号与原fence。详细角色边界与真实证据见[专项](archive/REDIS_PENDING_CAPACITY_BUDGET_2026-11-14.md)。

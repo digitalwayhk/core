@@ -1,6 +1,6 @@
 # Core 内部通知生命周期修复设计
 
-状态：用户已确认方案 1，设计提交 `7d29e84`；实现与验证记录见 `docs/codex/CORE_INTERNAL_NOTIFICATION_VERIFICATION.md`。目标发布为 `v1.1.1`，以兼容性和真实集成验证通过为前提。
+状态：用户已确认方案 1，设计提交 `7d29e84`；实现与验证记录见 `docs/codex/archive/CORE_INTERNAL_NOTIFICATION_VERIFICATION.md`。目标发布为 `v1.1.1`，以兼容性和真实集成验证通过为前提。
 
 ## 1. 范围与已核实事实
 

@@ -135,7 +135,7 @@ go test -race ./pkg/persistence/database/nosql -run 'Test.*Close' -count=1
 
 **文件：**
 
-- 修改：`docs/codex/PROJECT_REVIEW_ACTION_PLAN.md`
+- 修改：`docs/codex/archive/PROJECT_REVIEW_ACTION_PLAN.md`
 - 修改：`docs/codex/FRAMEWORK_USAGE_GUIDE.md`
 - 修改：`.codex/skills/use-digitalway-core/references/core-backend-api.md`
 

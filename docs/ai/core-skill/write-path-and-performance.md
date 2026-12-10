@@ -54,7 +54,7 @@ API 只通过 `info.UseCache(ttl)` 声明启用结果缓存。未配置 `RouteCa
 - `UseOutboxWithOptions`可显式传入`OutboxRuntimeOptions{KeyConcurrency: 4, BatchSize: 512}`；`BatchSize<=0`保持底层默认100，扫描间隔不变，满批且有进展时继续drain。批量上限与并发数分开测量，不能只用100ms/100条推断固定吞吐，07的512试验未通过长窗，当前示例仍默认100，不能将参数入口可用当容量认证。
 - “有序可靠”不等于全局串行。高吞吐 Outbox 只有在 Store 能按 ordering key公平组成有界 batch、同 key按持久顺序恢复、消费者以 Inbox/业务 sequence收敛重复时，才可显式开启 key concurrency。单纯把 `LIMIT 1` 改大仍会被 hot key占满，不构成容量修复。失败案例与认证证据见 `docs/codex/cases/KEYED_RELIABLE_GLOBAL_SERIALIZATION_FAILURE.md`。
 - 下单热路径：public/private → business → `OrderWriteRuntime` → 本地可靠写 → `UseWriteBehind` 同步远程权威库；Manage 继续用 `ModelList` 做后台视图/配置（服务级 `GetList` 绑定同一权威库 DataAction 亦可），但不得替代业务写路径。
-- `OrderRule`等规则由Manage更新共享权威事实。当前07内部订单服务和原生对照每次校验直接读取权威规则，不保留正向快照，不依赖配置事件或手工失效；旧`OrderRuleCache/Invalidate`调用面仅为示例兼容。数据库失败必须返回错误，不能用旧规则继续放行。未找到启用规则时仍按既有语义回退内建默认值，本次未重新定义禁用规则的业务含义。只有确需增加副本缓存时才另行接入并验证版本/失效机制，不复制历史未接线的缓存模板；见[修复验证](../../codex/ORDER_RULE_AND_OUTBOX_FIXES_2026-10-19.md)。
+- `OrderRule`等规则由Manage更新共享权威事实。当前07内部订单服务和原生对照每次校验直接读取权威规则，不保留正向快照，不依赖配置事件或手工失效；旧`OrderRuleCache/Invalidate`调用面仅为示例兼容。数据库失败必须返回错误，不能用旧规则继续放行。未找到启用规则时仍按既有语义回退内建默认值，本次未重新定义禁用规则的业务含义。只有确需增加副本缓存时才另行接入并验证版本/失效机制，不复制历史未接线的缓存模板；见[修复验证](../../codex/archive/ORDER_RULE_AND_OUTBOX_FIXES_2026-10-19.md)。
 - MySQL/SQLite可在`SearchItem.Context`传入查询执行上下文；普通COUNT/读取、免COUNT和统计分支均传给GORM。nil保持旧行为，JSON忽略；不承诺其他适配器或初始建连支持取消。07 Outbox继续使用独立action的`Load`保留连接恢复，不为传ctx绕过框架读取或增加事务/建表。
 - 多实例诊断字段记录 `TraceID`、`ServiceName`、`ServiceInstanceID`；`ServiceInstanceIP` 仅诊断。
 - 幂等边界必须写进 README：只扩展 order 时 user 入口幂等策略的限制；远程幂等探测在 MySQL 不可达时 fail-closed 或明确文档化降级风险。
@@ -63,7 +63,7 @@ API 只通过 `info.UseCache(ttl)` 声明启用结果缓存。未配置 `RouteCa
 
 pending 缓存计数与持久同步索引必须分开核对；幂等 ACK 成功数不一定等于本次移除的索引数，重复确认不能再次扣减。出现负值或计数不一致时，保留原卷并核对 `GetPendingSyncCount()`，不得清零指标或删除记录制造排空。显式长压证据目录还须保留身份与本地 pending；不能让测试临时目录清理销毁失败后的恢复事实。
 
-真实容量测试必须区分成功接单、远程事实、Outbox 发布与消费 ACK。07 压测基线中的 100ms/100 条业务调度曾有约 1000 条/秒上限；当前服务已接回框架自适应 worker，使用 512 条上限、32 条触发阈值及最长 20ms 收集，并保留 target 的 stable 准入。框架公共 `ForceSyncBatch` 仍保留索引重建兼容语义，正常自动同步不逐批重建。消费组 pending=0 不代表未读取 lag=0。显式压测入口为 `TestStableOrderWriteLoad`，历史基线见 [07 真实链路压测](../../codex/ORDER_WRITE_LOAD_2026-10-18.md)，本次实施与回归见 [事务消息与吞吐审计](../../codex/TRANSACTIONAL_MESSAGE_PLAN_REVIEW_2026-10-18.md)；不得把候选参数或功能回归当作稳态容量认证。
+真实容量测试必须区分成功接单、远程事实、Outbox 发布与消费 ACK。07 压测基线中的 100ms/100 条业务调度曾有约 1000 条/秒上限；当前服务已接回框架自适应 worker，使用 512 条上限、32 条触发阈值及最长 20ms 收集，并保留 target 的 stable 准入。框架公共 `ForceSyncBatch` 仍保留索引重建兼容语义，正常自动同步不逐批重建。消费组 pending=0 不代表未读取 lag=0。显式压测入口为 `TestStableOrderWriteLoad`，历史基线见 [07 真实链路压测](../../codex/archive/ORDER_WRITE_LOAD_2026-10-18.md)，本次实施与回归见 [事务消息与吞吐审计](../../codex/archive/TRANSACTIONAL_MESSAGE_PLAN_REVIEW_2026-10-18.md)；不得把候选参数或功能回归当作稳态容量认证。
 
 ## PrefixedBadgerDB / ReliableWriteStore
 
@@ -86,7 +86,7 @@ Badger参数选择先读[配置与调参](badger-configuration.md)：区分官�
 
 容量测试以独立发送器的 `inflight_end_at` 为排空起点；后台每秒观测继续运行。排空终点取该起点之后连续两次完整收敛观测的实际完成时间，不取父进程解码结果文件后的当前时间。结果文件写盘、传回及解码耗时单列，不能算成服务排空，也不能通过后移起点隐藏积压。负数、缺失、SQL/Broker/metrics错误仍打断连续收敛；最终全量核对保留，5秒门槛保持。结果使用 `drain_timing_source=completed_background_samples` 标识该测量口径。
 
-观测错误按字段计数与连续失败轮数分别记录；`pending`上限守护和观测缺失分开判定，零观测错误仍可能因真实积压而失败。SQL探测超时不直接等于索引缺失：先核对真实索引和执行计划；排空副本的快速查询也不能替代负载时的MVCC、I/O和调度现场。07最终六轮测量中Core/原生各0/3通过，结果与边界见[最终容量验收](../../codex/ORDER_QUEUE_FINAL_CAPACITY_2026-10-19.md)，不能将依赖升级或短窗通过当作2000/s稳态保证。
+观测错误按字段计数与连续失败轮数分别记录；`pending`上限守护和观测缺失分开判定，零观测错误仍可能因真实积压而失败。SQL探测超时不直接等于索引缺失：先核对真实索引和执行计划；排空副本的快速查询也不能替代负载时的MVCC、I/O和调度现场。07最终六轮测量中Core/原生各0/3通过，结果与边界见[最终容量验收](../../codex/archive/ORDER_QUEUE_FINAL_CAPACITY_2026-10-19.md)，不能将依赖升级或短窗通过当作2000/s稳态保证。
 
 应用facade的请求幂等映射、事件去重集合与可靠pending分别核算。07及原生对照的这些进程内集合当前没有回收路径，不能用pending排空或有限窗口内GC后堆下降宣称长期有界。是否采用持久权威、保留多久及如何淘汰须与业务使用者确认，不能在Core猜测TTL而改变重复请求或重投语义。
 
@@ -107,7 +107,7 @@ FlightRecorder的`MaxBytes`是运行时提示值，采集方仍须限制下载�
 
 本地合批优化不能只删除调度让出或缩短窗口：须同时核对前台批次、总事务、排队、实际Save分位数及排空。官方Badger调参和读改写/WriteBatch边界见[参数分片](badger-configuration.md#官方慢写排障与实验边界)，不以一次收益修改全局生产默认。
 
-前台空组核验必须限定事务和组范围：替换未投递`Ready/Attempts=0`版本时比较旧新实际组身份，同组补新不做会被抵消的空组核验；跨组等可能变空的组在实际Badger事务内收集deferredGroups，最终写集上逐组去重核验。集合不能跨回滚或TooBig二分子事务。每组迭代器必须设置目标组`IteratorOptions.Prefix`，仅PrefetchValues=false加Seek后ValidForPrefix不能限制内部查找；迭代器不复用到创建之后的新pendingWrites。保持原件、历史、组标记及队列原子提交，不异步清理组标记，不清历史/关闭刷盘/调整FIFO换取性能。v1.6.3组范围修复本身无需开关或格式迁移；当前终态历史回收的单向转换另见文末。实测收益、分散跨组负载的取舍和既有恢复失败见[修复验证](../../codex/WRITE_BEHIND_DISPOSITION_GROUP_FIX_2026-10-31.md)。
+前台空组核验必须限定事务和组范围：替换未投递`Ready/Attempts=0`版本时比较旧新实际组身份，同组补新不做会被抵消的空组核验；跨组等可能变空的组在实际Badger事务内收集deferredGroups，最终写集上逐组去重核验。集合不能跨回滚或TooBig二分子事务。每组迭代器必须设置目标组`IteratorOptions.Prefix`，仅PrefetchValues=false加Seek后ValidForPrefix不能限制内部查找；迭代器不复用到创建之后的新pendingWrites。保持原件、历史、组标记及队列原子提交，不异步清理组标记，不清历史/关闭刷盘/调整FIFO换取性能。v1.6.3组范围修复本身无需开关或格式迁移；当前终态历史回收的单向转换另见文末。实测收益、分散跨组负载的取舍和既有恢复失败见[修复验证](../../codex/archive/WRITE_BEHIND_DISPOSITION_GROUP_FIX_2026-10-31.md)。
 
 
 有界选批也经同一个BatchCommitter FIFO提交，不能把metadata事务内的等待误诊为持本地锁等SQL。`selectDispositionRound`的target、group及每个具体group的queue迭代器都须在底层设置精确Prefix，组Prefix不带cursor，Seek起点才带cursor；ScanLimit只限制外层已见组数，不限制单次Seek内部跳过的历史。
@@ -118,7 +118,7 @@ FlightRecorder的`MaxBytes`是运行时提示值，采集方仍须限制下载�
 
 已有cursor在完整选批后未变化时，不重复Set相同值；首次建立、推进/回绕及其它原子写集仍保持。这是事务写集去重，不能改成凭pending缓存跳过查询。无写集Update成功不等于新增可靠刷盘，实际写事务数与Update调用指标分开核验。普通ScopeKey保存不增加target存在性点查。
 
-选批成本下降不能直接当作Save尾部全面通过：v1.6.4固定资源多轮中整体P99仍有回退，Mac异常及既有Badger硬杀恢复FAIL必须保留。必须按真实result channel/批次或累计指标边界区分选批、确认、前台事务与未拆出的调度间隙；不得把全部长尾归给Seek，也不承诺固定毫秒。当前实测、NOT_RUN及升级skill说明见[选批修复报告](../../codex/WRITE_BEHIND_SELECTION_CONTENTION_2026-10-31.md)。
+选批成本下降不能直接当作Save尾部全面通过：v1.6.4固定资源多轮中整体P99仍有回退，Mac异常及既有Badger硬杀恢复FAIL必须保留。必须按真实result channel/批次或累计指标边界区分选批、确认、前台事务与未拆出的调度间隙；不得把全部长尾归给Seek，也不承诺固定毫秒。当前实测、NOT_RUN及升级skill说明见[选批修复报告](../../codex/archive/WRITE_BEHIND_SELECTION_CONTENTION_2026-10-31.md)。
 
 ## 有界失败终态历史
 
@@ -130,11 +130,11 @@ FlightRecorder的`MaxBytes`是运行时提示值，采集方仍须限制下载�
 
 终态导入的`initializeTerminalRecordBlock`每8条一个实际事务，只能在该块内去重；同一应用组的历史跨块分布时，组标记早已删除仍可能反复Seek其队列历史。`deleteEmptyDispositionGroups`须在当前事务最终写集内先点查`g:<group>`：仅`ErrKeyNotFound`免除无效扫描，其他错误继续返回；标记存在时仍新建精确Prefix迭代器，只有实际空组才删除。不能跨事务缓存不存在，也不能因无标记确认业务成功、清pending或省略版本/指纹/前序核验。
 
-`PrefetchValues=false`不等于不解析队列项；Badger仍为可见性跳过组内删除/MVCC历史。精确Prefix保留，但不保证同组历史查询为常数成本。点读会看本事务pendingWrites；缺失快照读保留冲突依赖，本事务已有删除命中的分支不额外登记读依赖，原storageMu/BatchCommitter仍不可绕过。v1.9.1沿用v1.9.0的`terminal-history-v1:`和原检查点，可续跑部分迁移卷，不新增配置/API或重置进度。更早卷的单向迁移限制不变。组件性能与现场时限不可互推，见[空组迁移修复记录](../../codex/WRITE_BEHIND_EMPTY_GROUP_MIGRATION_2026-11-03.md)。
+`PrefetchValues=false`不等于不解析队列项；Badger仍为可见性跳过组内删除/MVCC历史。精确Prefix保留，但不保证同组历史查询为常数成本。点读会看本事务pendingWrites；缺失快照读保留冲突依赖，本事务已有删除命中的分支不额外登记读依赖，原storageMu/BatchCommitter仍不可绕过。v1.9.1沿用v1.9.0的`terminal-history-v1:`和原检查点，可续跑部分迁移卷，不新增配置/API或重置进度。更早卷的单向迁移限制不变。组件性能与现场时限不可互推，见[空组迁移修复记录](../../codex/archive/WRITE_BEHIND_EMPTY_GROUP_MIGRATION_2026-11-03.md)。
 
 ## 新版本快照与双JSON兼容
 
-v1.11.1有界前台在本次实际事务内复用独立新快照：标准库规范编码与已经写入的pkg/json字节完全一致时，省去该版本的完整回读/解码，并复用规范编码计算原FP/ID。自定义codec/不支持类型或字节不一致继续原路径，不能直接hash任意前台JSON，也不能把可变模型/切片借给历史快照。旧原件、前序/attempt/实际组/目标屏障、回滚/TooBig子事务和恢复核验不可省略；无新参数、API或格式。FIFO及可靠提交后Save返回保持，不保证所有长尾消失。见[正式说明](../../codex/WRITE_BEHIND_TRANSACTION_SNAPSHOT_REUSE_2026-11-11.md)。
+v1.11.1有界前台在本次实际事务内复用独立新快照：标准库规范编码与已经写入的pkg/json字节完全一致时，省去该版本的完整回读/解码，并复用规范编码计算原FP/ID。自定义codec/不支持类型或字节不一致继续原路径，不能直接hash任意前台JSON，也不能把可变模型/切片借给历史快照。旧原件、前序/attempt/实际组/目标屏障、回滚/TooBig子事务和恢复核验不可省略；无新参数、API或格式。FIFO及可靠提交后Save返回保持，不保证所有长尾消失。见[正式说明](../../codex/archive/WRITE_BEHIND_TRANSACTION_SNAPSHOT_REUSE_2026-11-11.md)。
 
 ## 本地恢复有界读取
 
@@ -158,8 +158,8 @@ v1.12.0 的 `ReliableWriteStore.ScanLocalPage(ctx,prefix,after,limit)` 是正式
 
 普通 `UseWriteBehind` 已按批执行本地确认，并非有界失败模式共享FIFO或逐条提交。真实选批首次完整解码业务T给target；同批后续复核/确认仅在同Badger实例、完整物理key、非零已提交MVCC版本、原UpdatedAt及实际重读编码SHA256全部匹配时复用已验证快照，免除冗余完整业务编解码。证明仅本批内存使用，不持久化、不缓存跨轮正文。确认仍写回原value并可靠提交，不省略坏原件读取、CAS、pending计数或提交后hook。
 
-封套更新复用现有json-iterator遍历，仅改is_synced/synced_at，保留item原编码及未知字段；无证明、字节/身份变化、重复或非规范大小写字段回到原codec。事务内重复key不能使用Badger pendingWrites的readTs冒充原版本；重复确认不重复扣pending。普通配置/target/API/卷格式不变，无需转有界模式或新增开关。自定义业务codec仍用于首次读取及回退，不能依赖技术确认重复触发业务codec副作用。实测后台分配下降，但Save P99有差轮，不能承诺SQL、Go调度或消费方端到端时延改善，详见[验收及升级](../../codex/PLAIN_WRITE_BEHIND_CONFIRMATION_2026-11-16.md)。
+封套更新复用现有json-iterator遍历，仅改is_synced/synced_at，保留item原编码及未知字段；无证明、字节/身份变化、重复或非规范大小写字段回到原codec。事务内重复key不能使用Badger pendingWrites的readTs冒充原版本；重复确认不重复扣pending。普通配置/target/API/卷格式不变，无需转有界模式或新增开关。自定义业务codec仍用于首次读取及回退，不能依赖技术确认重复触发业务codec副作用。实测后台分配下降，但Save P99有差轮，不能承诺SQL、Go调度或消费方端到端时延改善，详见[验收及升级](../../codex/archive/PLAIN_WRITE_BEHIND_CONFIRMATION_2026-11-16.md)。
 
 ### 独立组确认控制区与FIFO量子
 
-显式IndependentGroups的结果不持syncExecMu等待原FIFO或本地确认，已确认worker以既有执行器短内存互斥归还组/ID，不再次排入选批控制锁。原storageMu、事务CAS/指纹/attempt/BatchID及持久前序仍保护实际写集；不是删锁换并发。ReliableWriteStore只合并原FIFO中相邻、同store、已返回target的确认命令，仍最多8项/约1MiB、TooBig拆块，不跨前台保存/元数据屏障，不新增队列或收集窗口。原target/SQL/失败handler及提交后计数/hook不进入唯一提交worker；实际提交才算进展，入队后取消在实际事务内复核。直接PrefixedBadgerDB无facade时不新增提交器，普通/旧有界入口及卷格式不变。无需新配置，不能把组件合批收益当消费方13秒等待或固定P99已解决，见[真实验收](../../codex/WRITE_BEHIND_CONFIRMATION_CONVOY_2026-11-16.md)。
+显式IndependentGroups的结果不持syncExecMu等待原FIFO或本地确认，已确认worker以既有执行器短内存互斥归还组/ID，不再次排入选批控制锁。原storageMu、事务CAS/指纹/attempt/BatchID及持久前序仍保护实际写集；不是删锁换并发。ReliableWriteStore只合并原FIFO中相邻、同store、已返回target的确认命令，仍最多8项/约1MiB、TooBig拆块，不跨前台保存/元数据屏障，不新增队列或收集窗口。原target/SQL/失败handler及提交后计数/hook不进入唯一提交worker；实际提交才算进展，入队后取消在实际事务内复核。直接PrefixedBadgerDB无facade时不新增提交器，普通/旧有界入口及卷格式不变。无需新配置，不能把组件合批收益当消费方13秒等待或固定P99已解决，见[真实验收](../../codex/archive/WRITE_BEHIND_CONFIRMATION_CONVOY_2026-11-16.md)。

@@ -8,7 +8,7 @@
 
 **技术栈：** Go、现有 Redis/etcd 客户端、现有 Snowflake、ServiceContext、MembershipManager、ServiceResolver；Consul 保留 legacy 兼容路径；真实多进程示例 06/07。
 
-**状态：** 核心分支实现与本轮隔离回归完成；2026-10-18 计划复审修订为 v3，源码基线 HEAD `09f8ae3`。原始待办保留为历史计划，实际完成、未运行场景和现有 CI 缺口以 [实现审计报告](../../codex/STABLE_INSTANCE_IDENTITY_AUDIT_2026-10-18.md) 为准；没有宣称生产迁移、真实积压恢复或所有外部后端均已验收。
+**状态：** 核心分支实现与本轮隔离回归完成；2026-10-18 计划复审修订为 v3，源码基线 HEAD `09f8ae3`。原始待办保留为历史计划，实际完成、未运行场景和现有 CI 缺口以 [实现审计报告](../../codex/archive/STABLE_INSTANCE_IDENTITY_AUDIT_2026-10-18.md) 为准；没有宣称生产迁移、真实积压恢复或所有外部后端均已验收。
 
 ---
 

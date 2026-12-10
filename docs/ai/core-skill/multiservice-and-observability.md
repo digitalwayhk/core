@@ -32,7 +32,7 @@ Redis 的 legacy `AutoMachineID` 启动先在原编号槽位占号并续租。�
 - 业务服务只用 `sc.SubscribeEvent(event.Subscription{Subject, EventType, Reliable, Handler})` 订阅内部事件，不直接注册 `SubscribeControl` 和 `SubscribeExternalControl` 两套订阅。`Subject` 决定外部通道，`EventType` 是可选过滤条件；`EventType` 为空表示订阅该 Subject 下全部事件类型。`Reliable=true` 时 Handler 返回 error 会阻止当前逻辑服务消费组 ACK。
 - v1.6.0起，派生投影等可靠handler若不应进入本服务Outbox的同步外发路径，可显式使用 `Subscription{Reliable:true, BrokerOnly:true, Subject:..., Handler:...}`。只通过原 `ServiceContext.SubscribeEvent` 注册，不能另写worker或两套订阅。零值false保持旧本地及外部交付；true仅在可靠MQ入站执行，包括Source就是本服务的事件，不能按Source跳过自己。
 - `BrokerOnly`要求可靠订阅、非空且无首尾空白的Subject、逻辑消费组，以及明确实现 `BrokerOnlyReliableExternalSubscriber` 的外部适配器。正式MQBridge核对同一Stream、可靠Provider及健康连接；注册失败须在Initialize传播，禁止MQ off/未接好时静默回退。同subject/group仍复用一个Broker订阅；全部匹配可靠handler成功才ACK。新模式在Broadcast与逻辑组混用时按入站组隔离；SharedKeys/Prefetch/KeyConcurrency、Broadcast与共享互斥等原约束继续生效。
-- 仅Broker模式只解除被选中handler在发布阶段的同步依赖：Outbox可在Broker按既有合同接受后确认，不等待该投影完成；其他默认控制/观察handler仍可能同步等待，Outbox跨批lane屏障未改变。消费事务/幂等、原有限重试/DLQ或应用暂停/接管策略都不由该布尔项替代；未声明有限生命周期的旧MQ消费者不会因此自动有界。取消后迟到成功不ACK，关闭等待实际handler退出；不能把租约到期或Close超时视作旧业务已停止。原ID/ShardKey/幂等及at-least-once保持，发布确认与消费ACK不同。示例10与[接入验收](../../codex/EVENT_BROKER_ONLY_DELIVERY_2026-10-26.md)提供正式用法和边界。
+- 仅Broker模式只解除被选中handler在发布阶段的同步依赖：Outbox可在Broker按既有合同接受后确认，不等待该投影完成；其他默认控制/观察handler仍可能同步等待，Outbox跨批lane屏障未改变。消费事务/幂等、原有限重试/DLQ或应用暂停/接管策略都不由该布尔项替代；未声明有限生命周期的旧MQ消费者不会因此自动有界。取消后迟到成功不ACK，关闭等待实际handler退出；不能把租约到期或Close超时视作旧业务已停止。原ID/ShardKey/幂等及at-least-once保持，发布确认与消费ACK不同。示例10与[接入验收](../../codex/archive/EVENT_BROKER_ONLY_DELIVERY_2026-10-26.md)提供正式用法和边界。
 - 低频、幂等的副本收敛控制事件（例如市场准备/激活）可显式设置 `Reliable:true, Broadcast:true`，每个稳定服务端点使用独立 consumer group 各消费一次。该选项不得用于价格、成交、结算等高频数据面；数据面仍使用逻辑服务共享组或按 key 分区。
 - 控制事件的 Handler 返回 error，成功后才 ACK；失败留 pending 并允许同组 reclaim。多个服务订阅同一 Subject 时按逻辑服务消费组独立 ACK；同一服务内多个可靠 Handler 全成功才 ACK。
 - 生产写路径必须同事务保存业务事实和持久投递意图（独立 Outbox 或经确认的等价业务记录）；消费方的 Inbox 或等价幂等事实必须与对应业务更新同事务提交，成功后才 ACK。具体存储方式先按下节与使用者确认；发布方的 MQ 发布确认不表示消费者处理完成。
@@ -93,7 +93,7 @@ v1.11.2 修复持续健康满批使失败 key 永远留在单次 drain 屏障的
 
 `NotifyOutbox` 保留提前唤醒用途，但同一窗口最多提前恢复一次失败重试资格，后续通知不能无限清除屏障；永久失败按窗口保留原件，不忙重试、不自动丢弃。屏障集合在取批前达到两批 key 数时背压；每批不超过 BatchSize 时，峰值至多 `3*BatchSize-1` 个 key。该预算限制条数，不限制应用字符串长度；达到预算可暂停健康扫描至下次资格恢复，不能承诺任意多失败 key 下的全局公平。
 
-可选 `OutboxStoreSkipBlocked` 仍须过滤后 earliest-first；没有此能力且失败前缀填满查询窗口，后方健康 key 仍可能不可见。此修复不增加分页、持久重试表或独立 worker，不改 `runKeyedLanes` 的同批等待，不保证多个 publisher 的全局顺序。内存退避在重启后重新开始；原持久消息/ID/组/游标/ACK/幂等合同保持。发布或确认失败均保留原件，批量确认结果未知仍可能重复投递。见[实际验证和升级边界](../../codex/OUTBOX_RETRY_FAIRNESS_2026-11-12.md)。
+可选 `OutboxStoreSkipBlocked` 仍须过滤后 earliest-first；没有此能力且失败前缀填满查询窗口，后方健康 key 仍可能不可见。此修复不增加分页、持久重试表或独立 worker，不改 `runKeyedLanes` 的同批等待，不保证多个 publisher 的全局顺序。内存退避在重启后重新开始；原持久消息/ID/组/游标/ACK/幂等合同保持。发布或确认失败均保留原件，批量确认结果未知仍可能重复投递。见[实际验证和升级边界](../../codex/archive/OUTBOX_RETRY_FAIRNESS_2026-11-12.md)。
 
 ### Outbox 批量确认边界
 
@@ -136,7 +136,7 @@ private WebSocket 路由至少需要以下职责：
 
 跨节点模式要求 ClusterProvider 和 CrossNodeNoticeBroker 已由 ServiceContext 启动。forwarder 按服务名隔离；通知节点必须合并本地订阅 hash 与 `ICrossNodeSubscriptionIndex` 提供的对等节点订阅 hash，不能因本节点没有同 hash 订阅而丢弃远端用户通知。IPv6 地址通过 `net.JoinHostPort`；非 2xx 转发视为错误。
 
-普通 Public/Private WS 不需要 `IWebSocketOwnedReference`；该接口只声明持续归属引用。同一部署可共存两种路由。普通跨节点WS继续注册正式 `manage.SyncSubscription`、`manage.ForwardNotice` 到 `sc.Router.AddServerRouters(...)`，由原订阅摘要维护对等索引、原notice处理器投递；不能把普通路由改成伪归属接口来绕过框架错误。两个精确路径只接受同逻辑服务、可信mTLS且SAN与SourceService一致的调用；摘要NodeID须属于该服务。普通路由通过这些检查后交回原分发，归属路由继续内建分支。用户/管理Token、HTTP头、自报服务名均不能替代内部身份；HTTP中继请求返回403。未注册普通中继时明确失败，不伪造成功。同服务mTLS不授予其他ServerManage权限；内部gRPC入站仅为这两个精确中继提供例外，管理访问仍走原HTTP认证域。详见[v1.4.7升级和验收](../../codex/RELEASE_V1_4_7_2026-10-22.md)。
+普通 Public/Private WS 不需要 `IWebSocketOwnedReference`；该接口只声明持续归属引用。同一部署可共存两种路由。普通跨节点WS继续注册正式 `manage.SyncSubscription`、`manage.ForwardNotice` 到 `sc.Router.AddServerRouters(...)`，由原订阅摘要维护对等索引、原notice处理器投递；不能把普通路由改成伪归属接口来绕过框架错误。两个精确路径只接受同逻辑服务、可信mTLS且SAN与SourceService一致的调用；摘要NodeID须属于该服务。普通路由通过这些检查后交回原分发，归属路由继续内建分支。用户/管理Token、HTTP头、自报服务名均不能替代内部身份；HTTP中继请求返回403。未注册普通中继时明确失败，不伪造成功。同服务mTLS不授予其他ServerManage权限；内部gRPC入站仅为这两个精确中继提供例外，管理访问仍走原HTTP认证域。详见[v1.4.7升级和验收](../../codex/archive/RELEASE_V1_4_7_2026-10-22.md)。
 
 worker 生命周期由通知系统持有；队列满、filter timeout、panic 和 shutdown timeout 是 error，worker 启停是 debug。不得记录消息体。
 
@@ -171,7 +171,7 @@ worker 生命周期由通知系统持有；队列满、filter timeout、panic �
 
 Ownership Runtime的既有4个gauge和11个counter通过原`core_component_gauge`/`core_component_counter`导出，固定名称是`name`标签值。v1.14.1补齐白名单遗漏的`ownership_directory_keys`及directory_errors、renew_failures、execution_revoked、observation_revoked、stalled_revoked、activation_failures、restore_failures、restore_seconds这8个`ownership_*_total` counter；固定Keys在运行时启动时按实际Keys长度初始化directory_keys，动态模式仍沿原分页更新；没有增加业务key/UserID标签或放行动态名称。
 
-`directory_keys`源于单Runtime所见目录量，ServiceContext沿原链汇总本实例多个scope；多个副本可能看见同一目录，不能相加当全局唯一key数。active/ready/inflight是原本地持有/执行口径；counter随进程生命周期累计，restore_seconds是恢复回调累计秒（包含失败调用），不是P99或单次恢复SLO。已注册Provider的真实0可以导出；未注册/不可用无样本仍是缺失，不能补0。无需新配置、消息/SQL/卷迁移；升级相关采集进程即可获得新增样本，旧版缺样本保持null/正确state。详见[实际RED/GREEN及边界](../../codex/OWNERSHIP_METRICS_EXPORT_GAP_2026-11-17.md)。
+`directory_keys`源于单Runtime所见目录量，ServiceContext沿原链汇总本实例多个scope；多个副本可能看见同一目录，不能相加当全局唯一key数。active/ready/inflight是原本地持有/执行口径；counter随进程生命周期累计，restore_seconds是恢复回调累计秒（包含失败调用），不是P99或单次恢复SLO。已注册Provider的真实0可以导出；未注册/不可用无样本仍是缺失，不能补0。无需新配置、消息/SQL/卷迁移；升级相关采集进程即可获得新增样本，旧版缺样本保持null/正确state。详见[实际RED/GREEN及边界](../../codex/archive/OWNERSHIP_METRICS_EXPORT_GAP_2026-11-17.md)。
 
 ## Cluster、Transport、MQ 与事件
 
@@ -194,13 +194,13 @@ Ownership Runtime的既有4个gauge和11个counter通过原`core_component_gauge
 - Redis publish 只声明 `broker-accepted`；要求落盘确认的应用必须选择提供 `broker-persisted` 的 Provider。Redis 回收只允许 fenced Lua 校验后的有界 `XDEL`；NATS 使用全部 durable `AckFloor`、KV 前沿和有界 purge。禁止应用自行 `MAXLEN`、TTL、单组 ACK 后删除、删离线组或重置游标。
 - 策略先以 `observe` 上线核对 pending/lag/oldest/容量，再通过重启切换 `enforce`。Provider capability 不满足、既有组 enrollment 未知、自动淘汰策略不安全、必需组缺失或前沿回退时必须 fail closed。
 - 内置 Redis/NATS 生命周期 worker 在完整 Inspect 前竞争跨周期 subject 租约；standby 只刷新轻量容量，不重复扫描全部组。`TimeBudget` 仍是整轮上限（观测最多 70%，回收使用独立 context），启动和周期有界抖动。不得通过延长业务 policy、清数据、改 observe 或忽略 deadline 掩盖 worker 故障；v1.1.1 的 fingerprint/metadata 原地兼容，混跑旧版期间不保证命令去重收益。诊断同时查看 `reclaim_fail_total` 和固定 `deadline|owner_lost|policy_fence|provider` 原因指标，不能只看某一实例；完整 pending/lag 未采集或过期不得冒充零。详见生命周期指南的多实例 worker 章节。
-- v1.11.3 引入 owner 完整检查超时的容量补读，v1.12.1 进一步覆盖 acquire/standby 可恢复超时；仅在原整轮尚有余量时，内置 worker 补一次现有轻量容量读取；完整错误仍返回/计数，不执行回收，不刷新完整前沿/pending/lag。沿原 runCtx 余量，不另开一份预算，不延长 2×Interval 新鲜度。补读失败/缺证据仍 unknown，真实硬限仍 Backpressure；policy/元数据/owner/fence/取消的语义错误不能被同时到期的 deadline 覆盖后降级。legacy 自定义 Provider 不增加读取。详见[修复和安全边界](../../codex/LIFECYCLE_OWNER_CAPACITY_REFRESH_2026-11-13.md)。
+- v1.11.3 引入 owner 完整检查超时的容量补读，v1.12.1 进一步覆盖 acquire/standby 可恢复超时；仅在原整轮尚有余量时，内置 worker 补一次现有轻量容量读取；完整错误仍返回/计数，不执行回收，不刷新完整前沿/pending/lag。沿原 runCtx 余量，不另开一份预算，不延长 2×Interval 新鲜度。补读失败/缺证据仍 unknown，真实硬限仍 Backpressure；policy/元数据/owner/fence/取消的语义错误不能被同时到期的 deadline 覆盖后降级。legacy 自定义 Provider 不增加读取。详见[修复和安全边界](../../codex/archive/LIFECYCLE_OWNER_CAPACITY_REFRESH_2026-11-13.md)。
 - 容量拒绝通过固定 `publish_rejected_reason_{not_observed|stale|state|messages_missing|bytes_missing|hard_reached}_total` 与 `capacity_refresh_{attempt|success|fail}_total` 观测；Prom不加动态Subject/业务ID标签。逐Subject的 `mq_lifecycle_publish_blocked` 只在状态变化且距上次至少一个既有Interval时记录，包含实际full/capacity来源、已知年龄、上轮角色与full/light固定错误类别；未采集年龄不补0。诊断字段固定保存在已登记entry，不能每次拒绝再访问Redis。
 
 - 有序可靠投递为加性契约：`mq.PublishOptions.OrderingKey`、`OrderedReliableMQProvider`、`MQManager.RequireOrderedReliable`、EventBridge透传与 Outbox earliest-first / 可选 `OutboxStoreSkipBlocked`、可选 `OutboxBatchMarker` 等以 `docs/codex/API_COMPATIBILITY_SURFACE.md` 与当前测试为准；未声明 requirement 时零值兼容。分键并发另需 `KeyedReliableMQProvider` 能力和 `VerifyKeyedReliableConcurrency`；Redis仍只有一个 active owner，只在 owner 内并行不同 key。同 key 仍串行 Publish；批量确认只作用于已发布前缀。
 - Runtime 低基数指标公开 Outbox 的配置并发/实际峰值/active lanes/blocked keys/batch，以及 MQ可靠订阅的配置并发/handler in-flight/active/blocked/pending keys；缺少 provider指标时状态为 `not_collected`，禁止伪造零值。
 - Redis 显式 `KeyConcurrency>1` 使用 owner 会话级固定 worker，读取窗口不再等待整批 handler。每 key 只准入最早未完成消息；成功或复核已 ACK 后回扫 PEL，失败仅阻断本 key。`Count` 默认 `KeyConcurrency*4`、有效下限为并发度，同时限制分页和本 owner 新预取的 PEL；还受生命周期 `MaxAckPending` 限制。满预算时背压新读取，不能承诺穿过任意数量热 key 消息找到后方 key；接管超限旧 PEL 时只分页恢复，不清空或重置消费组。`pending_keys` 是本地跟踪 key 数，`prefetched_messages` 是组 PEL 消息数，两者不等价。
-- Redis 可靠订阅的 ACK 由 provider 在 handler 成功后执行，handler 不得调用 `Message.Ack` 提前确认。分 key 超时/取消后仍等待原 handler 实际退出，再结束会话或重试；Go 不能强杀不合作的 handler，它会占住有限 worker 并延迟 `Close`，业务 I/O 仍须有界。不要增加 goroutine 绕过失败屏障。发布/读取/调度/handler 的 OTel span 通过 Redis message ID 关联，该 ID 只作 span 属性，不作指标标签；PEL/reclaim 与新读取分开标记，接管前首次读取未知不得补造时钟。当前修复的命令、观测口径、背压和升级边界见[验收记录](../../codex/REDIS_RELIABLE_CROSS_WINDOW_FIX_2026-10-20.md)。
+- Redis 可靠订阅的 ACK 由 provider 在 handler 成功后执行，handler 不得调用 `Message.Ack` 提前确认。分 key 超时/取消后仍等待原 handler 实际退出，再结束会话或重试；Go 不能强杀不合作的 handler，它会占住有限 worker 并延迟 `Close`，业务 I/O 仍须有界。不要增加 goroutine 绕过失败屏障。发布/读取/调度/handler 的 OTel span 通过 Redis message ID 关联，该 ID 只作 span 属性，不作指标标签；PEL/reclaim 与新读取分开标记，接管前首次读取未知不得补造时钟。当前修复的命令、观测口径、背压和升级边界见[验收记录](../../codex/archive/REDIS_RELIABLE_CROSS_WINDOW_FIX_2026-10-20.md)。
 - JetStream 可靠数据库写路径先阅读 `docs/codex/NATS_JETSTREAM_WRITE_PATH_GUIDE.md`；当前 Provider 已支持 lifecycle manifest、有界重试、DLQ、`MaxAckPending` 和安全前沿，但业务数据库幂等、事务 Outbox、容量值和 Broker 生产拓扑仍由应用负责。
 - Kafka/RabbitMQ/RocketMQ：无内建 Provider；应用可在 `MQProvider` 后注册自定义 `ProviderFactory`。
 
@@ -212,7 +212,7 @@ Redis Provider 将阻塞 XREADGROUP 与命令分为两个有限连接池；旧�
 
 按普通订阅和串行可靠订阅的潜在阻塞并发选择B；超过B只在读池背压，不再占尽续租/ACK/发布的命令连接。keyed无BLOCK调度仍使用命令池；C也可能因真实命令负载排队，8/16不是所有项目的最优配置。用固定command/blocking角色的pool limit/total/idle/in_use、wait_total/wait_seconds_total/timeouts_total及redis_blocking_subscriptions核对。后者是含standby的登记数，不是实际blocked数；未采集不能填0。go-redis9.21等待统计只含等待成功取连接路径，不能冒充全部取消等待。
 
-取消删除登记，但不承诺立即打断已发网络读；Close先关闭读池打断I/O、等待真实handler退出、再关命令池。Close终态且幂等，重启新建Provider；不合作handler仍可能延迟关闭。禁止通过提前ACK、延长PoolTimeout、调整GOMAXPROCS、扩大主题容量或清pending掩盖资源饥饿。具体预算、指标口径及真实RED/GREEN见[连接池专项](../../codex/REDIS_STREAM_POOL_ISOLATION_2026-10-20.md)。不改变owner、业务幂等与生命周期契约。
+取消删除登记，但不承诺立即打断已发网络读；Close先关闭读池打断I/O、等待真实handler退出、再关命令池。Close终态且幂等，重启新建Provider；不合作handler仍可能延迟关闭。禁止通过提前ACK、延长PoolTimeout、调整GOMAXPROCS、扩大主题容量或清pending掩盖资源饥饿。具体预算、指标口径及真实RED/GREEN见[连接池专项](../../codex/archive/REDIS_STREAM_POOL_ISOLATION_2026-10-20.md)。不改变owner、业务幂等与生命周期契约。
 
 ## 日志与错误
 
@@ -234,8 +234,8 @@ Redis Provider 将阻塞 XREADGROUP 与命令分为两个有限连接池；旧�
 - 启用前停旧订阅，确认实际 handler 结束、旧 owner 租约释放；恢复原 PEL，不删历史/组/游标。Shared 模式与有效 W 冻结，在线 Provider 切换、调预算、Shared→legacy 原地回退未提供。旧版本不能直接混跑共享组，不能删除标记绕过。
 - 预算满可能阻塞后方未读取的独立 key，尤其窗口全是失败热点消息；只承诺可调度独立 key 不受整批完成屏障，不承诺无限越过热点。有限 N/W 与容量预算都要按应用选择。
 - 第10例不含数据库模型，只演示 Broker 调度与有界本地进度，不建立空壳 EnsureStorage；它的直接 Broker 接收接口不承诺业务数据库原子提交。持久业务仍按前述 Outbox/Inbox 业务确认执行，不能复制演示进度当生产幂等。
-- 验收必须真实 Broker + 两个独立 PID，包含加入/退出/硬杀/重启、旧 owner 迟到 ACK、网络中断、旧 pending 与新消息顺序及有限预取。双连接 helper 不能替代跨进程证据；明确 NOT_RUN。见[完整边界与命令](../../codex/SHARED_KEY_RELIABLE_CONSUMPTION_2026-10-20.md)。
-- capacity reached 是 retained 数/字节的独立安全背压；不要因某个组 pending=0 就清数据/提阈值/改 observe。先关联冻结 manifest、全部组 lag/pending、保留期、快照新鲜度与回收进度，见[独立调查](../../codex/MQ_LIFECYCLE_CAPACITY_DIAGNOSIS_2026-10-20.md)。
+- 验收必须真实 Broker + 两个独立 PID，包含加入/退出/硬杀/重启、旧 owner 迟到 ACK、网络中断、旧 pending 与新消息顺序及有限预取。双连接 helper 不能替代跨进程证据；明确 NOT_RUN。见[完整边界与命令](../../codex/archive/SHARED_KEY_RELIABLE_CONSUMPTION_2026-10-20.md)。
+- capacity reached 是 retained 数/字节的独立安全背压；不要因某个组 pending=0 就清数据/提阈值/改 observe。先关联冻结 manifest、全部组 lag/pending、保留期、快照新鲜度与回收进度，见[独立调查](../../codex/archive/MQ_LIFECYCLE_CAPACITY_DIAGNOSIS_2026-10-20.md)。
 
 ## v1.4.6跨主题持续归属
 
@@ -250,9 +250,9 @@ SharedKeys执行租约不代表跨主题持续归属。需要同scope/key长期�
 
 普通 `Reliable + SharedKeys` 保存有限ID→ordering key提示，总量不超过原有效window。头完成后仅移除该头提示，保留仍在原PEL等待的尾ID；每页仍由原XPENDING返回完整身份并清除消失提示，游标按原页末推进。只有即将准入的最早项重取原Stream正文；提示不保存payload、不替代fenced XCLAIM/ACK、失败/未知屏障或真实回调退出。ordering key超过4096字节不缓存提示，沿原读取路径处理，不拒绝合法长键。已知尾项的缺正文检查在重新准入时执行，不承诺前序挂起期间即时发现；缺失仍报错并保留PEL，同key后项不能越过。重启无提示，从原消息恢复；Shared预取和生命周期预算不变，不承诺XRANGE成本归零。
 
-内置生命周期worker在取得轮次、standby轻量读取或owner完整检查发生可恢复超时后，均可用**同一原runCtx剩余时间**补一次现有轻量容量读取；无余量/取消/语义/fence错误不补。完整错误仍返回计数，不回收、不刷新完整组前沿，缺证据/真实硬限仍拒绝，不延长2×Interval新鲜度。升级需要分角色：发生拒绝的producer升级才能修复本地capacity controller，普通SharedKeys consumer升级才有正文复用；两者不互相替代，混跑未升级副本仍有旧成本。无新配置、W/策略fingerprint、组/PEL/游标、scope/SQL fence或卷迁移，不准删/改标记或清数据。详见[本轮验证与升级](../../codex/REDIS_PENDING_CAPACITY_BUDGET_2026-11-14.md)。
+内置生命周期worker在取得轮次、standby轻量读取或owner完整检查发生可恢复超时后，均可用**同一原runCtx剩余时间**补一次现有轻量容量读取；无余量/取消/语义/fence错误不补。完整错误仍返回计数，不回收、不刷新完整组前沿，缺证据/真实硬限仍拒绝，不延长2×Interval新鲜度。升级需要分角色：发生拒绝的producer升级才能修复本地capacity controller，普通SharedKeys consumer升级才有正文复用；两者不互相替代，混跑未升级副本仍有旧成本。无新配置、W/策略fingerprint、组/PEL/游标、scope/SQL fence或卷迁移，不准删/改标记或清数据。详见[本轮验证与升级](../../codex/archive/REDIS_PENDING_CAPACITY_BUDGET_2026-11-14.md)。
 
-普通SharedKeys在原PEL页内先筛选各key最早可准入候选，再用成熟go-redis pipeline一次取回该页的已知候选正文；条数仍受原W限制，逐项核对原ID和ordering key。命令/正文行数不因此归零，减少的是串行网络往返；任一错误/取消/身份冲突不准入该页，不以提示ACK。原50ms竞争/失败重试、结果唤醒、fence/成功ACK与Owned单项reader不变。多实例同key间隙还包括ACK/释放、PEL/重试和真实网络，不能见常量就删退避，也不能把受控代理改善当现场全部延迟根因。见[真实RED、三进程及边界](../../codex/REDIS_SHARED_KEY_SUCCESSOR_GAP_2026-11-17.md)。
+普通SharedKeys在原PEL页内先筛选各key最早可准入候选，再用成熟go-redis pipeline一次取回该页的已知候选正文；条数仍受原W限制，逐项核对原ID和ordering key。命令/正文行数不因此归零，减少的是串行网络往返；任一错误/取消/身份冲突不准入该页，不以提示ACK。原50ms竞争/失败重试、结果唤醒、fence/成功ACK与Owned单项reader不变。多实例同key间隙还包括ACK/释放、PEL/重试和真实网络，不能见常量就删退避，也不能把受控代理改善当现场全部延迟根因。见[真实RED、三进程及边界](../../codex/archive/REDIS_SHARED_KEY_SUCCESSOR_GAP_2026-11-17.md)。
 
 Owned专用reader使用独立的有限PEL身份分类提示，不复用普通task调度；正文仍在实际准入时从原Stream取回。Observe与Step均保留原PEL/目录/W-U/未读核验，scope恢复、SQL fence及ACK不以提示为准。具体字节预算与原件缺失边界见[持续归属](scoped-ownership.md#原pel分类提示)。`reclaim_read`是实际取回正文行数，纯Observe不全部计入；不是唯一消息数、handler调用数或业务重投数。
 
@@ -261,6 +261,6 @@ Owned专用reader使用独立的有限PEL身份分类提示，不复用普通tas
 
 ## 原SharedKeys组显式同键批量
 
-经 `sc.SubscribeSharedKeyBatchEvent(event.SharedKeyBatchSubscription{Subject:..., EventType:..., MaxBatch:4, KeyConcurrency:N, Prefetch:W, Handler:...})` 启用；隐含可靠/仅Broker/SharedKeys。已有1条立即执行，最多64且不扩大原W/N。应用一次原事务处理收到的连续前缀及原EventID幂等，成功才允许全部原ID fenced ACK；批边界可变化，不新造幂等身份。原单条零值保持，不转Owned或改组。Redis显式支持，NATS/缺能力明确拒绝；同进程同subject禁止混用单条/批量或不同预算，多类型共用实际订阅。首版拒绝 `Retry.MaxDeliveries>0` 自动DLQ，不能为接入静默改原策略；原单条有限重试保持。超W旧PEL须先沿原接口恢复，满W失败key仍形成容量背压。滚动/回退必须停稳实际回调、保留原标记/组/消息/游标；租约不能强杀旧SQL，原幂等必需。观测按批次调用及消息数分列。详见[正式接入与证据](../../codex/SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)。
+经 `sc.SubscribeSharedKeyBatchEvent(event.SharedKeyBatchSubscription{Subject:..., EventType:..., MaxBatch:4, KeyConcurrency:N, Prefetch:W, Handler:...})` 启用；隐含可靠/仅Broker/SharedKeys。已有1条立即执行，最多64且不扩大原W/N。应用一次原事务处理收到的连续前缀及原EventID幂等，成功才允许全部原ID fenced ACK；批边界可变化，不新造幂等身份。原单条零值保持，不转Owned或改组。Redis显式支持，NATS/缺能力明确拒绝；同进程同subject禁止混用单条/批量或不同预算，多类型共用实际订阅。首版拒绝 `Retry.MaxDeliveries>0` 自动DLQ，不能为接入静默改原策略；原单条有限重试保持。超W旧PEL须先沿原接口恢复，满W失败key仍形成容量背压。滚动/回退必须停稳实际回调、保留原标记/组/消息/游标；租约不能强杀旧SQL，原幂等必需。观测按批次调用及消息数分列。详见[正式接入与证据](../../codex/archive/SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)。
 
 批量MaxBatch仅为上界：连续同类型且唯一匹配handler可合并；类型切换分段，重叠handler或原Stream控制处理器参与时沿原事件顺序逐条执行，避免跨类型或处理器副作用越序。原Provider批的全部分段真实成功才ACK；已提交分段重投仍依原EventID幂等。

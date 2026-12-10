@@ -1,6 +1,6 @@
 # 跨主题持续归属（v1.4.6）
 
-本分片是持续归属的权威接入规范；实现、测试和公开兼容面优先。完整迁移与证据见 [运行指南](../../codex/SCOPED_EVENT_OWNERSHIP_GUIDE.md)、[发布验收](../../codex/RELEASE_V1_4_6_2026-10-21.md)和[示例11](../../../examples/11-scoped-event-ownership/README.md)。本能力不自动启用，不改变原 `SubscribeEvent`、`SharedKeys` 或消息生命周期策略。
+本分片是持续归属的权威接入规范；实现、测试和公开兼容面优先。完整迁移与证据见 [运行指南](../../codex/SCOPED_EVENT_OWNERSHIP_GUIDE.md)、[发布验收](../../codex/archive/RELEASE_V1_4_6_2026-10-21.md)和[示例11](../../../examples/11-scoped-event-ownership/README.md)。本能力不自动启用，不改变原 `SubscribeEvent`、`SharedKeys` 或消息生命周期策略。
 
 ## 先区分三种合同
 

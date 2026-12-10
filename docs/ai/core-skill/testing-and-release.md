@@ -8,7 +8,7 @@ MQ 命令计数测试读取 Redis 全局统计，不能与其他包的流量共�
 
 ## 标准集成测试模板
 
-Redis连接池变更必须以独占真实Redis运行CPU1/2、多空闲阻塞主题与活跃主题，受控确认长轮询未退出时renew/check/ACK/publish可取得命令资源；保留旧源码RED，不以加长阈值或mock代替。覆盖serial/keyed、慢handler取消、断连恢复、pending顺序、订阅启停资源、ServiceContext正式链，并运行mq/event/router/config/observability完整普通与race。固定负载对照需同订阅数/总预算/handler，显式CORE_TEST_POOL_MEASURE=1运行TestRedisPoolFixedWorkloadMeasurement；池累计等待不等于单协程等待比例，短窗积压排空不等于稳态吞吐。详见[连接池验收](../../codex/REDIS_STREAM_POOL_ISOLATION_2026-10-20.md)。
+Redis连接池变更必须以独占真实Redis运行CPU1/2、多空闲阻塞主题与活跃主题，受控确认长轮询未退出时renew/check/ACK/publish可取得命令资源；保留旧源码RED，不以加长阈值或mock代替。覆盖serial/keyed、慢handler取消、断连恢复、pending顺序、订阅启停资源、ServiceContext正式链，并运行mq/event/router/config/observability完整普通与race。固定负载对照需同订阅数/总预算/handler，显式CORE_TEST_POOL_MEASURE=1运行TestRedisPoolFixedWorkloadMeasurement；池累计等待不等于单协程等待比例，短窗积压排空不等于稳态吞吐。详见[连接池验收](../../codex/archive/REDIS_STREAM_POOL_ISOLATION_2026-10-20.md)。
 
 集成测试是平台服务的标准能力，不是可选示例。为新服务创建集成测试时，必须优先复用以下两层模板。
 
@@ -204,11 +204,11 @@ go get github.com/digitalwayhk/core@<commit>
 
 ## 跨实例可靠消费验收
 
-`VerifyKeyedReliableConcurrency` 仅验证单订阅内的 key 并发；`VerifySharedKeyReliableDistribution` 验证两个连接，也不能替代独立进程。涉及 SharedKeys 时必须以独占 Redis 串行执行 mq/event 普通与 race、真实独立进程故障测试，以及 `examples/integration/10-reliable-multi-instance` 的三服务 HTTP 验收。原生默认租约崩溃恢复需显式 `CORE_TEST_SHARED_FULL_LEASE=1`，不能将加速 TTL 的网络故障注入当作原生接管时延。保留原 RED、夹具失败和最终源码哈希，未配置 NATS/MySQL/etcd 或生产迁移登记 NOT_RUN。详见[共享消费验收](../../codex/SHARED_KEY_RELIABLE_CONSUMPTION_2026-10-20.md)。
+`VerifyKeyedReliableConcurrency` 仅验证单订阅内的 key 并发；`VerifySharedKeyReliableDistribution` 验证两个连接，也不能替代独立进程。涉及 SharedKeys 时必须以独占 Redis 串行执行 mq/event 普通与 race、真实独立进程故障测试，以及 `examples/integration/10-reliable-multi-instance` 的三服务 HTTP 验收。原生默认租约崩溃恢复需显式 `CORE_TEST_SHARED_FULL_LEASE=1`，不能将加速 TTL 的网络故障注入当作原生接管时延。保留原 RED、夹具失败和最终源码哈希，未配置 NATS/MySQL/etcd 或生产迁移登记 NOT_RUN。详见[共享消费验收](../../codex/archive/SHARED_KEY_RELIABLE_CONSUMPTION_2026-10-20.md)。
 
 ## 持续归属验证
 
-参照 [示例11](../../../examples/11-scoped-event-ownership/README.md) 与 [v1.4.6验收](../../codex/RELEASE_V1_4_6_2026-10-21.md)。必须独立PID、真实Broker/SQL/WS，区分原生租约、加速注入和NOT_RUN；ACK成功、SQL持久化、Gateway引用确认及消费方UAT分别取证，不以静态能力声明替代。
+参照 [示例11](../../../examples/11-scoped-event-ownership/README.md) 与 [v1.4.6验收](../../codex/archive/RELEASE_V1_4_6_2026-10-21.md)。必须独立PID、真实Broker/SQL/WS，区分原生租约、加速注入和NOT_RUN；ACK成功、SQL持久化、Gateway引用确认及消费方UAT分别取证，不以静态能力声明替代。
 
 ## 普通与归属WS共存回归（v1.4.7）
 
@@ -241,24 +241,24 @@ go get github.com/digitalwayhk/core@<commit>
 须用真实可靠store确认默认终态不存完整Item、多轮成功及覆盖后的记录/批次/无用映射可最终回收；保留未解决版本、原hook及部分失败批次的准确集合。以精确旧正式源码独立进程建卷，在导入和回收真实提交断点SIGKILL，再由新进程重开原目录；旧二进制绑定必须拒绝新格式。禁止同进程重建对象冒充旧卷/进程恢复。普通/race、04/07、发布门禁分别取证。性能同条件测Save分位数、排空、分类逻辑/物理占用；没有观测的I/O/限流/fsync写null/NOT_RUN，逻辑回收不等于物理文件已缩小或消费方容量通过。
 
 
-空组迁移回归须覆盖同一非空应用Group的终态跨多个8条块：无标记与首块清标记用现有observer证明免除后续Seek；有标记+活跃/暂停/未知仍保留组及原件。真实事务验证删除后重加、快照缺失后并发新增标记的ErrConflict、读取错误、rollback/TooBig与检查点重开。v1.9.0精确源码进程建卷、候选在提交后SIGKILL、新PID续进度，再由v1.9.0新PID验证同代格式兼容。旧于v1.9.0的格式拒绝测试不能删除。性能使用固定可靠配置和真实组内删除/MVCC历史，准备期与迁移计时分离，Seek次数、CPU累计与墙钟分开；禁止把组件结果当现场两百万记录时限。详见[专项记录](../../codex/WRITE_BEHIND_EMPTY_GROUP_MIGRATION_2026-11-03.md)。
+空组迁移回归须覆盖同一非空应用Group的终态跨多个8条块：无标记与首块清标记用现有observer证明免除后续Seek；有标记+活跃/暂停/未知仍保留组及原件。真实事务验证删除后重加、快照缺失后并发新增标记的ErrConflict、读取错误、rollback/TooBig与检查点重开。v1.9.0精确源码进程建卷、候选在提交后SIGKILL、新PID续进度，再由v1.9.0新PID验证同代格式兼容。旧于v1.9.0的格式拒绝测试不能删除。性能使用固定可靠配置和真实组内删除/MVCC历史，准备期与迁移计时分离，Seek次数、CPU累计与墙钟分开；禁止把组件结果当现场两百万记录时限。详见[专项记录](../../codex/archive/WRITE_BEHIND_EMPTY_GROUP_MIGRATION_2026-11-03.md)。
 
 
 ## 同进程延后错误链验收
 
-有界失败模式须以真实 ReliableWriteStore/Badger、32 不同组、2 worker/容量2队列的受控屏障先固定4份原类型/28份说明的RED，再确认手动与自动均32份原链。健康组在屏障期间确认，失败项pending/attempt保持；普通与race分别保留。覆盖同轮旧Unknown与新target错误隔离、每个绑定维度、旧attempt不能证明后次未知、未提交Unknown结果不保留证明、容量溢出失败关闭、处置与Close释放，以及真实硬杀/新PID原目录恢复无原链且不盲重调target。`CauseOverflow`计保留拒绝，不是丢原件；子进程入口SKIP不能替代实际父测试运行证明。旧RED的race无DATA RACE但断言失败必须记FAIL，不能改成PASS。详见[验收记录](../../codex/WRITE_BEHIND_DEFERRED_CAUSE_2026-11-04.md)。
+有界失败模式须以真实 ReliableWriteStore/Badger、32 不同组、2 worker/容量2队列的受控屏障先固定4份原类型/28份说明的RED，再确认手动与自动均32份原链。健康组在屏障期间确认，失败项pending/attempt保持；普通与race分别保留。覆盖同轮旧Unknown与新target错误隔离、每个绑定维度、旧attempt不能证明后次未知、未提交Unknown结果不保留证明、容量溢出失败关闭、处置与Close释放，以及真实硬杀/新PID原目录恢复无原链且不盲重调target。`CauseOverflow`计保留拒绝，不是丢原件；子进程入口SKIP不能替代实际父测试运行证明。旧RED的race无DATA RACE但断言失败必须记FAIL，不能改成PASS。详见[验收记录](../../codex/archive/WRITE_BEHIND_DEFERRED_CAUSE_2026-11-04.md)。
 
 ## 同事务快照优化回归
 
-新wrapper复用必须先用真实ReliableWriteStore/Badger的回读计数取得RED，再逐字对照旧规范JSON/FP/ID；自定义codec、字节不等、omitempty/null/time及同批同key回调快照隔离须覆盖。原件、改组、未知/旧确认、TooBig/回滚与清理/进程恢复不能只靠helper测试。固定最终二进制的多轮/持续对照必须与编译、回归和探索版分开，报告排空/短窗回退和分配未改善，不能只展示降低的P99。普通、race、同代卷双向独立进程验收及具体边界见[专项报告](../../codex/WRITE_BEHIND_TRANSACTION_SNAPSHOT_REUSE_2026-11-11.md)。
+新wrapper复用必须先用真实ReliableWriteStore/Badger的回读计数取得RED，再逐字对照旧规范JSON/FP/ID；自定义codec、字节不等、omitempty/null/time及同批同key回调快照隔离须覆盖。原件、改组、未知/旧确认、TooBig/回滚与清理/进程恢复不能只靠helper测试。固定最终二进制的多轮/持续对照必须与编译、回归和探索版分开，报告排空/短窗回退和分配未改善，不能只展示降低的P99。普通、race、同代卷双向独立进程验收及具体边界见[专项报告](../../codex/archive/WRITE_BEHIND_TRANSACTION_SNAPSHOT_REUSE_2026-11-11.md)。
 
 ## Outbox 持续满批与失败重试验收
 
-先保留旧正式源码通过公开 EventBridge/UseOutbox 的真实 RED：健康生产仍开启且有满批进展，失败前序却不重试；不能先停生产使其变绿。覆盖默认/串行/分 key 并行、SkipBlocked/BatchMarker 有无、发布/确认失败、最小批次、有限屏障预算、Notify 风暴与实际回调退出。真实独占 Redis 用合成 WRONGTYPE 发布故障验证健康消费及故障恢复后原 ID 顺序/PEL；不删除 Stream、pending 或重置游标。event/router/mq 普通与 race 串行执行，另显式原生租约进程恢复；真实 Badger Outbox、SQLite Inbox 的发布后未确认硬杀应由新 PID 重开验证。纯内存故障 RED 不代表真实 Broker 结论，查询窗口饱和/慢回调/容量背压须分别登记，详见[专项验证](../../codex/OUTBOX_RETRY_FAIRNESS_2026-11-12.md)。
+先保留旧正式源码通过公开 EventBridge/UseOutbox 的真实 RED：健康生产仍开启且有满批进展，失败前序却不重试；不能先停生产使其变绿。覆盖默认/串行/分 key 并行、SkipBlocked/BatchMarker 有无、发布/确认失败、最小批次、有限屏障预算、Notify 风暴与实际回调退出。真实独占 Redis 用合成 WRONGTYPE 发布故障验证健康消费及故障恢复后原 ID 顺序/PEL；不删除 Stream、pending 或重置游标。event/router/mq 普通与 race 串行执行，另显式原生租约进程恢复；真实 Badger Outbox、SQLite Inbox 的发布后未确认硬杀应由新 PID 重开验证。纯内存故障 RED 不代表真实 Broker 结论，查询窗口饱和/慢回调/容量背压须分别登记，详见[专项验证](../../codex/archive/OUTBOX_RETRY_FAIRNESS_2026-11-12.md)。
 
 ## owner 容量补读回归
 
-保留旧正式controller与真实Redis的CAPACITY_REFRESH_OWNER_GAP RED：旧完整快照过期、完整Inspect受控耗尽350ms而轻量容量可用时，owner拒绝、standby可实际发布。明确超时是注入，不冒充现场服务端自然延迟。候选必须保持完整deadline返回及计数、只刷新独立容量，不刷完整前沿/lag/pending、不额外回收。覆盖语义错误与deadline竞态、取消/实际回调退出、补读缺证据和hard reached、entry/policy替换、legacy、原500ms总预算、真实Redis暂停耗尽余量及8Subject命令增量；13×44既有正常轮次不加扫描。mq/event/router/observability完整普通/race与Collector固定白名单验证分别运行；NATS真实Broker未运行单列NOT_RUN。详情见[验收报告](../../codex/LIFECYCLE_OWNER_CAPACITY_REFRESH_2026-11-13.md)。
+保留旧正式controller与真实Redis的CAPACITY_REFRESH_OWNER_GAP RED：旧完整快照过期、完整Inspect受控耗尽350ms而轻量容量可用时，owner拒绝、standby可实际发布。明确超时是注入，不冒充现场服务端自然延迟。候选必须保持完整deadline返回及计数、只刷新独立容量，不刷完整前沿/lag/pending、不额外回收。覆盖语义错误与deadline竞态、取消/实际回调退出、补读缺证据和hard reached、entry/policy替换、legacy、原500ms总预算、真实Redis暂停耗尽余量及8Subject命令增量；13×44既有正常轮次不加扫描。mq/event/router/observability完整普通/race与Collector固定白名单验证分别运行；NATS真实Broker未运行单列NOT_RUN。详情见[验收报告](../../codex/archive/LIFECYCLE_OWNER_CAPACITY_REFRESH_2026-11-13.md)。
 
 ## 有界本地读取验收
 
@@ -284,11 +284,11 @@ go get github.com/digitalwayhk/core@<commit>
 
 ## SharedKeys后继正文往返验收
 
-真实Redis受控固定8头完成/ACK，再恢复原PEL页，旧版8次正文串行往返必须RED，候选一次pipeline但实际正文/ACK非零；缺正文、取消与原PEL保留不能跳过。固定正式旧源码/候选二进制、3独立PID、2P/N32/W128/50key每键10/s及90ms合成handler，多轮直连/明确1ms回包代理分开报告；代理不是现场RTT，不能推导Full-E4全部间隙。SIGKILL后等待原生至少2分钟lease自然到期，新PID处理原ID与同key后继，独立key仍能在接管等待中推进；不允许为测试减TTL。MQ/event/router/观测普通race与示例10正式入口分别取证，剩余等待/容量/现场未验分开。详见[专项报告](../../codex/REDIS_SHARED_KEY_SUCCESSOR_GAP_2026-11-17.md)。
+真实Redis受控固定8头完成/ACK，再恢复原PEL页，旧版8次正文串行往返必须RED，候选一次pipeline但实际正文/ACK非零；缺正文、取消与原PEL保留不能跳过。固定正式旧源码/候选二进制、3独立PID、2P/N32/W128/50key每键10/s及90ms合成handler，多轮直连/明确1ms回包代理分开报告；代理不是现场RTT，不能推导Full-E4全部间隙。SIGKILL后等待原生至少2分钟lease自然到期，新PID处理原ID与同key后继，独立key仍能在接管等待中推进；不允许为测试减TTL。MQ/event/router/观测普通race与示例10正式入口分别取证，剩余等待/容量/现场未验分开。详见[专项报告](../../codex/archive/REDIS_SHARED_KEY_SUCCESSOR_GAP_2026-11-17.md)。
 
 ## SQL归属业务阻挡验收
 
-以真实Redis/MySQL和默认15s/45s固定PAUSED前序+PENDING后继，保留旧51s失去Ready的RED；新合同须保持真实Due/BlockedDue、同epoch和nil LastConfirmed，再证明同桶健康任务实际SQL提交及原暂停后继/attempt/原MQ PEL/cursor不动。不能只检查另一空闲桶Ready。默认JSON/零值/Manifest字节、部分可执行/在途/未知/非法/陈旧证明、解除阻挡资格窗口和持续Step错误分别回归。原生15s租约下正常退出、实际SIGKILL及新PID原schema接管，Activate必须等旧SQL实际提交，旧epoch/错token/Renew/Release不能破坏新owner。不合作回调取消后仍等实际退出；组件/普通/race/例11与消费方金融/UAT/容量分开登记。详见[验收](../../codex/OWNERSHIP_BLOCKED_DUE_2026-11-17.md)。
+以真实Redis/MySQL和默认15s/45s固定PAUSED前序+PENDING后继，保留旧51s失去Ready的RED；新合同须保持真实Due/BlockedDue、同epoch和nil LastConfirmed，再证明同桶健康任务实际SQL提交及原暂停后继/attempt/原MQ PEL/cursor不动。不能只检查另一空闲桶Ready。默认JSON/零值/Manifest字节、部分可执行/在途/未知/非法/陈旧证明、解除阻挡资格窗口和持续Step错误分别回归。原生15s租约下正常退出、实际SIGKILL及新PID原schema接管，Activate必须等旧SQL实际提交，旧epoch/错token/Renew/Release不能破坏新owner。不合作回调取消后仍等实际退出；组件/普通/race/例11与消费方金融/UAT/容量分开登记。详见[验收](../../codex/archive/OWNERSHIP_BLOCKED_DUE_2026-11-17.md)。
 
 
 ## 同租约独立SQL组验收
@@ -297,4 +297,4 @@ go get github.com/digitalwayhk/core@<commit>
 
 ## 原SharedKeys批量交付验收
 
-先固定旧正式入口真实RED，不以缺符号当失败行为。真实Redis覆盖不凑批、同键前缀/失败、其他key推进、N/W、旧token、取消未退出和ACK回复丢失；正式ServiceContext覆盖类型/Subject、多个handler共订阅、原控制handler、Close。真实MySQL第三条失败须整批回滚；正式旧模块和候选分别绑定构建sum，双独立PID在同原组验证SQL提交前/提交后ACK前SIGKILL及原生至少2分钟租约接管，保留原ID/正文/PEL/游标和业务幂等。新模式自动DLQ明确拒绝，不削弱旧单条策略。普通/race、例10默认与显式批量三进程分别运行；缺外部依赖明确SKIP/NOT_RUN。性能保留差轮、每批与每事件时钟分开，事务减少不代表P99/容量通过。见[验收](../../codex/SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)。
+先固定旧正式入口真实RED，不以缺符号当失败行为。真实Redis覆盖不凑批、同键前缀/失败、其他key推进、N/W、旧token、取消未退出和ACK回复丢失；正式ServiceContext覆盖类型/Subject、多个handler共订阅、原控制handler、Close。真实MySQL第三条失败须整批回滚；正式旧模块和候选分别绑定构建sum，双独立PID在同原组验证SQL提交前/提交后ACK前SIGKILL及原生至少2分钟租约接管，保留原ID/正文/PEL/游标和业务幂等。新模式自动DLQ明确拒绝，不削弱旧单条策略。普通/race、例10默认与显式批量三进程分别运行；缺外部依赖明确SKIP/NOT_RUN。性能保留差轮、每批与每事件时钟分开，事务减少不代表P99/容量通过。见[验收](../../codex/archive/SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)。

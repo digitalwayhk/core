@@ -84,7 +84,7 @@ CORE_ADAPTIVE_MYSQL_ADDR=127.0.0.1:<专用端口> \
   go test ./pkg/persistence/database/nosql -run TestAdaptiveMySQLComparison -count=3 -v
 ```
 
-比较测试使用专用、空密码 root MySQL，创建唯一的 `core_adaptive_*` 测试库并保留数据。不得指向应用数据库。不提供地址时明确跳过，不能算真实 MySQL 验收。结果见 [自适应同步验证记录](WRITE_BEHIND_ADAPTIVE_VERIFICATION.md)；Bitzoom R60 同负载验收独立执行。
+比较测试使用专用、空密码 root MySQL，创建唯一的 `core_adaptive_*` 测试库并保留数据。不得指向应用数据库。不提供地址时明确跳过，不能算真实 MySQL 验收。结果见 [自适应同步验证记录](archive/WRITE_BEHIND_ADAPTIVE_VERIFICATION.md)；Bitzoom R60 同负载验收独立执行。
 
 
 ## 有界后台本地确认的提交预算
@@ -95,7 +95,7 @@ CORE_ADAPTIVE_MYSQL_ADDR=127.0.0.1:<专用端口> \
 
 真实提交成功后才扣pending、累加确认并安排IsSyncAfterDelete；失败块全部保留，已提交块不因后块error被遗忘。旧状态/版本/指纹隔离，不回滚无关有效项；target成功和本地确认成功仍是两阶段。可能变空的组在同一实际事务最终写集上去重核验，各组使用设置了目标组`IteratorOptions.Prefix`且不预取value的新迭代器。仅在Seek返回后检查ValidForPrefix不足以限制Seek内部查找；也不能跨后续写集复用迭代器。索引格式和组首屏障不变。
 
-前台替换`Ready && Attempts==0`旧版本时仍持久保存Superseded历史并删除旧队列项。旧新实际组身份相同时，新队列项会在同一事务补入，因此跳过这次空组核验；同key改组必须核验旧组，不能按key推断组不变。ApplyWriteOperations/SaveBatch与BatchInsert复用事务内deferredGroups，集合在每次实际事务闭包中建立；回滚、ErrTxnTooBig二分和子批重试不复用失败事务的集合。清理仍在提交前与原件/索引原子完成，不是异步组回收。该修复不改变API、配置、StoreID/policy、指纹、sequence、卷格式或接入方式；无需应用开关或迁移。性能收益按负载验证，不能宣称所有跨组负载均提速，见[具体修复和边界](WRITE_BEHIND_DISPOSITION_GROUP_FIX_2026-10-31.md)。
+前台替换`Ready && Attempts==0`旧版本时仍持久保存Superseded历史并删除旧队列项。旧新实际组身份相同时，新队列项会在同一事务补入，因此跳过这次空组核验；同key改组必须核验旧组，不能按key推断组不变。ApplyWriteOperations/SaveBatch与BatchInsert复用事务内deferredGroups，集合在每次实际事务闭包中建立；回滚、ErrTxnTooBig二分和子批重试不复用失败事务的集合。清理仍在提交前与原件/索引原子完成，不是异步组回收。该修复不改变API、配置、StoreID/policy、指纹、sequence、卷格式或接入方式；无需应用开关或迁移。性能收益按负载验证，不能宣称所有跨组负载均提速，见[具体修复和边界](archive/WRITE_BEHIND_DISPOSITION_GROUP_FIX_2026-10-31.md)。
 
 Close先停止前台准入，唤醒满队列中尚未被接收的保存请求并返回ErrWriteStoreClosed，再等待已接受保存的FIFO屏障，保留内部提交通道直到原后台/清理生命周期退出，再关闭提交器。接受后等待真实结果；超时不代表外部target/handler实际停止，也不授权回收仍被持有的卷。启动恢复、通知及到期重试继续走原worker，无新请求也能推进。直接使用 `PrefixedBadgerDB` 没有facade提交器时仍使用同prefix互斥和有界块；legacy/零配置不启用内部FIFO接线。
 
@@ -105,9 +105,9 @@ Close先停止前台准入，唤醒满队列中尚未被接收的保存请求并
 
 ## 合批等待与官方参数实验
 
-Save平均和P99需按实际分布与慢请求分段判断，不能把20ms远端收集窗口、1ms本地合批窗口当成整体Save上限。Badger官方建议摊销逐key事务，但Core原件核验是读改写事务，不能直接替换为盲写WriteBatch或在Commit前确认成功。调度让出也可能帮助尚未入队的请求合批；删Gosched/队列暂空即提交须同时验证事务数、批大小和尾部，不能只看一次P99。具体官方参数差异、实际Options及本轮未采纳候选见[合批与参数对照](WRITE_BEHIND_BATCH_PARAMETERS_2026-10-31.md)。生产默认值和可靠性合同保持不变。
+Save平均和P99需按实际分布与慢请求分段判断，不能把20ms远端收集窗口、1ms本地合批窗口当成整体Save上限。Badger官方建议摊销逐key事务，但Core原件核验是读改写事务，不能直接替换为盲写WriteBatch或在Commit前确认成功。调度让出也可能帮助尚未入队的请求合批；删Gosched/队列暂空即提交须同时验证事务数、批大小和尾部，不能只看一次P99。具体官方参数差异、实际Options及本轮未采纳候选见[合批与参数对照](archive/WRITE_BEHIND_BATCH_PARAMETERS_2026-10-31.md)。生产默认值和可靠性合同保持不变。
 
-实际使用先核对持久SSD路径和可用CPU预算；同一二进制串行对照1P/2P，不能从单P结果推定多核表现。2P仍共享本地提交器和Badger，不承诺完全隔离。复用实例store，并发Save或已有数据的SaveBatch在有限窗口内摊销事务；不得每笔Save后再ForceSync远端。07提供显式2P资源Compose候选及配对命令，默认仍为原1ms窗口；具体结果和硬配额NOT_RUN边界见[SSD与Go并行度验证](WRITE_BEHIND_TWO_PROCS_2026-10-31.md)。
+实际使用先核对持久SSD路径和可用CPU预算；同一二进制串行对照1P/2P，不能从单P结果推定多核表现。2P仍共享本地提交器和Badger，不承诺完全隔离。复用实例store，并发Save或已有数据的SaveBatch在有限窗口内摊销事务；不得每笔Save后再ForceSync远端。07提供显式2P资源Compose候选及配对命令，默认仍为原1ms窗口；具体结果和硬配额NOT_RUN边界见[SSD与Go并行度验证](archive/WRITE_BEHIND_TWO_PROCS_2026-10-31.md)。
 
 
 ## 选批范围与前台提交等待
@@ -128,7 +128,7 @@ Save平均和P99需按实际分布与慢请求分段判断，不能把20ms远端
 
 已有cursor最终值未变时不重复Set，空轮/全暂停轮不再仅为相同cursor制造可靠写事务。首次cursor建立、推进和回绕保留；其它状态/批次写集即使cursor未变仍正常原子提交，不按pending缓存推断空轮。`LocalTransactionMetrics.Committed`沿用成功Update调用计数，包含只读/无写集成功，不能当物理刷盘数；测试以实际Badger提交版本及分段核验。普通ScopeKey保存不增加target存在性点查，离开ScopeTarget的应用决定与marker删除/失效同事务。
 
-选批范围与重复写集的修复不等于前后台资源隔离，也不保证Save P99全面改善。v1.6.4多轮持续数据、仍存尾部及既有硬杀恢复失败见[正式报告](WRITE_BEHIND_SELECTION_CONTENTION_2026-10-31.md)，升级无需配置/格式迁移，消费方旧skill链接或复制需同步。
+选批范围与重复写集的修复不等于前后台资源隔离，也不保证Save P99全面改善。v1.6.4多轮持续数据、仍存尾部及既有硬杀恢复失败见[正式报告](archive/WRITE_BEHIND_SELECTION_CONTENTION_2026-10-31.md)，升级无需配置/格式迁移，消费方旧skill链接或复制需同步。
 
 ## 终态技术历史与物理回收
 
@@ -142,7 +142,7 @@ Save平均和P99需按实际分布与慢请求分段判断，不能把20ms远端
 
 只优化当前 `ApplyWriteOperations` 构造的新版本；初次业务读取、旧责任/前序/attempt/组/target/指纹核验、启动恢复、导入兼容入口保持。回滚及 `ErrTxnTooBig` 子事务分别重建独立快照，不把失败事务的对象或计数发布出去。FIFO、storageMu、可靠提交后响应及原清理 hook 不变；本优化不消除调度、GC、Badger提交及后台确认竞争，不能承诺任意机器的 Save P99。
 
-升级不需要业务改代码或开关；原 StoreID/policy 和既有卷格式门禁保持。同代卷必须停稳实际在途操作后回退；更早格式的单向迁移限制不变，不得删 mode/pending/history。性能及真实回归见[专项记录](WRITE_BEHIND_TRANSACTION_SNAPSHOT_REUSE_2026-11-11.md)。
+升级不需要业务改代码或开关；原 StoreID/policy 和既有卷格式门禁保持。同代卷必须停稳实际在途操作后回退；更早格式的单向迁移限制不变，不得删 mode/pending/history。性能及真实回归见[专项记录](archive/WRITE_BEHIND_TRANSACTION_SNAPSHOT_REUSE_2026-11-11.md)。
 
 ## 本地恢复读取
 
@@ -154,7 +154,7 @@ Save平均和P99需按实际分布与慢请求分段判断，不能把20ms远端
 
 ## 空WAL回收中断后的启动恢复
 
-v1.13.2补齐Core Badger Unix可写入口：在与Badger一致的目录排他锁下仅处理回收中断遗留的0字节规范memtable技术文件，然后仍由Badger正常获取其正式锁并恢复数据；不是删除pending、清库、降低刷盘或重试碰运气。无需应用新增开关，原有失败/未知/版本/顺序/清理hook合同不变。只读、绕锁和未验证平台保持原行为；具体根因、真实删除窗口硬杀及原卷副本见[专项报告](BADGER_EMPTY_MEMTABLE_RECOVERY_2026-11-16.md)。
+v1.13.2补齐Core Badger Unix可写入口：在与Badger一致的目录排他锁下仅处理回收中断遗留的0字节规范memtable技术文件，然后仍由Badger正常获取其正式锁并恢复数据；不是删除pending、清库、降低刷盘或重试碰运气。无需应用新增开关，原有失败/未知/版本/顺序/清理hook合同不变。只读、绕锁和未验证平台保持原行为；具体根因、真实删除窗口硬杀及原卷副本见[专项报告](archive/BADGER_EMPTY_MEMTABLE_RECOVERY_2026-11-16.md)。
 
 ## 普通模式的重复业务编解码收敛
 
@@ -162,8 +162,8 @@ v1.13.2补齐Core Badger Unix可写入口：在与Badger一致的目录排他锁
 
 复核仍读取当前原件；确认仍在原事务逐项核验后更新is_synced/synced_at、删除同步索引，真实提交后才扣pending并安排IsSyncAfterDelete。重复key在同一事务改写后必须回退原codec，不能把Badger待写项Version=readTs当原版本；版本/字节变化、缺证明、重复/大小写别名或非标准封套也回退，不放宽坏原件和旧结果保护。标准快路径直接保留item编码及未知字段，业务codec首次解析和回退仍执行，技术确认不再重复触发其副作用。
 
-升级继续原UseWriteBehind/AutoSync配置，无新开关、API、StoreID/policy或卷格式，不要求改有界模式。旧原卷无需清理或重同步；本补丁不新增回退门禁，已有有界终态等更早格式限制仍有效。仍有Badger原件复制/写回、可靠刷盘和资源竞争；同机多轮分配下降不等于Save P99稳定改善，也不解释消费方全部SQL/网络/运行时等待。完整RED、原失败尝试、同机性能与新PID恢复见[专项报告](PLAIN_WRITE_BEHIND_CONFIRMATION_2026-11-16.md)。
+升级继续原UseWriteBehind/AutoSync配置，无新开关、API、StoreID/policy或卷格式，不要求改有界模式。旧原卷无需清理或重同步；本补丁不新增回退门禁，已有有界终态等更早格式限制仍有效。仍有Badger原件复制/写回、可靠刷盘和资源竞争；同机多轮分配下降不等于Save P99稳定改善，也不解释消费方全部SQL/网络/运行时等待。完整RED、原失败尝试、同机性能与新PID恢复见[专项报告](archive/PLAIN_WRITE_BEHIND_CONFIRMATION_2026-11-16.md)。
 
 ## 显式独立组的确认合批
 
-IndependentGroups启用后，原FIFO可合并相邻同store的已返回target结果，仍按8项/约1MiB量子及真实事务硬限拆分；不跨前台/元数据边界、不加入等待窗口。确认不持选批syncExecMu等FIFO，组和槽只有实际回调退出、原结果提交或保留未知之后才在短内存区归还；原storageMu/版本指纹/attempt/BatchID和组前序保持。计数/hook/通知在FIFO之外，只来自实际提交。原普通和旧有界零值不转此模式，直接PrefixedBadgerDB不增提交器。见[正式合同](WRITE_BEHIND_INDEPENDENT_GROUP_DRAIN_GUIDE.md)及[验收与升级](WRITE_BEHIND_CONFIRMATION_CONVOY_2026-11-16.md)。
+IndependentGroups启用后，原FIFO可合并相邻同store的已返回target结果，仍按8项/约1MiB量子及真实事务硬限拆分；不跨前台/元数据边界、不加入等待窗口。确认不持选批syncExecMu等FIFO，组和槽只有实际回调退出、原结果提交或保留未知之后才在短内存区归还；原storageMu/版本指纹/attempt/BatchID和组前序保持。计数/hook/通知在FIFO之外，只来自实际提交。原普通和旧有界零值不转此模式，直接PrefixedBadgerDB不增提交器。见[正式合同](WRITE_BEHIND_INDEPENDENT_GROUP_DRAIN_GUIDE.md)及[验收与升级](archive/WRITE_BEHIND_CONFIRMATION_CONVOY_2026-11-16.md)。

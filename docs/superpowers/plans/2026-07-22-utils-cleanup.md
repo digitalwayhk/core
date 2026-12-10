@@ -627,7 +627,7 @@ rtk git commit -m 'refactor(utils): organize helpers by responsibility'
 
 - Delete: `pkg/utils/eventbus.go`
 - Modify: `CHANGELOG.md`
-- Modify: `docs/codex/DEAD_CODE_AUDIT.md`
+- Modify: `docs/codex/archive/DEAD_CODE_AUDIT.md`
 
 - [ ] **Step 1: 再次证明仓库内零调用**
 
@@ -669,7 +669,7 @@ Expected: 扫描无结果；测试 PASS。
 - [ ] **Step 4: 提交删除**
 
 ```bash
-rtk git add CHANGELOG.md docs/codex/DEAD_CODE_AUDIT.md pkg/utils/eventbus.go
+rtk git add CHANGELOG.md docs/codex/archive/DEAD_CODE_AUDIT.md pkg/utils/eventbus.go
 rtk git commit -m 'refactor(utils): remove obsolete event bus'
 ```
 
@@ -677,7 +677,7 @@ rtk git commit -m 'refactor(utils): remove obsolete event bus'
 
 **Files:**
 
-- Create: `docs/codex/UTILS_RISK_AUDIT.md`
+- Create: `docs/codex/archive/UTILS_RISK_AUDIT.md`
 
 - [ ] **Step 1: 运行调用面和失败样例检查**
 
@@ -709,7 +709,7 @@ GOCACHE=/private/tmp/core-codex-gocache rtk proxy go test ./pkg/utils -count=1
 - [ ] **Step 3: 提交审计文档**
 
 ```bash
-rtk git add docs/codex/UTILS_RISK_AUDIT.md
+rtk git add docs/codex/archive/UTILS_RISK_AUDIT.md
 rtk git commit -m 'docs: audit high risk utils APIs'
 ```
 

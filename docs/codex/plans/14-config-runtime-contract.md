@@ -67,7 +67,7 @@ go test ./pkg/server/config ./pkg/server/cluster ./pkg/server/transport ./pkg/se
 **文件：**
 - 创建：配置矩阵一致性测试或脚本
 - 修改：`scripts/test.sh`
-- 修改：`docs/codex/PROJECT_REVIEW_ACTION_PLAN.md`
+- 修改：`docs/codex/archive/PROJECT_REVIEW_ACTION_PLAN.md`
 
 - [x] 新增 `config-contract` 测试模式并设置 3 分钟 timeout。
 - [x] 配置 struct 字段变更但矩阵未同步时测试失败；go-zero RestConf 只检查嵌入点。

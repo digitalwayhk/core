@@ -44,7 +44,7 @@ JSON/YAML 为 `write_behind_failure` 下的 `store_id/max_attempts/max_elapsed/m
 
 超出保留上限时拒绝新增引用，不驱逐已有有效证明、不阻止健康组 target、不丢原件或补次数。后续回调仍能收到持久说明，但不能假装保留了原类型。`WriteBehindDispositionMetrics.CauseRetained/CauseCapacity/CauseOverflow` 分别表示未准入引用数/上限/本进程溢出累计次数，不等于错误消息数、失败 pending 或业务结果。每轮在既有 worker 内有界点读核对失效引用；成功处置、新 attempt 或批次失配、终态回收和 Close 不会把旧证明套给新身份，Close 清空引用并拒绝再保留。进程重启、保留溢出、本地 Unknown 事务未提交、target 没有原 error 时，只能恢复说明，不能重建任意第三方错误的 Go 类型。
 
-`Cause` 只是应用可核验的原错误链，不是 Core 对 SQL 回滚的认证。应用必须核对本次真实尝试和完整身份，缺证明时继续 Resolve/Pause；超时、一次 not found、错误文字或以前一次回滚不能证明后次没有提交。现有 `WriteBehindResult.RetryKeys/DeadKeys` 不携带未提交证明，`WriteBehindNotCommitted` 是应用输出的结论。原错误仍由同步调用返回，不能吞 error 换取排空。v1.9.1 及更早只保证及时准入，排队恢复可能丢原链；详见[增强验收与升级](WRITE_BEHIND_DEFERRED_CAUSE_2026-11-04.md)。
+`Cause` 只是应用可核验的原错误链，不是 Core 对 SQL 回滚的认证。应用必须核对本次真实尝试和完整身份，缺证明时继续 Resolve/Pause；超时、一次 not found、错误文字或以前一次回滚不能证明后次没有提交。现有 `WriteBehindResult.RetryKeys/DeadKeys` 不携带未提交证明，`WriteBehindNotCommitted` 是应用输出的结论。原错误仍由同步调用返回，不能吞 error 换取排空。v1.9.1 及更早只保证及时准入，排队恢复可能丢原链；详见[增强验收与升级](archive/WRITE_BEHIND_DEFERRED_CAUSE_2026-11-04.md)。
 
 ## 决策与恢复
 
@@ -122,7 +122,7 @@ Sync新增前台/确认/其余本地事务、排队/锁等待/提交累计及Tar
 
 选批范围优化不放宽失败合同：target/group/具体queue的Prefix、target范围结果的事务版本核验及单次InFlight/BatchID写入见[选批与前台等待](WRITE_BEHIND_SYNC_GUIDE.md#选批范围与前台提交等待)。target成员变更只重写既有mode原字节以推进Badger提交版本，不修改冻结policy或任何状态编码；缓存失效不重置attempt/期限。暂停、未知和接管仍保留原组/target屏障，旧确认不能确认新版本。前文“旧二进制”限制指不识别有界状态的旧版；已支持相同格式的版本回退仍需停稳、备份和卷副本验证，不能跨进程同时开同卷。
 
-选批范围与重复写集的修复不等于前后台资源隔离，也不保证Save P99全面改善。v1.6.4多轮持续数据、仍存尾部及既有硬杀恢复失败见[正式报告](WRITE_BEHIND_SELECTION_CONTENTION_2026-10-31.md)，升级无需配置/格式迁移，消费方旧skill链接或复制需同步。
+选批范围与重复写集的修复不等于前后台资源隔离，也不保证Save P99全面改善。v1.6.4多轮持续数据、仍存尾部及既有硬杀恢复失败见[正式报告](archive/WRITE_BEHIND_SELECTION_CONTENTION_2026-10-31.md)，升级无需配置/格式迁移，消费方旧skill链接或复制需同步。
 
 ## 同事务新快照复用（v1.11.1）
 
@@ -132,4 +132,4 @@ Sync新增前台/确认/其余本地事务、排队/锁等待/提交累计及Tar
 
 只优化当前 `ApplyWriteOperations` 构造的新版本；初次业务读取、旧责任/前序/attempt/组/target/指纹核验、启动恢复、导入兼容入口保持。回滚及 `ErrTxnTooBig` 子事务分别重建独立快照，不把失败事务的对象或计数发布出去。FIFO、storageMu、可靠提交后响应及原清理 hook 不变；本优化不消除调度、GC、Badger提交及后台确认竞争，不能承诺任意机器的 Save P99。
 
-升级不需要业务改代码或开关；原 StoreID/policy 和既有卷格式门禁保持。同代卷必须停稳实际在途操作后回退；更早格式的单向迁移限制不变，不得删 mode/pending/history。性能及真实回归见[专项记录](WRITE_BEHIND_TRANSACTION_SNAPSHOT_REUSE_2026-11-11.md)。
+升级不需要业务改代码或开关；原 StoreID/policy 和既有卷格式门禁保持。同代卷必须停稳实际在途操作后回退；更早格式的单向迁移限制不变，不得删 mode/pending/history。性能及真实回归见[专项记录](archive/WRITE_BEHIND_TRANSACTION_SNAPSHOT_REUSE_2026-11-11.md)。

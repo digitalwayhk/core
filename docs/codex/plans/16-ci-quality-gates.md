@@ -31,7 +31,7 @@
 - 创建：`scripts/ci.sh`
 - 创建：`scripts/test-ci-contract.sh`
 - 修改：`scripts/test.sh`
-- 修改：`docs/codex/PROJECT_REVIEW_ACTION_PLAN.md`
+- 修改：`docs/codex/archive/PROJECT_REVIEW_ACTION_PLAN.md`
 
 **实施要求：**
 
@@ -192,7 +192,7 @@ bash -n scripts/ci.sh scripts/test-ci-contract.sh scripts/test.sh
 
 - 创建：消费方 smoke 脚本和 CI 手工入口
 - 修改：`docs/codex/CONSUMER_COMPATIBILITY_MATRIX.md`
-- 修改：`docs/codex/PROJECT_REVIEW_ACTION_PLAN.md`
+- 修改：`docs/codex/archive/PROJECT_REVIEW_ACTION_PLAN.md`
 
 **实施要求：**
 

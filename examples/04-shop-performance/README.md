@@ -90,7 +90,7 @@ go vet ./examples/04-shop-performance/... ./examples/integration/04-shop-perform
 
 完整设计见 `docs/superpowers/specs/2026-07-15-shop-performance-example-design.md`。
 
-100、500、1000 并发下的 QPS、TPS 与 P50/P95/P99 正式结果见 `docs/codex/SHOP_HIGH_CONCURRENCY_BENCHMARK_REPORT.md`。
+100、500、1000 并发下的 QPS、TPS 与 P50/P95/P99 正式结果见 `docs/codex/archive/SHOP_HIGH_CONCURRENCY_BENCHMARK_REPORT.md`。
 
 该报告是容量保护加入前的历史样本，依然可用于解释缓存和 Group Commit 的收益，但不代表新版本的最终数字。
 
@@ -126,7 +126,7 @@ benchmark 子进程会把服务日志级别临时调为 `error`，减少 info �
 
 ### 后台选批与Save等待（v1.6.4）
 
-有界write-behind保留原FIFO提交器、1ms合批及可靠刷盘。后台选批现在限定target/group/具体组queue的底层范围，并以既有持久mode版本复用target范围结果；启动绑定时完成冷核验，真实组屏障、attempt、cursor与批次身份仍在原事务中。无需改示例配置或新增应用开关。选批优化不等于前后台完全隔离，也不保证任意机器的Save P99；确认、前台事务、运行时及I/O仍可能造成长尾。详见[升级与验证](../../docs/codex/RELEASE_V1_6_4_2026-10-31.md)。
+有界write-behind保留原FIFO提交器、1ms合批及可靠刷盘。后台选批现在限定target/group/具体组queue的底层范围，并以既有持久mode版本复用target范围结果；启动绑定时完成冷核验，真实组屏障、attempt、cursor与批次身份仍在原事务中。无需改示例配置或新增应用开关。选批优化不等于前后台完全隔离，也不保证任意机器的Save P99；确认、前台事务、运行时及I/O仍可能造成长尾。详见[升级与验证](../../docs/codex/archive/RELEASE_V1_6_4_2026-10-31.md)。
 
 ### 可选有界失败终态保留
 
@@ -134,7 +134,7 @@ benchmark 子进程会把服务日志级别临时调为 `error`，减少 info �
 
 ## 同事务快照优化升级
 
-v1.11.1 对显式有界 store 的前台新 wrapper 做保守独立快照复用；旧规范指纹/ID逐字保持，不支持类型或双JSON字节不等继续原路径。示例不增加配置或worker，原Save/SaveBatch及FailurePolicy/FailureHandler接线不变；普通UseWriteBehind不变。旧责任读取、失败预算、组前序、可靠刷盘、确认和IsSyncAfterDelete保持，不能据此保证现场下单P99。见[正式验证与接入说明](../../docs/codex/WRITE_BEHIND_TRANSACTION_SNAPSHOT_REUSE_2026-11-11.md)。
+v1.11.1 对显式有界 store 的前台新 wrapper 做保守独立快照复用；旧规范指纹/ID逐字保持，不支持类型或双JSON字节不等继续原路径。示例不增加配置或worker，原Save/SaveBatch及FailurePolicy/FailureHandler接线不变；普通UseWriteBehind不变。旧责任读取、失败预算、组前序、可靠刷盘、确认和IsSyncAfterDelete保持，不能据此保证现场下单P99。见[正式验证与接入说明](../../docs/codex/archive/WRITE_BEHIND_TRANSACTION_SNAPSHOT_REUSE_2026-11-11.md)。
 
 ### 恢复时有界枚举本地原件
 
@@ -146,8 +146,8 @@ v1.11.1 对显式有界 store 的前台新 wrapper 做保守独立快照复用�
 
 ## 普通同步的技术确认优化
 
-原UseWriteBehind接线无需改动：真实选批仍给target完整T，同批原件身份/实际编码未变时，后续复核和确认免除重复完整业务编解码；本地确认仍可靠提交后才更新pending并调用原清理hook。无需切换有界模式或新增参数，原卷不迁移。该优化降低组件分配，不承诺Save P99、SQL或业务端到端时延；见[原件保护与实际验证](../../docs/codex/PLAIN_WRITE_BEHIND_CONFIRMATION_2026-11-16.md)。
+原UseWriteBehind接线无需改动：真实选批仍给target完整T，同批原件身份/实际编码未变时，后续复核和确认免除重复完整业务编解码；本地确认仍可靠提交后才更新pending并调用原清理hook。无需切换有界模式或新增参数，原卷不迁移。该优化降低组件分配，不承诺Save P99、SQL或业务端到端时延；见[原件保护与实际验证](../../docs/codex/archive/PLAIN_WRITE_BEHIND_CONFIRMATION_2026-11-16.md)。
 
 ## 独立组确认内部补丁
 
-已显式使用IndependentGroups的store升级后，原FIFO自动在8项/字节预算内合并相邻独立结果；不跨前台保存或屏障，不让target/SQL进入提交器，原版本/失败/关闭及组前序保护保持。无需再加参数；示例默认普通/零值接线不因此转模式。组件对照与消费方容量分别验收，详见[确认控制锁专项](../../docs/codex/WRITE_BEHIND_CONFIRMATION_CONVOY_2026-11-16.md)。
+已显式使用IndependentGroups的store升级后，原FIFO自动在8项/字节预算内合并相邻独立结果；不跨前台保存或屏障，不让target/SQL进入提交器，原版本/失败/关闭及组前序保护保持。无需再加参数；示例默认普通/零值接线不因此转模式。组件对照与消费方容量分别验收，详见[确认控制锁专项](../../docs/codex/archive/WRITE_BEHIND_CONFIRMATION_CONVOY_2026-11-16.md)。

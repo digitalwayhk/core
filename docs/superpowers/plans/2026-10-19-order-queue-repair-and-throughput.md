@@ -1,6 +1,6 @@
 # 07 队列正确性修复与吞吐优化实施计划
 
-> 2026-10-19收尾：用户要求停止性能工作并清理自有MySQL/Redis。已验证修复、未关闭问题与逐任务核查见[收尾记录](../../codex/ORDER_PLAN_CLOSEOUT_2026-10-19.md)。原始任务清单保留为设计要求，不能据阶段执行完毕推导所有问题已修复；现场根因仍未复现，容量仍FAIL。
+> 2026-10-19收尾：用户要求停止性能工作并清理自有MySQL/Redis。已验证修复、未关闭问题与逐任务核查见[收尾记录](../../codex/archive/ORDER_PLAN_CLOSEOUT_2026-10-19.md)。原始任务清单保留为设计要求，不能据阶段执行完毕推导所有问题已修复；现场根因仍未复现，容量仍FAIL。
 
 > 执行要求：由当前主 Agent 使用 `superpowers:executing-plans` 逐项执行并自审；遵守 `CLAUDE.md`，禁止派发子 Agent。复现、修复、依赖升级和性能优化分别提交。本文是计划，不代表已修复或容量已通过。
 
@@ -16,8 +16,8 @@
 
 证据来源：
 
-- [Core/原生下单对照](../../codex/GO_ZERO_ORDER_COMPARISON_2026-10-18.md)。
-- [go-zero 新旧版本八轮对照](../../codex/GO_ZERO_VERSION_COMPARISON_2026-10-18.md)。
+- [Core/原生下单对照](../../codex/archive/GO_ZERO_ORDER_COMPARISON_2026-10-18.md)。
+- [go-zero 新旧版本八轮对照](../../codex/archive/GO_ZERO_VERSION_COMPARISON_2026-10-18.md)。
 - `.temp/gozero-version-20261018/comparison-v1/` 的原始请求、采样、日志、检查点、`analysis.json`、`physical-checks.json`、`retained-fact-verification.json`。
 
 已确认：原生两版本最终 pending 分别为 -7032/-5643；旧版物理队列与事实均0，新版物理队列0、事实1785。1785份事实均已在只读来源的 MySQL 物理克隆中匹配订单和已发布 Outbox。两版全部确认请求匹配远端；容量均未通过，旧版另有2项观测错误。现象不能直接归因于 go-zero、Badger 或 Core。
@@ -26,7 +26,7 @@
 
 保护 `docs/codex/SCAFFOLD_VUE_CORE_INTEGRATION_STUDY.md`、`web/scaffold-vue/` 和已有 `.temp/` 证据；不覆盖旧结果。原 Badger 目录不能交给新版写入，所有诊断在关闭后的副本或正确快照上进行。复制运行中的 Badger 普通目录不能视为一致快照。每个测试依赖独占并带所有权标签，结束后停止，保留失败卷。
 
-后续执行范围更新：用户两次明确要求清理本机Docker，旧测试SQL/Redis原卷包括首个最终Core长窗已按所有权核对回收；原始请求、结果、日志、Badger核对副本及既有归档仍保留，其他项目与用户WIP未清理。不能宣称所有旧原卷均经过归档恢复或仍可原位恢复。空间解除后续跑的五轮新失败原卷保留。清理明细及最终状态见[执行记录](../../codex/ORDER_QUEUE_EXECUTION_2026-10-19.md)。
+后续执行范围更新：用户两次明确要求清理本机Docker，旧测试SQL/Redis原卷包括首个最终Core长窗已按所有权核对回收；原始请求、结果、日志、Badger核对副本及既有归档仍保留，其他项目与用户WIP未清理。不能宣称所有旧原卷均经过归档恢复或仍可原位恢复。空间解除后续跑的五轮新失败原卷保留。清理明细及最终状态见[执行记录](../../codex/archive/ORDER_QUEUE_EXECUTION_2026-10-19.md)。
 
 ## 二、Badger 版本判断：优先验证，不预设根因
 
@@ -128,7 +128,7 @@ rtk proxy go test ./examples/integration/07-shop-order-scale-multi-process -run 
 
 ### 任务2：最小复现与Badger v3/v4隔离实验（G1）
 
-**文件：** 新增 `examples/07-shop-order-scale/go-zero-reference/internal/reference/pending_compaction_test.go`；新增独立实验模块 `examples/07-shop-order-scale/go-zero-reference/experiments/badger-repro/v3/{go.mod,main.go}` 与 `v4/{go.mod,main.go}`；新增 `docs/codex/BADGER_QUEUE_REPRO_2026-10-19.md`。
+**文件：** 新增 `examples/07-shop-order-scale/go-zero-reference/internal/reference/pending_compaction_test.go`；新增独立实验模块 `examples/07-shop-order-scale/go-zero-reference/experiments/badger-repro/v3/{go.mod,main.go}` 与 `v4/{go.mod,main.go}`；新增 `docs/codex/archive/BADGER_QUEUE_REPRO_2026-10-19.md`。
 
 - [ ] 纯Badger程序只导入标准库及对应Badger，不导入Core、go-zero、GORM或SQL。两份程序除import/API适配外使用相同操作序列、随机种子、键值大小和有效持久化参数；单独二进制运行，避免同时导入两个主版本造成注册或依赖干扰。
 - [ ] 建立六组场景：正常写/删；并发接单/确认及重复确认；超过memtable并经历自然压缩；显式压缩；value-log GC（`ErrNoRewrite`不作为成功发生GC的证据）；确认后关闭/重开与硬杀重启。分开记录写入、删除提交、压缩、GC、重开前后的可见键摘要。
@@ -237,11 +237,11 @@ rtk proxy go test -p 1 ./examples/07-shop-order-scale/... -count=1
 
 **文件：** `order_load_test.go`、`order_load_guard_test.go`、`go_zero_reference_test.go`；07及原生README；两份既有对照报告追加新证据链接；权威 `docs/ai/core-skill/{write-path-and-performance.md,multiservice-and-observability.md}`；有公开变更时更新 `docs/codex/API_COMPATIBILITY_SURFACE.md`。
 
-- [x] 先以500/1000/1500/2000每档60秒找拐点，正式比较每轮用新状态/依赖；阶梯诊断共享状态时必须明确标记为诊断，不与独立窗口混用。先固定正确性及测量基线，再评估各项候选。8个独立最终阶梯已执行，存在FAIL，见[逐轮结果](../../codex/ORDER_QUEUE_FINAL_CAPACITY_2026-10-19.md)。
+- [x] 先以500/1000/1500/2000每档60秒找拐点，正式比较每轮用新状态/依赖；阶梯诊断共享状态时必须明确标记为诊断，不与独立窗口混用。先固定正确性及测量基线，再评估各项候选。8个独立最终阶梯已执行，存在FAIL，见[逐轮结果](../../codex/archive/ORDER_QUEUE_FINAL_CAPACITY_2026-10-19.md)。
 - [x] Core与原生同机交替各执行三次2000/s×600秒目标；每轮记录CPU/内存、磁盘空间和同机负载。均因原守护停发，容量各0/3通过；这是共享本机条件下的FAIL，不称生产容量认证。
 - [x] 按实测单轮约3.4GiB的MySQL卷及本地副本/日志预算空间，8GiB启动、3GiB运行停发线保持。首轮后空间不足未创建下轮依赖；后续用户明确清理本机Docker解除阻塞，续跑预检约100.92GiB，未触发空间停发；新失败卷保留。
 - [x] go-zero v1.10.2→v1.10.3单独维护提交和依赖文件，固定已选Badger与应用代码；不与Badger迁移、SQL或队列算法同轮改变。运行07与Core受影响包，再跑API/发布/消费方契约；未测消费方单列NOT_RUN，不自动更新其依赖。独立提交`b669adb`，最终代码`258b45a`全框架及发布门禁通过。
-- [x] 每轮封存源码/依赖/配置/真实二进制指纹，保留所有轮次结果和失败。1428个Go/依赖文件与最终回归一致，已生成[机器可读容量结果](../../codex/ORDER_QUEUE_CAPACITY_EVIDENCE_2026-10-19.json)；退出0不替代完整门槛。原卷清理按前述用户后续授权说明，不将归档字节比较冒充恢复验收。
+- [x] 每轮封存源码/依赖/配置/真实二进制指纹，保留所有轮次结果和失败。1428个Go/依赖文件与最终回归一致，已生成[机器可读容量结果](../../codex/archive/ORDER_QUEUE_CAPACITY_EVIDENCE_2026-10-19.json)；退出0不替代完整门槛。原卷清理按前述用户后续授权说明，不将归档字节比较冒充恢复验收。
 
 最终容量通过必须同时满足：
 
@@ -283,6 +283,6 @@ Badger升级须增加全部使用点和普通/加密/TTL/备份恢复测试；�
 - [x] 已把发送器变更、采样变化、库升级和性能变量分开，保留旧基线，未降低容量标准。
 - [x] G0～G3实现与专项、独立v4适配和迁移/回退、原生历史状态恢复、两个真实硬杀窗口、发送进程隔离和阶段观测已完成验证。现场负数/不可达p因果仍为NOT_REPRODUCED，不能写作根因已修复。
 - [x] G4完成三组单变量对照，独立保留D1/D3及通用池隔离修复，不保留无稳定收益或业务失效未接线的D2/D4/B1。最终`258b45a`全框架、真实依赖、发布门禁、认证/缓存race和日志格式通过。
-- [x] G5三组交替600秒目标测试、资源审核和结果文档已完成；Core/原生各0/3通过，容量FAIL。3560946个确认请求全部逐键匹配，7795个失败请求实际落库保持结果未知；两侧facade集合长期无界、业务停顿归因等未关闭，不将测量完成写成目标达标。最终结论与建议见[容量验收](../../codex/ORDER_QUEUE_FINAL_CAPACITY_2026-10-19.md)和[候选自审](../../codex/ORDER_QUEUE_CANDIDATE_REVIEW_2026-10-19.md)。
+- [x] G5三组交替600秒目标测试、资源审核和结果文档已完成；Core/原生各0/3通过，容量FAIL。3560946个确认请求全部逐键匹配，7795个失败请求实际落库保持结果未知；两侧facade集合长期无界、业务停顿归因等未关闭，不将测量完成写成目标达标。最终结论与建议见[容量验收](../../codex/archive/ORDER_QUEUE_FINAL_CAPACITY_2026-10-19.md)和[候选自审](../../codex/archive/ORDER_QUEUE_CANDIDATE_REVIEW_2026-10-19.md)。
 
 本计划写作完成只表示实施路径可审查；异常根因、升级收益与最终目标仍须执行上述验证后判定。
