@@ -64,13 +64,6 @@ func (own *Edit[T]) Validation(req types.IRequest) error {
 	err = own.Operation.ValidationAfter(own, req)
 	return err
 }
-func modelEditValid(item interface{}) error {
-	// model := item.(models.Model) //TODO: check interface 不能转换为基Struct
-	// if model.State > 0 {
-	// 	return errors.New("model state >0 can not edit")
-	// }
-	return nil
-}
 func (own *Edit[T]) Do(req types.IRequest) (interface{}, error) {
 	if edit, ok := own.instance.(IManageService); ok {
 		data, err, stop := edit.DoBefore(own, req)

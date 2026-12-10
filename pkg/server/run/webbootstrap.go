@@ -93,10 +93,6 @@ func normalizeBootstrapAuthorityService(authority *manageAuthAuthority) string {
 	return strings.ToLower(strings.TrimSpace(name))
 }
 
-func buildWebBootstrap(authority *manageAuthAuthority, r *http.Request) WebBootstrap {
-	return buildWebBootstrapForServices(authority, r, nil)
-}
-
 func buildWebBootstrapForServices(
 	authority *manageAuthAuthority,
 	r *http.Request,

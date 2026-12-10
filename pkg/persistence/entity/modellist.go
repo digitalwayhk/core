@@ -342,21 +342,6 @@ func (own *ModelList[T]) Get(index int) *T {
 	}
 	return own.searchList[index]
 }
-func (own *ModelList[T]) searchIdAndHash(id uint, hash string) (*T, error) {
-	item := own.GetSearchItem()
-	item.SkipCount = true
-	item.Size = 1
-	item.AddWhere(&types.WhereItem{Column: "Id", Value: id})
-	item.AddWhere(&types.WhereItem{Column: "Hashcode", Value: hash, Relation: "Or"})
-	err := own.load(item)
-	if err != nil {
-		return nil, err
-	}
-	if len(own.searchList) > 0 {
-		return own.searchList[0], nil
-	}
-	return nil, nil
-}
 func (own *ModelList[T]) SearchId(id uint, fn ...func(item *types.SearchItem)) (*T, error) {
 	list, err := own.searchWhere("Id", id, true, fn...)
 	if err != nil {
@@ -661,19 +646,6 @@ func (own *ModelList[T]) OnInsert(ada types.IDataAction, item *T) error {
 	return err
 }
 func (own *ModelList[T]) OnUpdate(ada types.IDataAction, item *T) error {
-	// utils.ForEach(item, func(name string, value interface{}) {
-	// 	if utils.IsArray(value) {
-	// 		utils.ArrayEach(value, func(v interface{}) {
-	// 			ms := utils.GetPropertyValue(v, "ModelState")
-	// 			if ms == 1 {
-	// 				utils.SetPropertyValue(v, "ID", 0)
-	// 			}
-	// 			if ms == 3 {
-	// 				ada.Delete(v)
-	// 			}
-	// 		})
-	// 	}
-	// })
 	if own.onUpdate != nil {
 		if err := own.onUpdate(item); err != nil {
 			return err

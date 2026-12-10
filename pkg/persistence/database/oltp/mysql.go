@@ -794,10 +794,6 @@ func (m *MySQL) HasTable(model interface{}) error {
 	return m.hasTableWithResolvedMode(model, false, "", true)
 }
 
-func (m *MySQL) hasTableWithResolved(model interface{}, dbNameResolved bool, connKey string) error {
-	return m.hasTableWithResolvedMode(model, dbNameResolved, connKey, true)
-}
-
 func (m *MySQL) hasTableWithResolvedMode(model interface{}, dbNameResolved bool, connKey string, allowMigrate bool) error {
 	if !dbNameResolved {
 		if err := m.GetDBName(model); err != nil {

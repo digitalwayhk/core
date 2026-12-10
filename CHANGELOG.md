@@ -22,7 +22,8 @@
 
 ### Removed
 
-- 无。
+- 删除零引用历史废包与遗留空壳文件：`pkg/persistence/api`、`pkg/persistence/models`、`pkg/server/trans/quic`、`pkg/dec`、`pkg/fileserver`、`pkg/localization` 及 `pkg/server/safe/verify.go`。
+- 彻底清理未调用内部死函数与长期注释掉的废弃代码块：`sharedbadger.syncBatchWithTarget` / `collectConfirmedDeleteCandidates`、`clickhouse` 时间维度物化视图死链路、`oltp.createInBatches`、`entity.ModelList.searchIdAndHash`、`servicebridge.publishOutboxWave`、`provider_kafka.buildRecord`、`provider_kafka_consumer.markDoneRange`、`routerstats` 不可达轮询辅助、`routerinfo.takeCache`、`Statistics.getServiceStatistics`、`buildWebBootstrap` 与 `manage` 遗留空校验辅助等。
 
 ### Fixed
 

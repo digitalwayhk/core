@@ -2426,10 +2426,6 @@ func (p *PrefixedBadgerDB[T]) syncBatchLocked(ctx context.Context, items []*Sync
 	return p.confirmSyncSuccessWithCursor(successKeys, snapshotTimes, asyncDeleteCandidates, cursor, proofs)
 }
 
-func (p *PrefixedBadgerDB[T]) syncBatchWithTarget(items []*SyncQueueItem[T], target WriteBehindTarget[T]) ([]string, error) {
-	return p.syncBatchWithTargetContext(context.Background(), items, target)
-}
-
 func (p *PrefixedBadgerDB[T]) syncBatchWithTargetContext(ctx context.Context, items []*SyncQueueItem[T], target WriteBehindTarget[T]) ([]string, error) {
 	cursor := p.cursorStateForItems(items)
 	defer cursor.cancel(p.finishSyncQueueScan)
@@ -2617,20 +2613,6 @@ func (p *PrefixedBadgerDB[T]) confirmSyncSuccessWithCursor(successKeys []string,
 		}
 	}
 	return confirmedKeys, nil
-}
-
-func (p *PrefixedBadgerDB[T]) collectConfirmedDeleteCandidates(candidates []syncAfterDeleteCandidate[T], confirmedKeys []string) []syncAfterDeleteCandidate[T] {
-	confirmed := make(map[string]struct{}, len(confirmedKeys))
-	for _, key := range confirmedKeys {
-		confirmed[key] = struct{}{}
-	}
-	result := make([]syncAfterDeleteCandidate[T], 0, len(candidates))
-	for _, candidate := range candidates {
-		if _, ok := confirmed[candidate.Key]; ok {
-			result = append(result, candidate)
-		}
-	}
-	return result
 }
 
 func (p *PrefixedBadgerDB[T]) collectSyncAfterDeleteCandidates(items []*SyncQueueItem[T], successKeys []string) []syncAfterDeleteCandidate[T] {

@@ -454,36 +454,6 @@ func (own *RouterInfo) GetPoolSize() int {
 	return own.PoolSize
 }
 
-//	func (own *RouterInfo) limit(ip string, userid uint) error {
-//		if config.INITSERVER {
-//			return nil
-//		}
-//		own.Lock()
-//		defer own.Unlock()
-//		if own.iplasttime == nil {
-//			own.iplasttime = make(map[string]time.Time)
-//		}
-//		if lasttiem, ok := own.iplasttime[ip]; ok {
-//			if time.Since(lasttiem) < own.SpeedLimit {
-//				return errors.New("ip too many request")
-//			}
-//		} else {
-//			own.iplasttime[ip] = time.Now()
-//		}
-//		if own.LimitType == 1 {
-//			if own.userlasttime == nil {
-//				own.userlasttime = make(map[uint]time.Time)
-//			}
-//			if lasttiem, ok := own.userlasttime[userid]; ok {
-//				if time.Since(lasttiem) < own.SpeedLimit {
-//					return errors.New("user too many request")
-//				}
-//			} else {
-//				own.userlasttime[userid] = time.Now()
-//			}
-//		}
-//		return nil
-//	}
 func (own *RouterInfo) Exec(req IRequest) (resp IResponse) {
 	own.assertMetadataFrozen()
 
@@ -650,10 +620,6 @@ func (own *RouterInfo) scopedCacheSource(api IRouter, req IRequest) interface{} 
 		return scoped
 	}
 	return api
-}
-
-func (own *RouterInfo) takeCache(api IRouter, loader func() (interface{}, error)) (interface{}, error, bool) {
-	return own.takeCacheForRequest(api, nil, loader)
 }
 
 func (own *RouterInfo) takeCacheForRequest(api IRouter, req IRequest, loader func() (interface{}, error)) (interface{}, error, bool) {

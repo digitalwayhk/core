@@ -1045,38 +1045,6 @@ func (b *ServiceEventBridge) publishExternalBatch(ctx context.Context, requests 
 	return errs
 }
 
-func (b *ServiceEventBridge) publishOutboxWave(ctx context.Context, requests []PublishRequest) []error {
-	errs := make([]error, len(requests))
-	if len(requests) == 0 {
-		return errs
-	}
-	extIndices := make([]int, 0, len(requests))
-	extReqs := make([]PublishRequest, 0, len(requests))
-	for i, req := range requests {
-		prepared, err := b.prepareOutboxPublish(ctx, req)
-		if err != nil {
-			errs[i] = err
-			continue
-		}
-		if prepared.External {
-			extIndices = append(extIndices, i)
-			extReqs = append(extReqs, prepared)
-		}
-	}
-	if len(extReqs) == 0 {
-		return errs
-	}
-	batchErrs := b.publishExternalBatch(ctx, extReqs)
-	for k, origIdx := range extIndices {
-		if k < len(batchErrs) {
-			errs[origIdx] = batchErrs[k]
-		} else {
-			errs[origIdx] = ErrExternalProviderUnavailable
-		}
-	}
-	return errs
-}
-
 func (b *ServiceEventBridge) controlShard(env *Envelope) int {
 	key := env.ShardKey
 	if key == "" {

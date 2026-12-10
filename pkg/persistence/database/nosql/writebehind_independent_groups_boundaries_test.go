@@ -113,7 +113,7 @@ func TestIndependentGroupsUnknownBarrier(t *testing.T) {
 	r := cleanupTestAwaitState(t, s, WriteBehindPaused)
 	require.Equal(t, "unknown", r.Snapshot.Item.Key)
 	require.Equal(t, 1, r.Attempts)
-	require.Eventually(t, func() bool { return healthy.Load() == 1 }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return healthy.Load() == 1 && s.Metrics().Pending == 2 }, time.Second, time.Millisecond)
 	require.Zero(t, later.Load())
 	require.Equal(t, 2, s.Metrics().Pending)
 	cleanupTestConfirm(t, s, r)

@@ -44,25 +44,6 @@ func applyModelScope(db *gorm.DB, scoped types.IScopes) *gorm.DB {
 	return db
 }
 
-func createInBatches(db *gorm.DB, data interface{}) error {
-	size := reflect.ValueOf(data).Len()
-	if size <= 0 {
-		return errors.New("data is empty")
-	}
-	if ist, ok := data.(types.IScopes); ok {
-		tx := applyModelScope(db, ist).CreateInBatches(data, size)
-		if tx.Error != nil {
-			return tx.Error
-		}
-		return nil
-	}
-	tx := db.CreateInBatches(data, size)
-	if tx.Error != nil {
-		logx.Errorf("create in batches error: %v", tx.Error)
-		return tx.Error
-	}
-	return nil
-}
 func createData(db *gorm.DB, data interface{}) error {
 	if db == nil {
 		return errors.New("database connection is nil")

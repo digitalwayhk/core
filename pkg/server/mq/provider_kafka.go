@@ -367,12 +367,6 @@ func (p *KafkaProvider) ensureTopic(ctx context.Context, topic string, configs m
 	return err
 }
 
-func (p *KafkaProvider) buildRecord(subject string, data []byte, opts *PublishOptions) *kgo.Record {
-	var rec kgo.Record
-	p.fillRecord(&rec, p.topicForSubject(subject), subject, data, opts)
-	return &rec
-}
-
 func (p *KafkaProvider) fillRecord(rec *kgo.Record, topic, subject string, data []byte, opts *PublishOptions) {
 	headers := make([]kgo.RecordHeader, 0, 3)
 	headers = append(headers, kgo.RecordHeader{Key: kafkaHeaderSubject, Value: []byte(subject)})

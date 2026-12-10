@@ -107,14 +107,6 @@ func (t *kafkaPartitionTracker) enqueueBatch(records []*kgo.Record) int {
 	return startIdx
 }
 
-func (t *kafkaPartitionTracker) markDoneRange(indices []int) bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	// 由于队列头部可能因连续完成而缩容，直接按 offset 定位更稳健。
-	// 若调用方传入递增 offset 切片可 O(N) 扫描。
-	return false
-}
-
 func (t *kafkaPartitionTracker) markDoneOffsets(offsets []int64) bool {
 	if len(offsets) == 0 {
 		return false

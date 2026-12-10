@@ -138,9 +138,6 @@ func findEmbeddedBaseModel(v reflect.Value, visited map[reflect.Type]bool) *enti
 	}
 	return nil
 }
-func getorderModel(instance interface{}) *entity.BaseOrderModel {
-	return instance.(*entity.BaseOrderModel)
-}
 func (own *Submit[T]) RouterInfo() *types.RouterInfo {
 	return RouterInfo(own)
 }
