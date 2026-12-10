@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -79,6 +80,9 @@ func (h *commandBudgetHook) reset() {
 }
 
 func TestRedisOwnedIdleAndReferencesRevisionBudget(t *testing.T) {
+	if os.Getenv("CORE_TEST_REDIS_ADDR") == "" {
+		t.Skip("NOT_RUN: CORE_TEST_REDIS_ADDR")
+	}
 	runMeasure := func(t *testing.T, legacy bool) (evalshaCount, refsCount int64) {
 		t.Helper()
 		if legacy {

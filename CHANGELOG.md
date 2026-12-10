@@ -15,6 +15,7 @@
 - 补齐 `examples/01-simple-shop`、`examples/02-shop-payment`、`examples/03-shop-inheritance` 与 `examples/05-shop-casdoor-rbac` 的 `IInitializeService.Initialize()` -> `models.EnsureStorage()`（统一使用 `oltp.EnsureModels`）监听前存储预热接线，并更新 `README.md` 与 `docs/codex/UPGRADE_FROM_V1_3.md`。
 - 将 `docs/codex/` 下 100 份历史日期专项报告与一次性审查 Prompt 归档至 `docs/codex/archive/`，同步更新全仓相对链接，并清理 `[Unreleased]` 中与历史版本重复的条目。
 - 收敛 `pkg/persistence/database/oltp` 跨驱动公共辅助逻辑（`common_helpers.go`），并将 `sharedbadger.go`、`servicecontext.go`、`mysql.go`、`clickhouse.go` 按职责同包拆分为多个内聚文件，保持包名与公开 API 100% 兼容。
+- 通过 `./scripts/update-public-api.sh` 将 `api/public-api/` 公共 API 基线从 `v1.12.0` 对齐至 `v1.18.3`（接纳 `v1.17.11` 已发布的 `config.RedisStreamMQConfig.Shards []RedisStreamShardConfig` 导出字段）及本次加性 API。
 
 ### Deprecated
 
@@ -30,6 +31,7 @@
 - 收口 `service/manage/view.go` 外键推断规则：可空标量指针（如 `*string`、`*int`、`*bool`）按普通字段渲染，普通无 `<Field>ID` 且无关联标签的结构体静默跳过不再误刷外键错误日志；仅显式声明关联标签却缺失字段时记录错误并返回空外键配置。
 - 修复 `router.NewRouterInfoWithOptions` 在包路径不含 `api` 段时直接按偏移切片导致的越界 panic，使其配合 `WithServiceName` / `WithPathResolver` 时能够安全降级解析。
 - 恢复并对齐 `.github/workflows/ci.yml`（覆盖全部 `CI_QUALITY_GATE_MATRIX.md` `required/*` 门禁）与 `.github/workflows/ci-scheduled.yml`。
+- 将 `router.Response` 未导出字段 `rawData` 改为 `*stdjson.RawMessage` 以恢复结构体可比较性，并修复 `TestRedisOwnedIdleAndReferencesRevisionBudget` 在未配置 `CORE_TEST_REDIS_ADDR` 时仅子测试跳过导致外层断言失败的问题。
 
 ### Security
 

@@ -13,8 +13,7 @@ import (
 // Response 接口响应
 type Response struct {
 	err          error
-	rawData      stdjson.RawMessage
-	hasRawData   bool
+	rawData      *stdjson.RawMessage
 	TraceID      string        `json:"traceid"`      //追踪ID
 	ErrorCode    int           `json:"errorCode"`    //错误状态码
 	ErrorMessage string        `json:"errorMessage"` //错误消息
@@ -49,11 +48,16 @@ func unmarshalResponseBytes(values []byte, res *Response) error {
 	res.ErrorMessage = w.ErrorMessage
 	res.Success = w.Success
 	res.Duration = w.Duration
-	res.rawData = w.Data
-	res.hasRawData = len(w.Data) > 0
-	if len(w.Data) > 0 && string(w.Data) != "null" {
-		res.Data = w.Data
+	if len(w.Data) > 0 {
+		raw := w.Data
+		res.rawData = &raw
+		if string(raw) != "null" {
+			res.Data = raw
+		} else {
+			res.Data = nil
+		}
 	} else {
+		res.rawData = nil
 		res.Data = nil
 	}
 	res.Host = w.Host
@@ -104,8 +108,8 @@ func (own *Response) GetData(instanceType ...interface{}) interface{} {
 	if len(instanceType) > 0 {
 		ti := instanceType[0]
 		if utils.IsPtr(ti) {
-			if own.hasRawData {
-				_ = corejson.Unmarshal(own.rawData, ti)
+			if own.rawData != nil {
+				_ = corejson.Unmarshal(*own.rawData, ti)
 				return ti
 			}
 			switch raw := own.Data.(type) {
@@ -121,10 +125,10 @@ func (own *Response) GetData(instanceType ...interface{}) interface{} {
 			return ti
 		}
 	}
-	if own.hasRawData {
+	if own.rawData != nil {
 		if _, isRaw := own.Data.(stdjson.RawMessage); own.Data == nil || isRaw {
 			var v interface{}
-			if corejson.Unmarshal(own.rawData, &v) == nil {
+			if corejson.Unmarshal(*own.rawData, &v) == nil {
 				own.Data = v
 			}
 		}
