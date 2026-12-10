@@ -6,16 +6,45 @@
 
 ### Added
 
+- 无。
+
+### Changed
+
+- 无。
+
+### Deprecated
+
+- 无。
+
+### Removed
+
+- 无。
+
+### Fixed
+
+- 无。
+
+### Security
+
+- 无。
+
+## [v1.18.4] - 2026-12-10
+
+### Added
+
+- 新增 `config.KafkaMQConfig.OwnedMaxBufferedMessages`（默认 `8192`）与 `OwnedMaxBufferedBytes`（默认 `64 MiB`）有界背压水位配置及负数校验。
+- 新增 `KafkaProvider` 归属消费低基数运行时观测指标 `owned_queued_messages`、`owned_queued_bytes`（Gauge）与 `owned_backpressure_pauses_total`（Counter），并注册至 `observability` 允许列表。
 - 新增 `manage.IManageServiceName` 可选接口、`ManageService[T].SetServiceName` / `ManageServiceName` 与 `WithManageServiceName`：允许下游独立服务仓库在目录名与服务名不一致时显式声明所属服务名，标准 CRUD 与自定义 `Operation[T]` 按钮统一生成 `/api/manage/<service>/<manage>/<cmd>` 路由。
 - 新增 `persistence/types.ISchemaEnsurer` 可选接口与 `oltp.EnsureModels(action, models...)` 启动阶段显式建表预热入口（`Sqlite`/`MySQL`/`Postgres` 事务内禁止调用），并支持可选严格模式（`oltp.SetStrictSchema(true)` / 实例 `StrictSchema`）及 `entity.SetRequireExplicitAdapter(true)` 显式适配器检查。
 - 新增 `docs/codex/README.md` 导航索引并建立 `docs/codex/archive/` 归档目录。
 
 ### Changed
 
+- 为 `kafkaOwnedReader` 增加高/低水位背压控制：队列消息数或估算字节数触及高水位时通过 `PauseFetchTopics` 暂停 Broker 拉取并在消费释放至低水位后 `ResumeFetchTopics` 恢复（`reopenNeeded`/租约驱逐/关闭时立即退出防止死锁）；同步将 `ownedKeyCursor.queue`、`kafkaPartitionTracker.pending` 与 `kafkaKeyQueue.items` 纳入 `25%` 缩小 / 空切片释放机制。
 - 补齐 `examples/01-simple-shop`、`examples/02-shop-payment`、`examples/03-shop-inheritance` 与 `examples/05-shop-casdoor-rbac` 的 `IInitializeService.Initialize()` -> `models.EnsureStorage()`（统一使用 `oltp.EnsureModels`）监听前存储预热接线，并更新 `README.md` 与 `docs/codex/UPGRADE_FROM_V1_3.md`。
 - 将 `docs/codex/` 下 100 份历史日期专项报告与一次性审查 Prompt 归档至 `docs/codex/archive/`，同步更新全仓相对链接，并清理 `[Unreleased]` 中与历史版本重复的条目。
 - 收敛 `pkg/persistence/database/oltp` 跨驱动公共辅助逻辑（`common_helpers.go`），并将 `sharedbadger.go`、`servicecontext.go`、`mysql.go`、`clickhouse.go` 按职责同包拆分为多个内聚文件，保持包名与公开 API 100% 兼容。
-- 通过 `./scripts/update-public-api.sh` 将 `api/public-api/` 公共 API 基线从 `v1.12.0` 对齐至 `v1.18.3`（接纳 `v1.17.11` 已发布的 `config.RedisStreamMQConfig.Shards []RedisStreamShardConfig` 导出字段）及本次加性 API。
+- 通过 `./scripts/update-public-api.sh` 将 `api/public-api/` 公共 API 基线从 `v1.12.0` 对齐至 `v1.18.4`（含 `v1.17.11` 已发布的 `config.RedisStreamMQConfig.Shards` 及本次 `KafkaMQConfig` 背压配置字段）。
 
 ### Deprecated
 

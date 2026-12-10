@@ -151,18 +151,89 @@ func (p *KafkaProvider) UnbindOwnership(ctx context.Context, m ownership.Manifes
 	return r.UnbindOwnership(ctx, m)
 }
 
+const (
+	defaultOwnedMaxBufferedMessages int   = 8192
+	defaultOwnedMaxBufferedBytes    int64 = 64 << 20
+	ownedEnvelopeFixedOverhead            = 256
+)
+
+var errOwnedAckAfterBatchOnly = errors.New("ownership: ack only after batch success")
+
+func ownedAckErrFn() error {
+	return errOwnedAckAfterBatchOnly
+}
+
+func ownedEnvelopeApproxBytes(dataLen int, subject, topic string) int64 {
+	if dataLen < 0 {
+		dataLen = 0
+	}
+	return int64(ownedEnvelopeFixedOverhead + dataLen + len(subject) + len(topic))
+}
+
+type ownedFetchClient interface {
+	PollEachPartition(context.Context, func(kgo.FetchTopicPartition))
+	PauseFetchTopics(...string) []string
+	ResumeFetchTopics(...string)
+	Close()
+}
+
+type kgoOwnedFetchClient struct {
+	cl *kgo.Client
+}
+
+func (c *kgoOwnedFetchClient) PollEachPartition(ctx context.Context, fn func(kgo.FetchTopicPartition)) {
+	fetches := c.cl.PollFetches(ctx)
+	if ctx.Err() != nil {
+		return
+	}
+	fetches.EachPartition(fn)
+}
+
+func (c *kgoOwnedFetchClient) PauseFetchTopics(topics ...string) []string {
+	return c.cl.PauseFetchTopics(topics...)
+}
+
+func (c *kgoOwnedFetchClient) ResumeFetchTopics(topics ...string) {
+	c.cl.ResumeFetchTopics(topics...)
+}
+
+func (c *kgoOwnedFetchClient) Close() {
+	c.cl.Close()
+}
+
+func defaultNewOwnedFetchClient(
+	brokers []string,
+	desired map[string]map[int32]kgo.Offset,
+	fetchMaxBytes int32,
+) (ownedFetchClient, error) {
+	opts := []kgo.Opt{
+		kgo.SeedBrokers(brokers...),
+		kgo.ConsumePartitions(desired),
+	}
+	if fetchMaxBytes > 0 {
+		opts = append(opts, kgo.FetchMaxBytes(fetchMaxBytes))
+	}
+	cl, err := kgo.NewClient(opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &kgoOwnedFetchClient{cl: cl}, nil
+}
+
 type kafkaOwnedEnvelope struct {
-	msg       *Message
-	scopeKey  string
-	topic     string
-	partition int32
-	offset    int64
-	epoch     int32
+	msg         *Message
+	scopeKey    string
+	topic       string
+	partition   int32
+	offset      int64
+	epoch       int32
+	approxBytes int64
 }
 
 type ownedKeyCursor struct {
 	key         string
 	queue       []*kafkaOwnedEnvelope
+	queuedBytes int64
 	inflight    int64
 	trackers    map[string]map[int32]*kafkaPartitionTracker
 	maxEnqueued map[string]map[int32]int64
@@ -178,15 +249,23 @@ type kafkaOwnedReader struct {
 	topicToSubject map[string]string
 	base           string
 	ownerRedis     *RedisStreamProvider
+	newFetchClient func([]string, map[string]map[int32]kgo.Offset, int32) (ownedFetchClient, error)
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	ctrlCh chan struct{}
+	ctx     context.Context
+	cancel  context.CancelFunc
+	ctrlCh  chan struct{}
+	drainCh chan struct{}
 
 	mu                 sync.Mutex
 	known              map[string]bool
 	localOwned         map[string]*ownedKeyCursor
 	fetchCursor        map[string]map[int32]int64
+	totalQueued        int64
+	totalQueuedBytes   int64
+	highMsgs           int64
+	lowMsgs            int64
+	highBytes          int64
+	lowBytes           int64
 	directoryNext      int
 	directoryAt        time.Time
 	lastFlush          time.Time
@@ -283,6 +362,7 @@ func (p *KafkaProvider) SubscribeOwnedBatch(
 		ctx:                readerCtx,
 		cancel:             readerCancel,
 		ctrlCh:             make(chan struct{}, 1),
+		drainCh:            make(chan struct{}, 1),
 		known:              known,
 		localOwned:         make(map[string]*ownedKeyCursor),
 		fetchCursor:        make(map[string]map[int32]int64),
@@ -290,6 +370,9 @@ func (p *KafkaProvider) SubscribeOwnedBatch(
 		hasGroupCommitted:  make(map[string]map[int32]bool),
 		wakeSubs:           make(map[chan struct{}]struct{}),
 	}
+	reader.mu.Lock()
+	reader.configureBackpressureLimitsLocked()
+	reader.mu.Unlock()
 	if err := reader.refreshDirectory(ctx); err != nil {
 		readerCancel()
 		return nil, err
@@ -379,6 +462,63 @@ func (r *kafkaOwnedReader) signalCtrl() {
 	select {
 	case r.ctrlCh <- struct{}{}:
 	default:
+	}
+}
+
+func (r *kafkaOwnedReader) signalDrain() {
+	if r.drainCh == nil {
+		return
+	}
+	select {
+	case r.drainCh <- struct{}{}:
+	default:
+	}
+}
+
+func (r *kafkaOwnedReader) configureBackpressureLimitsLocked() {
+	hiMsgs := int64(defaultOwnedMaxBufferedMessages)
+	hiBytes := defaultOwnedMaxBufferedBytes
+	var fetchMax int64
+	if r.provider != nil {
+		if r.provider.cfg.OwnedMaxBufferedMessages > 0 {
+			hiMsgs = int64(r.provider.cfg.OwnedMaxBufferedMessages)
+		}
+		if r.provider.cfg.OwnedMaxBufferedBytes > 0 {
+			hiBytes = r.provider.cfg.OwnedMaxBufferedBytes
+		}
+		if r.provider.cfg.FetchMaxBytes > 0 {
+			fetchMax = int64(r.provider.cfg.FetchMaxBytes)
+		}
+	}
+	if fetchMax > 0 && hiBytes < 2*fetchMax {
+		hiBytes = 2 * fetchMax
+	}
+	if r.highMsgs <= 0 {
+		r.highMsgs = hiMsgs
+	}
+	if r.lowMsgs <= 0 {
+		r.lowMsgs = max(int64(1), r.highMsgs/2)
+	}
+	if r.highBytes <= 0 {
+		r.highBytes = hiBytes
+	}
+	if r.lowBytes <= 0 {
+		r.lowBytes = max(int64(1), r.highBytes/2)
+	}
+}
+
+func (r *kafkaOwnedReader) addQueuedLocked(deltaMsgs, deltaBytes int64) {
+	prevMsgs := r.totalQueued
+	prevBytes := r.totalQueuedBytes
+	r.totalQueued = max(int64(0), r.totalQueued+deltaMsgs)
+	r.totalQueuedBytes = max(int64(0), r.totalQueuedBytes+deltaBytes)
+	if r.provider != nil {
+		if d := r.totalQueued - prevMsgs; d != 0 {
+			r.provider.deliveryMetrics.ownedQueuedMessages.Add(d)
+		}
+		if d := r.totalQueuedBytes - prevBytes; d != 0 {
+			r.provider.deliveryMetrics.ownedQueuedBytes.Add(d)
+		}
 	}
 }
 
@@ -522,8 +662,17 @@ func (r *kafkaOwnedReader) activate(ctx context.Context, c ownership.Credential)
 		}
 	}
 
+	var replaced bool
 	r.mu.Lock()
 	r.known[c.Key] = true
+	if prev := r.localOwned[c.Key]; prev != nil && prev != ks {
+		if n := int64(len(prev.queue)); n > 0 || prev.queuedBytes > 0 {
+			r.addQueuedLocked(-n, -prev.queuedBytes)
+			prev.queue = nil
+			prev.queuedBytes = 0
+			replaced = true
+		}
+	}
 	r.localOwned[c.Key] = ks
 	needReopen := r.clientCancel == nil
 	if !needReopen {
@@ -554,6 +703,9 @@ func (r *kafkaOwnedReader) activate(ctx context.Context, c ownership.Credential)
 	}
 	if needReopen {
 		r.signalCtrl()
+	}
+	if replaced {
+		r.signalDrain()
 	}
 	_ = r.flushDirtyAndFrontier(ctx, true)
 	return nil
@@ -587,9 +739,62 @@ func (r *kafkaOwnedReader) computeMinStartOffsetsLocked() (map[string]map[int32]
 	return desired, mins
 }
 
+func (r *kafkaOwnedReader) waitBackpressure(clientCtx context.Context, cl ownedFetchClient) bool {
+	r.mu.Lock()
+	if r.ctx.Err() != nil || clientCtx.Err() != nil || r.reopenNeeded || len(r.localOwned) == 0 {
+		r.mu.Unlock()
+		return false
+	}
+	if r.highMsgs <= 0 || r.highBytes <= 0 {
+		r.configureBackpressureLimitsLocked()
+	}
+	hiM, loM := r.highMsgs, r.lowMsgs
+	hiB, loB := r.highBytes, r.lowBytes
+	overHigh := (hiM > 0 && r.totalQueued >= hiM) || (hiB > 0 && r.totalQueuedBytes >= hiB)
+	r.mu.Unlock()
+	if !overHigh {
+		return true
+	}
+
+	cl.PauseFetchTopics(r.topics...)
+	if r.provider != nil {
+		r.provider.deliveryMetrics.ownedBackpressurePauses.Add(1)
+	}
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		r.mu.Lock()
+		if r.ctx.Err() != nil || clientCtx.Err() != nil || r.reopenNeeded || len(r.localOwned) == 0 {
+			r.mu.Unlock()
+			cl.ResumeFetchTopics(r.topics...)
+			return false
+		}
+		belowLow := (hiM <= 0 || r.totalQueued <= loM) && (hiB <= 0 || r.totalQueuedBytes <= loB)
+		r.mu.Unlock()
+		if belowLow {
+			cl.ResumeFetchTopics(r.topics...)
+			return true
+		}
+
+		select {
+		case <-r.ctx.Done():
+			cl.ResumeFetchTopics(r.topics...)
+			return false
+		case <-clientCtx.Done():
+			cl.ResumeFetchTopics(r.topics...)
+			return false
+		case <-r.ctrlCh:
+			// Check reopenNeeded / owned==0 on loop top; keep ctrl signal lossless if spurious.
+		case <-r.drainCh:
+		case <-ticker.C:
+		}
+	}
+}
+
 func (r *kafkaOwnedReader) pollLoop() {
 	defer r.wg.Done()
-	var cl *kgo.Client
+	var cl ownedFetchClient
 	var clientCtx context.Context
 	var clientCancel context.CancelFunc
 	defer func() {
@@ -599,6 +804,15 @@ func (r *kafkaOwnedReader) pollLoop() {
 		if cl != nil {
 			cl.Close()
 		}
+		r.mu.Lock()
+		if r.totalQueued > 0 || r.totalQueuedBytes > 0 {
+			r.addQueuedLocked(-r.totalQueued, -r.totalQueuedBytes)
+		}
+		for _, ks := range r.localOwned {
+			ks.queue = nil
+			ks.queuedBytes = 0
+		}
+		r.mu.Unlock()
 		fctx, fcancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = r.flushDirtyAndFrontier(fctx, true)
 		fcancel()
@@ -653,11 +867,17 @@ func (r *kafkaOwnedReader) pollLoop() {
 				continue
 			}
 			newCtx, newCancel := context.WithCancel(r.ctx)
-			newCl, err := kgo.NewClient(
-				kgo.SeedBrokers(r.provider.brokers...),
-				kgo.ConsumePartitions(desired),
-				kgo.FetchMaxBytes(r.provider.cfg.FetchMaxBytes),
-			)
+			createClient := r.newFetchClient
+			if createClient == nil {
+				createClient = defaultNewOwnedFetchClient
+			}
+			var brokers []string
+			var fetchMaxBytes int32
+			if r.provider != nil {
+				brokers = r.provider.brokers
+				fetchMaxBytes = r.provider.cfg.FetchMaxBytes
+			}
+			newCl, err := createClient(brokers, desired, fetchMaxBytes)
 			if err != nil {
 				newCancel()
 				select {
@@ -683,14 +903,9 @@ func (r *kafkaOwnedReader) pollLoop() {
 			clientCancel = newCancel
 		}
 
-		fetches := cl.PollFetches(clientCtx)
-		if r.ctx.Err() != nil {
-			return
-		}
-		if clientCtx.Err() != nil {
+		if !r.waitBackpressure(clientCtx, cl) {
 			continue
 		}
-
 		type decodedRec struct {
 			msg      *Message
 			scopeKey string
@@ -699,7 +914,7 @@ func (r *kafkaOwnedReader) pollLoop() {
 			epoch    int32
 		}
 		var arrived bool
-		fetches.EachPartition(func(fp kgo.FetchTopicPartition) {
+		cl.PollEachPartition(clientCtx, func(fp kgo.FetchTopicPartition) {
 			subject := r.topicToSubject[fp.Topic]
 			if subject == "" || len(fp.Records) == 0 {
 				return
@@ -710,7 +925,7 @@ func (r *kafkaOwnedReader) pollLoop() {
 					ID:      kafkaRecordID(rec),
 					Subject: subject,
 					Data:    rec.Value,
-					Ack:     func() error { return errors.New("ownership: ack only after batch success") },
+					Ack:     ownedAckErrFn,
 				}
 				scopeKey, keyErr := r.options.Key(msg)
 				items[i] = decodedRec{
@@ -763,19 +978,26 @@ func (r *kafkaOwnedReader) pollLoop() {
 						}
 						continue
 					}
+					approx := ownedEnvelopeApproxBytes(len(item.msg.Data), item.msg.Subject, fp.Topic)
 					ks.queue = append(ks.queue, &kafkaOwnedEnvelope{
-						msg:       item.msg,
-						scopeKey:  item.scopeKey,
-						topic:     fp.Topic,
-						partition: fp.Partition,
-						offset:    item.offset,
-						epoch:     item.epoch,
+						msg:         item.msg,
+						scopeKey:    item.scopeKey,
+						topic:       fp.Topic,
+						partition:   fp.Partition,
+						offset:      item.offset,
+						epoch:       item.epoch,
+						approxBytes: approx,
 					})
+					ks.queuedBytes += approx
+					r.addQueuedLocked(1, approx)
 					arrived = true
 				}
 			}
 			r.mu.Unlock()
 		})
+		if r.ctx.Err() != nil {
+			return
+		}
 		if arrived {
 			r.signalWakeup()
 		}
@@ -802,15 +1024,26 @@ func (r *kafkaOwnedReader) evictStaleOwned() {
 	now := time.Now()
 	var oldCancel context.CancelFunc
 	var signalClose bool
+	var drained bool
 	r.mu.Lock()
 	for key, ks := range r.localOwned {
 		if now.Sub(ks.lastSeen) > evictAfter {
+			if n := int64(len(ks.queue)); n > 0 || ks.queuedBytes > 0 {
+				r.addQueuedLocked(-n, -ks.queuedBytes)
+				ks.queue = nil
+				ks.queuedBytes = 0
+				drained = true
+			}
 			delete(r.localOwned, key)
-			if len(r.localOwned) == 0 && r.clientCancel != nil {
-				r.reopenNeeded = true
-				oldCancel = r.clientCancel
-				r.clientCancel = nil
-				signalClose = true
+			if len(r.localOwned) == 0 {
+				r.fetchCursor = make(map[string]map[int32]int64)
+				drained = true
+				if r.clientCancel != nil {
+					r.reopenNeeded = true
+					oldCancel = r.clientCancel
+					r.clientCancel = nil
+					signalClose = true
+				}
 			}
 		}
 	}
@@ -821,9 +1054,15 @@ func (r *kafkaOwnedReader) evictStaleOwned() {
 	if signalClose {
 		r.signalCtrl()
 	}
+	if drained {
+		r.signalDrain()
+	}
 }
 
 func (r *kafkaOwnedReader) flushDirtyAndFrontier(ctx context.Context, force bool) error {
+	if r.ownerRedis == nil || r.ownerRedis.client == nil {
+		return nil
+	}
 	r.flushMu.Lock()
 	defer r.flushMu.Unlock()
 
@@ -1054,34 +1293,56 @@ func (r *kafkaOwnedReader) step(ctx context.Context, c ownership.Credential) (bo
 
 	// 从本键队列移除并推进对应 (topic, partition) 连续前缀位点
 	r.mu.Lock()
-	cur := ks.queue
-	if len(cur) >= len(selected) {
-		rem := len(cur) - len(selected)
-		copy(cur, cur[len(selected):])
-		for i := rem; i < len(cur); i++ {
-			cur[i] = nil
+	var pop int
+	var emptyAfter bool
+	if r.localOwned[c.Key] == ks {
+		cur := ks.queue
+		pop = min(len(cur), len(selected))
+		var freedBytes int64
+		if pop > 0 {
+			for i := 0; i < pop; i++ {
+				freedBytes += cur[i].approxBytes
+			}
+			rem := len(cur) - pop
+			copy(cur, cur[pop:])
+			for i := rem; i < len(cur); i++ {
+				cur[i] = nil
+			}
+			cur = cur[:rem]
+			if len(cur) == 0 && cap(cur) > 256 {
+				cur = nil
+			} else if cap(cur) >= 1024 && len(cur)*4 <= cap(cur) {
+				shrunk := make([]*kafkaOwnedEnvelope, len(cur))
+				copy(shrunk, cur)
+				cur = shrunk
+			}
+			ks.queue = cur
+			ks.queuedBytes = max(int64(0), ks.queuedBytes-freedBytes)
+			r.addQueuedLocked(-int64(pop), -freedBytes)
 		}
-		ks.queue = cur[:rem]
-	}
-	emptyAfter := len(ks.queue) == 0
-	byPart := make(map[string]map[int32][]int64)
-	for _, s := range selected {
-		pm := byPart[s.topic]
-		if pm == nil {
-			pm = make(map[int32][]int64)
-			byPart[s.topic] = pm
+		emptyAfter = len(ks.queue) == 0
+		byPart := make(map[string]map[int32][]int64)
+		for _, s := range selected {
+			pm := byPart[s.topic]
+			if pm == nil {
+				pm = make(map[int32][]int64)
+				byPart[s.topic] = pm
+			}
+			pm[s.partition] = append(pm[s.partition], s.offset)
 		}
-		pm[s.partition] = append(pm[s.partition], s.offset)
-	}
-	for topic, pm := range byPart {
-		for part, offs := range pm {
-			sort.Slice(offs, func(i, j int) bool { return offs[i] < offs[j] })
-			if tr := ks.trackers[topic][part]; tr != nil && tr.markDoneOffsets(offs) {
-				ks.dirty = true
+		for topic, pm := range byPart {
+			for part, offs := range pm {
+				sort.Slice(offs, func(i, j int) bool { return offs[i] < offs[j] })
+				if tr := ks.trackers[topic][part]; tr != nil && tr.markDoneOffsets(offs) {
+					ks.dirty = true
+				}
 			}
 		}
 	}
 	r.mu.Unlock()
+	if pop > 0 {
+		r.signalDrain()
+	}
 
 	_ = r.flushDirtyAndFrontier(ctx, emptyAfter)
 	return true, nil

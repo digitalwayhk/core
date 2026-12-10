@@ -203,3 +203,44 @@ func TestCollectorRejectsDynamicOwnershipNames(t *testing.T) {
 	}
 	require.Equal(t, map[string]float64{"ownership_active": 2, "ownership_revoked_total": 3}, seen)
 }
+
+func TestCollectorExportsOwnedBackpressureMetrics(t *testing.T) {
+	provider := &fakeProvider{
+		name: "mq",
+		gauges: map[string]float64{
+			"owned_queued_messages":        42,
+			"owned_queued_bytes":           65536,
+			"owned_queued_messages:user-1": 99,
+		},
+		counters: map[string]float64{
+			"owned_backpressure_pauses_total":        3,
+			"owned_backpressure_pauses_user_1_total": 99,
+		},
+	}
+	registry := prometheus.NewRegistry()
+	require.NoError(t, registry.Register(observability.NewComponentCollector("trades", []observability.RuntimeMetricProvider{provider})))
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	gotGauges := map[string]float64{}
+	gotCounters := map[string]float64{}
+	for _, family := range families {
+		for _, m := range family.GetMetric() {
+			for _, label := range m.GetLabel() {
+				if label.GetName() == "name" {
+					if m.Gauge != nil {
+						gotGauges[label.GetValue()] = m.GetGauge().GetValue()
+					} else if m.Counter != nil {
+						gotCounters[label.GetValue()] = m.GetCounter().GetValue()
+					}
+				}
+			}
+		}
+	}
+	require.Equal(t, map[string]float64{
+		"owned_queued_messages": 42,
+		"owned_queued_bytes":    65536,
+	}, gotGauges)
+	require.Equal(t, map[string]float64{
+		"owned_backpressure_pauses_total": 3,
+	}, gotCounters)
+}

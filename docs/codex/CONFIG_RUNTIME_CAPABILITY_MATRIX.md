@@ -272,6 +272,8 @@
 | `ServerConfig.MQ.Kafka.ProducerLinger` | supported | Kafka/Redpanda provider | 生产者批量攒批延迟（默认 1ms） |
 | `ServerConfig.MQ.Kafka.MaxMessageBytes` | supported | Kafka/Redpanda provider | 单批最大字节数（默认 8MiB） |
 | `ServerConfig.MQ.Kafka.FetchMaxBytes` | supported | Kafka/Redpanda provider | 消费者单次拉取最大字节数（默认 16MiB） |
+| `ServerConfig.MQ.Kafka.OwnedMaxBufferedMessages` | supported | Kafka/Redpanda ownership | 归属消费本地高水位最大缓存消息数（默认 8192，负数拒绝） |
+| `ServerConfig.MQ.Kafka.OwnedMaxBufferedBytes` | supported | Kafka/Redpanda ownership | 归属消费本地高水位最大缓存估算字节数（默认 64MiB，负数拒绝） |
 | `ServerConfig.MQ.Kafka.OwnershipRedisAddr` | supported | Kafka/Redpanda ownership | 持续归属租约 Redis 地址（未填自动继承 Cluster.Providers.Redis） |
 | `ServerConfig.MQ.Kafka.OwnershipRedisDB` | supported | Kafka/Redpanda ownership | 持续归属租约 Redis DB |
 | `ServerConfig.MQ.RabbitMQ` | rejected | MQ factory | 未注册同名自定义 factory 时返回 not implemented |

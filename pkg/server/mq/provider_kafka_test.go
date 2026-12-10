@@ -477,3 +477,104 @@ func TestKafkaProviderSubscribeOwnedBatchMultiInstanceAndFailover(t *testing.T) 
 	require.Empty(t, wrongKey)
 	mu2.Unlock()
 }
+
+func TestKafkaProvider_OwnedBackpressureAndShrink(t *testing.T) {
+	p1 := newTestKafkaProvider(t, "redpanda")
+	cfg2 := p1.cfg
+	cfg2.OwnedMaxBufferedMessages = 8
+	cfg2.OwnedMaxBufferedBytes = 1 << 20
+	p2, err := NewKafkaProviderWithConfig("redpanda", cfg2)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	require.NoError(t, p2.Connect(ctx))
+	defer func() { _ = p2.Close() }()
+
+	m := ownership.Manifest{
+		Scope:    fmt.Sprintf("owned-bp-%d", time.Now().UnixNano()),
+		Service:  "quotations",
+		Group:    "quotations-bp",
+		Selector: "market",
+		Subjects: []string{"owned.bp"},
+		Keys:     []string{"K1"},
+		Window:   64,
+		MaxBatch: 4,
+		Timing: ownership.Timing{
+			Lease:       8 * time.Second,
+			Renew:       time.Second,
+			Poll:        20 * time.Millisecond,
+			Execution:   10 * time.Second,
+			Stall:       15 * time.Second,
+			Observation: time.Second,
+		},
+	}.Normalize()
+	policy := LifecyclePolicy{
+		Subject:        "owned.bp",
+		Mode:           LifecycleModeObserve,
+		RequiredGroups: []ConsumerGroupRequirement{{Name: m.Group, Start: StartFromAllRetained}},
+		Retention:      RetentionPolicy{MinAge: time.Minute},
+	}.Normalize()
+	require.NoError(t, p1.EnsureLifecycle(ctx, policy))
+	require.NoError(t, p1.ProvisionOwnership(ctx, m, 1))
+	require.NoError(t, p1.BindOwnership(ctx, m))
+
+	gate := make(chan struct{})
+	var releaseOnce sync.Once
+	var mu sync.Mutex
+	var got []string
+	var maxPauseSeen float64
+	rt, err := p2.SubscribeOwnedBatch(ctx, OwnedReliableOptions{
+		Manifest:   m,
+		InstanceID: "inst-bp",
+		SessionID:  "sess-bp",
+		MaxOwned:   1,
+		NoDueTasks: true,
+		Key:        func(msg *Message) (string, error) { return "K1", nil },
+		Activate:   func(_ context.Context, c ownership.Credential) error { return c.Validate() },
+	}, func(hctx context.Context, _ ownership.Credential, msgs []*Message) error {
+		select {
+		case <-gate:
+		case <-hctx.Done():
+			return hctx.Err()
+		}
+		mu.Lock()
+		for _, msg := range msgs {
+			got = append(got, string(msg.Data))
+		}
+		mu.Unlock()
+		return nil
+	})
+	require.NoError(t, err)
+	defer func() {
+		releaseOnce.Do(func() { close(gate) })
+		_ = rt.Close(context.Background())
+	}()
+
+	const totalMsgs = 24
+	for i := 0; i < totalMsgs; i++ {
+		require.NoError(t, p1.Publish(ctx, "owned.bp", []byte(fmt.Sprintf("msg-%d", i)), &PublishOptions{OrderingKey: "K1"}))
+	}
+
+	require.Eventually(t, func() bool {
+		snap := p2.RuntimeMetricSnapshot(ctx)
+		if pauses := snap.Counters["owned_backpressure_pauses_total"]; pauses > maxPauseSeen {
+			maxPauseSeen = pauses
+		}
+		return snap.Counters["owned_backpressure_pauses_total"] >= 1 && snap.Gauges["owned_queued_messages"] >= 8
+	}, 12*time.Second, 20*time.Millisecond)
+
+	releaseOnce.Do(func() { close(gate) })
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		n := len(got)
+		mu.Unlock()
+		snap := p2.RuntimeMetricSnapshot(ctx)
+		return n == totalMsgs && snap.Gauges["owned_queued_messages"] == 0 && snap.Gauges["owned_queued_bytes"] == 0
+	}, 15*time.Second, 30*time.Millisecond)
+
+	snap := p2.RuntimeMetricSnapshot(ctx)
+	require.GreaterOrEqual(t, maxPauseSeen, 1.0)
+	require.Zero(t, snap.Gauges["owned_queued_messages"])
+	require.Zero(t, snap.Gauges["owned_queued_bytes"])
+}

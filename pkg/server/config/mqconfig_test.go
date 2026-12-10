@@ -21,6 +21,8 @@ func TestMQConfigApplyDefaults_EmptyStruct(t *testing.T) {
 	assert.Equal(t, 5*time.Second, m.Retry.MaxDelay)
 	assert.Equal(t, "digitalway.core.deadletter", m.DeadLetter.Topic)
 	assert.Equal(t, "digitalway-core", m.RedisStream.Prefix)
+	assert.Equal(t, 8192, m.Kafka.OwnedMaxBufferedMessages)
+	assert.Equal(t, int64(64<<20), m.Kafka.OwnedMaxBufferedBytes)
 	assert.Equal(t, "digitalway-core", m.NATSJetStream.StreamPrefix)
 	assert.Equal(t, "core", m.NATSJetStream.DurablePrefix)
 	assert.Equal(t, "dual-write", m.Switch.Strategy)
@@ -391,5 +393,33 @@ func TestRedisStreamMQConfigResolveHomeShardConfig(t *testing.T) {
 		}
 		_, err := cfg.ResolveHomeShardConfig()
 		require.Error(t, err)
+	})
+}
+
+func TestMQConfigValidate_KafkaOwnedBackpressure(t *testing.T) {
+	t.Run("negative ownedMaxBufferedMessages rejected for kafka", func(t *testing.T) {
+		var m MQConfig
+		m.ApplyDefaults()
+		m.Mode = "on"
+		m.Provider = "kafka"
+		m.Usage = []string{"event-stream"}
+		m.Kafka.Brokers = []string{"127.0.0.1:9092"}
+		m.Kafka.OwnedMaxBufferedMessages = -1
+		err := m.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "ownedMaxBufferedMessages")
+	})
+
+	t.Run("negative ownedMaxBufferedBytes rejected for redpanda", func(t *testing.T) {
+		var m MQConfig
+		m.ApplyDefaults()
+		m.Mode = "auto"
+		m.Provider = "redpanda"
+		m.Usage = []string{"event-stream"}
+		m.Kafka.Brokers = []string{"127.0.0.1:9092"}
+		m.Kafka.OwnedMaxBufferedBytes = -10
+		err := m.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "ownedMaxBufferedBytes")
 	})
 }

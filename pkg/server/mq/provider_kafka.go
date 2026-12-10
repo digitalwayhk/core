@@ -67,9 +67,12 @@ type KafkaProvider struct {
 		batchMessages atomic.Int64
 		batchAcked    atomic.Int64
 		batchFailed   atomic.Int64
-		batchPeak     atomic.Int64
-		inflight      atomic.Int64
-		peakInflight  atomic.Int64
+		batchPeak               atomic.Int64
+		inflight                atomic.Int64
+		peakInflight            atomic.Int64
+		ownedBackpressurePauses atomic.Int64
+		ownedQueuedMessages     atomic.Int64
+		ownedQueuedBytes        atomic.Int64
 	}
 
 	wg sync.WaitGroup
@@ -130,6 +133,12 @@ func NewKafkaProviderWithConfig(providerName string, cfg config.KafkaMQConfig) (
 	}
 	if cfg.FetchMaxBytes <= 0 {
 		cfg.FetchMaxBytes = 16 << 20
+	}
+	if cfg.OwnedMaxBufferedMessages <= 0 {
+		cfg.OwnedMaxBufferedMessages = 8192
+	}
+	if cfg.OwnedMaxBufferedBytes <= 0 {
+		cfg.OwnedMaxBufferedBytes = 64 << 20
 	}
 	return &KafkaProvider{
 		providerName: name,
@@ -629,10 +638,13 @@ func (p *KafkaProvider) RuntimeMetricSnapshot(ctx context.Context) observability
 	counters["shared_key_batch_messages_total"] = float64(p.deliveryMetrics.batchMessages.Load())
 	counters["shared_key_batch_acked_messages_total"] = float64(p.deliveryMetrics.batchAcked.Load())
 	counters["shared_key_batch_failures_total"] = float64(p.deliveryMetrics.batchFailed.Load())
+	counters["owned_backpressure_pauses_total"] = float64(p.deliveryMetrics.ownedBackpressurePauses.Load())
 	gauges := map[string]float64{
 		"handler_inflight":           float64(p.deliveryMetrics.inflight.Load()),
 		"handler_peak":               float64(p.deliveryMetrics.peakInflight.Load()),
 		"shared_key_batch_peak_size": float64(p.deliveryMetrics.batchPeak.Load()),
+		"owned_queued_messages":      float64(p.deliveryMetrics.ownedQueuedMessages.Load()),
+		"owned_queued_bytes":         float64(p.deliveryMetrics.ownedQueuedBytes.Load()),
 	}
 	_ = ownerRedis
 	_ = redis.Nil

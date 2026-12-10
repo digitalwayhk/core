@@ -90,8 +90,23 @@ func (t *kafkaPartitionTracker) markDoneOne(offset int64) bool {
 		rem := len(t.pending) - pop
 		copy(t.pending, t.pending[pop:])
 		t.pending = t.pending[:rem]
+		t.maybeShrinkPendingLocked()
 	}
 	return advanced
+}
+
+func (t *kafkaPartitionTracker) maybeShrinkPendingLocked() {
+	n := len(t.pending)
+	c := cap(t.pending)
+	if n == 0 && c > 256 {
+		t.pending = nil
+		return
+	}
+	if c >= 1024 && n*4 <= c {
+		shrunk := make([]kafkaOffsetSlot, n)
+		copy(shrunk, t.pending)
+		t.pending = shrunk
+	}
 }
 
 func (t *kafkaPartitionTracker) enqueueBatch(records []*kgo.Record) int {
@@ -147,6 +162,7 @@ func (t *kafkaPartitionTracker) markDoneOffsets(offsets []int64) bool {
 		rem := len(t.pending) - pop
 		copy(t.pending, t.pending[pop:])
 		t.pending = t.pending[:rem]
+		t.maybeShrinkPendingLocked()
 	}
 	return advanced
 }
@@ -756,7 +772,7 @@ func (r *kafkaConsumerRunner) drainKeyQueue(pr *kafkaPartitionRuntime, kq *kafka
 			for i := rem; i < len(kq.items); i++ {
 				kq.items[i] = nil
 			}
-			kq.items = kq.items[:rem]
+			kq.items = maybeShrinkRecordQueue(kq.items[:rem])
 			kq.mu.Unlock()
 			continue
 		}
@@ -773,9 +789,23 @@ func (r *kafkaConsumerRunner) drainKeyQueue(pr *kafkaPartitionRuntime, kq *kafka
 		rem := len(kq.items) - 1
 		copy(kq.items, kq.items[1:])
 		kq.items[rem] = nil
-		kq.items = kq.items[:rem]
+		kq.items = maybeShrinkRecordQueue(kq.items[:rem])
 		kq.mu.Unlock()
 	}
+}
+
+func maybeShrinkRecordQueue(items []*kgo.Record) []*kgo.Record {
+	n := len(items)
+	c := cap(items)
+	if n == 0 && c > 256 {
+		return nil
+	}
+	if c >= 1024 && n*4 <= c {
+		shrunk := make([]*kgo.Record, n)
+		copy(shrunk, items)
+		return shrunk
+	}
+	return items
 }
 
 func (r *kafkaConsumerRunner) acquireSlot(ctx context.Context) bool {
