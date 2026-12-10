@@ -96,7 +96,7 @@ fi
 exit 0
 EOF
 chmod +x "$success_bin/go"
-TMPDIR="$tmp_dir" PATH="$success_bin:$PATH" "$CI_SCRIPT" required/quick >"$tmp_dir/temp.out" 2>&1
+env -u CI_ARTIFACT_DIR TMPDIR="$tmp_dir" PATH="$success_bin:$PATH" "$CI_SCRIPT" required/quick >"$tmp_dir/temp.out" 2>&1
 temporary_log="$(LC_ALL=C sed -n 's/.* log="\([^"]*\)"$/\1/p' "$tmp_dir/temp.out")"
 [[ -n "$temporary_log" ]] || fail "无法从 END 元数据解析临时日志路径"
 [[ ! -e "$(dirname "$temporary_log")" ]] || fail "未设置 CI_ARTIFACT_DIR 时临时目录未清理"
@@ -116,7 +116,7 @@ if [[ "${CI_CONTRACT_SKIP_SELF_TEST:-0}" != "1" ]]; then
   awk '{ print; if ($0 == "  quick)") print "    rtk go test ./..." }' \
     "$ROOT/scripts/test.sh" >"$polluted_test_script"
   set +e
-  CI_CONTRACT_TEST_SCRIPT="$polluted_test_script" CI_CONTRACT_SKIP_SELF_TEST=1 \
+  env -u CI_ARTIFACT_DIR CI_CONTRACT_TEST_SCRIPT="$polluted_test_script" CI_CONTRACT_SKIP_SELF_TEST=1 \
     "$ROOT/scripts/test-ci-contract.sh" >"$tmp_dir/polluted.out" 2>&1
   polluted_status=$?
   set -e
