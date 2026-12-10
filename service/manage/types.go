@@ -16,12 +16,21 @@ func RouterInfo(own interface{}) *st.RouterInfo {
 		name = name[:index]
 	}
 	ioh := own.(st.IPackRouterHook)
-	manageName := strings.ToLower(utils.GetTypeName(ioh.GetInstance()))
-	return router.NewRouterInfoWithOptions(own, pack, tname,
+	owner := unwrapManageOwner(ioh.GetInstance())
+	if owner == nil {
+		owner = ioh.GetInstance()
+	}
+	manageName := strings.ToLower(utils.GetTypeName(owner))
+	opts := make([]router.RouterInfoOption, 0, 4)
+	if svcName := resolveManageServiceName(owner); svcName != "" {
+		opts = append(opts, router.WithServiceName(svcName))
+	}
+	opts = append(opts,
 		router.WithPathResolver(func(info *st.RouterInfo) string {
 			return "/api/manage/" + info.GetServiceName() + "/" + manageName + "/" + name
 		}),
 		router.WithAuth(true),
 		router.WithPathType(st.ManageType),
 	)
+	return router.NewRouterInfoWithOptions(own, pack, tname, opts...)
 }

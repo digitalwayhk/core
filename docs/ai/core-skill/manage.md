@@ -480,6 +480,37 @@ func (own *OrderManage) GetLocaleTitle(locale string) string {
 
 自定义命令不在表内，`Title` 保持类型名。需要在 Manage 之外按指定语言生成命令时用 `manage.RouterToLocaleCommand(info, current)`；`manage.RouterToCommand(info)` 等价于默认语言。
 
+## 显式声明 Manage 所属服务名（`IManageServiceName`）
+
+当独立微服务仓库的模块/目录名（例如 `position-service`）与注册的稳定服务名（例如 `positions`）不一致时，默认按包路径推断会把 Manage 路由注册到目录名路径。消费方无需再为 `View`/`Search`/`Add`/`Edit`/`Remove` 手写路由包装器，只需通过以下任一官方加性入口声明稳定服务名：
+
+1. **在服务级公共 `ServiceManage[T]` 基座实现 `IManageServiceName` 接口**（推荐用于全服务多 Manage 复用）：
+
+```go
+func (*ServiceManage[T]) ManageServiceName() string {
+	return contract.ServiceName // 例如 "positions"
+}
+```
+
+2. **在构造 `ManageService[T]` / `HookedManageService[T]` 时调用 `SetServiceName` 或 `WithManageServiceName`**：
+
+```go
+own.ManageService = manage.WithManageServiceName(manage.NewManageService[Order](own), "positions")
+// 或者对 HookedManageService:
+own.HookedManageService = manage.NewHookedManageService[Order](own)
+own.SetServiceName("positions")
+```
+
+框架在 `manage.RouterInfo` 构建标准 CRUD 与嵌入 `manage.Operation[T]` 的自定义按钮路由时，会统一应用 `router.WithServiceName(...)` 生成 `/api/manage/<service>/<manage>/<cmd>` 并在 `ViewModel.ServiceName` 中返回一致的服务名。
+
+### 视图外键推断规则
+
+`View` 生成字段 schema 时：
+
+- 可空标量指针（如 `*string`、`*int`、`*bool`、`*uint`、`*float64`、`*time.Time`、`*decimal.Decimal`）按普通字段类型输出，不会误触发外键推断或错误日志；
+- 结构体与结构体指针字段仅在模型存在对应外键属性（显式 `gorm:"foreignKey:...;references:..."` 或隐式 `<Field>ID`）时生成 `ForeignModel`；普通嵌套值结构体或运行期辅助指针静默跳过；
+- 仅当开发者显式声明了 `foreignKey:`/`references:` 但目标字段名在模型上不存在时，才记录错误日志并返回空外键配置。
+
 ---
 
 ## 存储类型透明

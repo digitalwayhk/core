@@ -1,6 +1,8 @@
 package manage
 
 import (
+	"strings"
+
 	"github.com/digitalwayhk/core/pkg/persistence/entity"
 	pt "github.com/digitalwayhk/core/pkg/persistence/types"
 	st "github.com/digitalwayhk/core/pkg/server/types"
@@ -55,6 +57,12 @@ type IGetDefaultItemsWithRequest[T pt.IModel] interface {
 	GetDefaultItemsWithRequest(req st.IRequest) []*T
 }
 
+// IManageServiceName 允许 Manage 控制器或服务级公共基座显式声明稳定的所属服务名，
+// 解决模块目录名（如 position-service）与服务注册名（如 positions）不一致时需手写路由包装器的问题。
+type IManageServiceName interface {
+	ManageServiceName() string
+}
+
 type ManageService[T pt.IModel] struct {
 	View    *View[T]
 	Search  *Search[T]
@@ -64,7 +72,8 @@ type ManageService[T pt.IModel] struct {
 	Submit  *Submit[T]
 	Release *Release[T]
 	// Deprecated: 已废弃，仅保留用于源码兼容；请使用各 hook 的 req 参数。
-	Req st.IRequest
+	Req         st.IRequest
+	serviceName string
 }
 
 func NewManageService[T pt.IModel](instance interface{}) *ManageService[T] {
@@ -77,6 +86,42 @@ func NewManageService[T pt.IModel](instance interface{}) *ManageService[T] {
 	own.Submit = NewSubmit[T](instance)
 	own.Release = NewRelease[T](instance)
 	return own
+}
+
+// WithManageServiceName 链式设置 ManageService 的显式服务名并返回原实例。
+func WithManageServiceName[T pt.IModel](svc *ManageService[T], serviceName string) *ManageService[T] {
+	if svc != nil {
+		svc.SetServiceName(serviceName)
+	}
+	return svc
+}
+
+// SetServiceName 显式设置该 Manage 控制器所属的服务名（用于路由服务归属和 /api/manage/<service>/... 路径前缀）。
+func (own *ManageService[T]) SetServiceName(serviceName string) {
+	if own == nil {
+		return
+	}
+	own.serviceName = strings.TrimSpace(serviceName)
+}
+
+// ManageServiceName 返回显式设置的服务名；子结构体可通过重写本方法提供声明式服务名。
+func (own *ManageService[T]) ManageServiceName() string {
+	if own == nil {
+		return ""
+	}
+	return strings.TrimSpace(own.serviceName)
+}
+
+func resolveManageServiceName(instance interface{}) string {
+	owner := unwrapManageOwner(instance)
+	if owner == nil {
+		owner = instance
+	}
+	namer, ok := owner.(IManageServiceName)
+	if !ok {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(namer.ManageServiceName()))
 }
 func (own *ManageService[T]) Routers() []st.IRouter {
 	return []st.IRouter{
