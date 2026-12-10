@@ -25,6 +25,11 @@ func (p *Postgres) tableKey(db *gorm.DB, name string, model interface{}) (TableC
 	return TableCacheKey{DBPath: storageIdentity(p.config, name), TableName: modelTableName(db.NamingStrategy, t)}, nil
 }
 
+// EnsureModelSchema 在服务启动阶段（非事务中）完成模型建库、建表与加性补列预热。
+func (p *Postgres) EnsureModelSchema(model interface{}) error {
+	return p.HasTable(model)
+}
+
 // HasTable 按跨进程锁初始化表、缺失列与索引；任一失败均阻止启动。
 func (p *Postgres) HasTable(model interface{}) error {
 	p.mu.Lock()

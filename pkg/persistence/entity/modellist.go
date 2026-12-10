@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sync/atomic"
 
 	"github.com/digitalwayhk/core/pkg/persistence/database/oltp"
 	"github.com/digitalwayhk/core/pkg/persistence/types"
@@ -14,6 +15,23 @@ import (
 	"github.com/shopspring/decimal"
 	"github.com/zeromicro/go-zero/core/logx"
 )
+
+// ErrExplicitAdapterRequired 表示启用显式适配器模式后，ModelList 缺少 IDataAction 且禁止静默回落本地 SQLite。
+var ErrExplicitAdapterRequired = errors.New("explicit IDataAction adapter is required")
+
+var requireExplicitAdapter atomic.Bool
+
+// SetRequireExplicitAdapter 开启或关闭 ModelList 显式适配器检查。
+// 开启后，当 ModelList 的 IDataAction 为 nil 时，不再静默创建或回落到进程全局本地 SQLite 实例，
+// 而是返回一个 fail-closed 适配器，在任意读写入口直接返回 wrapped ErrExplicitAdapterRequired 错误。
+func SetRequireExplicitAdapter(enabled bool) {
+	requireExplicitAdapter.Store(enabled)
+}
+
+// RequireExplicitAdapterEnabled 返回当前是否禁止 ModelList 在缺少适配器时静默回落到本地 SQLite。
+func RequireExplicitAdapterEnabled() bool {
+	return requireExplicitAdapter.Load()
+}
 
 func GetGlobalSqliteInstance(name string) *oltp.Sqlite {
 	return oltp.GetSharedSqliteInstance(name)
@@ -699,13 +717,63 @@ func (own *ModelList[T]) Save() error {
 	return nil
 }
 func (own *ModelList[T]) GetDBAdapter(item *types.SearchItem) types.IDataAction {
-	if own.ada == nil && item != nil && item.Model != nil {
-		if name := getdbname(item.Model); name != "" {
-			own.ada = GetGlobalSqliteInstance(name)
+	if own.ada == nil {
+		if RequireExplicitAdapterEnabled() {
+			return newStrictUnboundDataAction(own.entityType, item)
+		}
+		if item != nil && item.Model != nil {
+			if name := getdbname(item.Model); name != "" {
+				own.ada = GetGlobalSqliteInstance(name)
+			}
 		}
 	}
 	return own.ada
 }
+
+type strictUnboundDataAction struct {
+	modelName string
+}
+
+func newStrictUnboundDataAction(entityType reflect.Type, item *types.SearchItem) strictUnboundDataAction {
+	name := ""
+	if item != nil && item.Model != nil {
+		name = utils.GetTypeName(item.Model)
+	}
+	if name == "" && entityType != nil {
+		name = entityType.Name()
+	}
+	if name == "" {
+		name = "unknown"
+	}
+	return strictUnboundDataAction{modelName: name}
+}
+
+func (a strictUnboundDataAction) err() error {
+	return fmt.Errorf("%w: model %s ModelList has nil IDataAction (implicit local SQLite fallback is disabled)", ErrExplicitAdapterRequired, a.modelName)
+}
+
+func (a strictUnboundDataAction) Transaction() error { return a.err() }
+func (a strictUnboundDataAction) Load(*types.SearchItem, interface{}) error {
+	return a.err()
+}
+func (a strictUnboundDataAction) Insert(interface{}) error { return a.err() }
+func (a strictUnboundDataAction) Update(interface{}) error { return a.err() }
+func (a strictUnboundDataAction) Delete(interface{}) error { return a.err() }
+func (a strictUnboundDataAction) Raw(string, interface{}) error {
+	return a.err()
+}
+func (a strictUnboundDataAction) Exec(string, interface{}) error { return a.err() }
+func (a strictUnboundDataAction) GetModelDB(interface{}) (interface{}, error) {
+	return nil, a.err()
+}
+func (a strictUnboundDataAction) Commit() error         { return a.err() }
+func (a strictUnboundDataAction) GetRunDB() interface{} { return nil }
+func (a strictUnboundDataAction) Rollback() error       { return a.err() }
+func (a strictUnboundDataAction) EnsureModelSchema(interface{}) error {
+	return a.err()
+}
+func (a strictUnboundDataAction) HasTable(interface{}) error  { return a.err() }
+func (a strictUnboundDataAction) GetDBName(interface{}) error { return a.err() }
 func (own *ModelList[T]) SetDBAdapter(ada types.IDataAction) {
 	own.ada = ada
 }

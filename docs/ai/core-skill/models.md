@@ -180,22 +180,28 @@ MySQL 运行期复用 `database/sql` 连接池句柄，每次 CRUD 前不再额�
 
 ### `models/schema` 是事务前预热，不是 DDL 层
 
-`models/schema` 包的 `EnsureStorage()` 不是业务 DDL 层；它只在服务启动阶段对每个模型做一次空 `Load`，借框架自动建表机制建立或补齐表：
+`models/schema` 包的 `EnsureStorage()` 不是业务 DDL 层；推荐使用框架提供的 `oltp.EnsureModels(action, models...)` 一等预热入口在服务启动阶段统一完成建库、建表和加性补列，替代手工拼接假 `Load` 查询的样板代码：
 
 ```go
-// EnsureModel 确保模型表已创建。
-func EnsureModel(model interface{}) error {
-	ensureMu.Lock()
-	defer ensureMu.Unlock()
-	t := reflect.TypeOf(model)
-	if t == nil || t.Kind() != reflect.Ptr {
-		return errors.New("模型类型无效")
-	}
-	return Get().Load(NewSearch(model, 1), reflect.New(reflect.SliceOf(t)).Interface())
+// EnsureStorage 在服务接受请求和开启任何业务事务之前显式预热全部模型表。
+func EnsureStorage() error {
+	return oltp.EnsureModels(
+		getDataAction(),
+		NewSupplier(),
+		NewProduct(),
+		NewOrder(),
+	)
 }
 ```
 
-每个服务都必须提供这一启动初始化入口。模型较少时可直接放在根 `models.EnsureStorage()`；模型按语义拆包后使用 `models/schema` 统一枚举。事务开启后绝不能再触发 DDL，`RunInTransaction` 也不得接收或调用 `ensureStorage`。
+对于仅传递基础 `types.IDataAction` 接口的测试桩或旧适配器，`oltp.EnsureModels` 会平滑回退到结构指针切片空 `Load` 预热；对 `oltp.Sqlite`、`oltp.MySQL`、`oltp.Postgres` 原生适配器则直接调用其 `ISchemaEnsurer.EnsureModelSchema`（并在事务内拒绝执行）。
+
+如果需要在工程或测试阶段第一时间暴露“漏调 `EnsureStorage()`”或“未显式注入 `IDataAction`”，可启用框架内置的可选严格模式（默认关闭以保持既有项目兼容）：
+
+- `oltp.SetStrictSchema(true)` 或在单个 `Sqlite` / `MySQL` (`Config`) / `Postgres` 实例上设置 `StrictSchema = true`：运行时读写遇到未预热表直接返回包装 `oltp.ErrSchemaNotInitialized` 的 fail-closed 错误，禁止在请求期静默建表或补列。
+- `entity.SetRequireExplicitAdapter(true)`：`ModelList[T]` 缺少 `IDataAction`（`nil`）时直接返回包装 `entity.ErrExplicitAdapterRequired` 的 fail-closed 适配器，禁止静默创建进程级本地 SQLite `db/` 文件。
+
+每个服务都必须提供 `EnsureStorage()` 启动初始化入口并接入 `IInitializeService.Initialize()`。模型较少时可直接放在根 `models.EnsureStorage()`；模型按语义拆包后使用 `models/schema` 统一枚举。事务开启后绝不能再触发 DDL，`RunInTransaction` 也不得接收或调用 `ensureStorage`。
 
 ## 模型持久化边界与双路径访问
 

@@ -21,13 +21,14 @@ import (
 
 // Postgres 实现模型数据访问。非事务访问并发共池，事务必须使用 Clone。
 type Postgres struct {
-	config      types.StorageConfig
-	mu          sync.Mutex
-	db          *gorm.DB
-	tx          *gorm.DB
-	txRequested bool
-	txDBName    string
-	initialized *sync.Map
+	config       types.StorageConfig
+	StrictSchema bool
+	mu           sync.Mutex
+	db           *gorm.DB
+	tx           *gorm.DB
+	txRequested  bool
+	txDBName     string
+	initialized  *sync.Map
 }
 
 // NewPostgres 创建懒连接的 PostgreSQL action，并复制配置防止调用方修改。
@@ -40,8 +41,13 @@ func NewPostgres(c types.StorageConfig) *Postgres {
 // Clone 只共享不可变配置与连接池，不继承活动事务。
 func (p *Postgres) Clone() types.IDataAction {
 	clone := NewPostgres(p.config)
+	clone.StrictSchema = p.StrictSchema
 	clone.initialized = p.initialized
 	return clone
+}
+
+func (p *Postgres) isStrictSchema() bool {
+	return p.StrictSchema || StrictSchemaEnabled()
 }
 
 // GetMaxOpenConns 为可靠写提供实际连接并发预算。
@@ -247,7 +253,13 @@ func (p *Postgres) ready(model interface{}) (*gorm.DB, string, error) {
 		if _, ok := p.initialized.Load(key); ok {
 			return db, name, nil
 		}
-		return nil, name, fmt.Errorf("model storage is not initialized; call EnsureStorage before transaction")
+		return nil, name, fmt.Errorf("%w; call EnsureStorage before transaction", ErrSchemaNotInitialized)
+	}
+	if p.isStrictSchema() {
+		if _, ok := p.initialized.Load(key); ok {
+			return db, name, nil
+		}
+		return nil, name, fmt.Errorf("%w: table %s (call oltp.EnsureModels in EnsureStorage before serving requests)", ErrSchemaNotInitialized, key.TableName)
 	}
 	if err := p.HasTable(originalModel); err != nil {
 		return nil, name, err
@@ -464,30 +476,4 @@ func (p *Postgres) Exec(query string, data interface{}) error {
 }
 
 var _ types.IDataBase = (*Postgres)(nil)
-
-func prepareRowHashes(data interface{}) {
-	if data == nil {
-		return
-	}
-	if row, ok := data.(types.IRowCode); ok {
-		row.SetHashcode(row.GetHash())
-		return
-	}
-	v := reflect.ValueOf(data)
-	for v.Kind() == reflect.Ptr {
-		if v.IsNil() {
-			return
-		}
-		v = v.Elem()
-	}
-	if v.Kind() == reflect.Slice || v.Kind() == reflect.Array {
-		for i := 0; i < v.Len(); i++ {
-			value := v.Index(i)
-			if value.CanAddr() && value.Kind() != reflect.Ptr {
-				prepareRowHashes(value.Addr().Interface())
-			} else {
-				prepareRowHashes(value.Interface())
-			}
-		}
-	}
-}
+var _ types.ISchemaEnsurer = (*Postgres)(nil)
