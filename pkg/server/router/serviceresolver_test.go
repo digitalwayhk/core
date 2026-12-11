@@ -751,3 +751,98 @@ func TestServiceResolverThrottledInlineRefreshDiscoversNewNodes(t *testing.T) {
 	assert.Equal(t, "trades-inst-2", byInst2.ServiceInstanceID)
 	assert.Equal(t, int32(3), provider.listCalls.Load())
 }
+
+func TestServiceResolver_KeyedRouteHints(t *testing.T) {
+	provider := cluster.NewLocalProvider(time.Minute, time.Minute, time.Minute)
+	provider.Start()
+	defer provider.Close()
+	ctx := context.Background()
+
+	tradesNodes := []*cluster.NodeInfo{
+		{ID: "trades-1-1-inst-a", ServiceName: "trades", ServiceInstanceID: "inst-a", DataCenterID: 1, MachineID: 1, Address: "192.168.0.113", Port: 18085, GRPCPort: 28085},
+		{ID: "trades-1-2-inst-b", ServiceName: "trades", ServiceInstanceID: "inst-b", DataCenterID: 1, MachineID: 2, Address: "192.168.0.59", Port: 18085, GRPCPort: 28085},
+		{ID: "trades-1-3-inst-c", ServiceName: "trades", ServiceInstanceID: "inst-c", DataCenterID: 1, MachineID: 3, Address: "192.168.0.185", Port: 18085, GRPCPort: 28085},
+	}
+	positionsNodes := []*cluster.NodeInfo{
+		{ID: "positions-1-1-pos-a", ServiceName: "positions", ServiceInstanceID: "pos-a", DataCenterID: 1, MachineID: 1, Address: "192.168.0.113", Port: 18084, GRPCPort: 28084},
+		{ID: "positions-1-2-pos-b", ServiceName: "positions", ServiceInstanceID: "pos-b", DataCenterID: 1, MachineID: 2, Address: "192.168.0.59", Port: 18084, GRPCPort: 28084},
+	}
+	for _, n := range append(tradesNodes, positionsNodes...) {
+		require.NoError(t, provider.Register(ctx, n))
+	}
+
+	resolver := NewServiceResolver(provider, func(string) *ServiceContext { return nil })
+	defer resolver.Close()
+	resolver.SetKeyedRouteHints(map[string]map[string]string{
+		"Trades": {
+			"market:876284043331525": "192.168.0.113",
+			"market:876284382902213": "192.168.0.59",
+			"market:876289607116741": "192.168.0.185",
+		},
+	})
+
+	// 1. 已配置 hints 的 trades 服务严格按 1:1:1 路由。
+	r1, err := resolver.ResolveWithKey(ctx, "trades", "market:876284043331525")
+	require.NoError(t, err)
+	assert.Equal(t, "192.168.0.113", r1.Info.TargetAddress)
+
+	r2, err := resolver.ResolveWithKey(ctx, "trades", "market:876284382902213")
+	require.NoError(t, err)
+	assert.Equal(t, "192.168.0.59", r2.Info.TargetAddress)
+
+	r3, err := resolver.ResolveWithKey(ctx, "trades", "market:876289607116741")
+	require.NoError(t, err)
+	assert.Equal(t, "192.168.0.185", r3.Info.TargetAddress)
+
+	// 2. ServiceContext.OwnsServiceKey 与 ResolveWithKey 完全一致。
+	scC := &ServiceContext{Service: &types.Service{Name: "trades"}, ServiceInstanceID: "inst-c", ServiceResolver: resolver}
+	owns3, err := scC.OwnsServiceKey(ctx, "trades", "market:876289607116741")
+	require.NoError(t, err)
+	assert.True(t, owns3)
+	owns1, err := scC.OwnsServiceKey(ctx, "trades", "market:876284043331525")
+	require.NoError(t, err)
+	assert.False(t, owns1)
+
+	// 3. 未配置 hints 的 positions 服务继续使用 ConsistentHashBalancer。
+	wantPos, err := cluster.NewConsistentHashBalancer().Pick(ctx, positionsNodes, cluster.BalanceHint{HashKey: "market:77"})
+	require.NoError(t, err)
+	gotPos, err := resolver.ResolveWithKey(ctx, "positions", "market:77")
+	require.NoError(t, err)
+	assert.Equal(t, wantPos.Address, gotPos.Info.TargetAddress)
+}
+
+type watchContextRecordingProvider struct {
+	silentWatchDiscoveryProvider
+	watchCtxMu sync.Mutex
+	watchCtxs  []context.Context
+}
+
+func (p *watchContextRecordingProvider) Watch(ctx context.Context, serviceName string, _ func([]*cluster.NodeInfo)) (func(), error) {
+	p.watchCtxMu.Lock()
+	p.watchCtxs = append(p.watchCtxs, ctx)
+	p.watchCtxMu.Unlock()
+	return func() {}, nil
+}
+
+func TestServiceResolverCloseCancelsWatchContext(t *testing.T) {
+	provider := &watchContextRecordingProvider{}
+	require.NoError(t, provider.Register(context.Background(), &cluster.NodeInfo{
+		ID:          "orders-1",
+		ServiceName: "orders",
+		Address:     "127.0.0.1",
+		Port:        8080,
+	}))
+	resolver := NewServiceResolver(provider, func(string) *ServiceContext { return nil })
+
+	_, err := resolver.Resolve(context.Background(), "orders")
+	require.NoError(t, err)
+
+	provider.watchCtxMu.Lock()
+	require.Len(t, provider.watchCtxs, 1)
+	watchCtx := provider.watchCtxs[0]
+	provider.watchCtxMu.Unlock()
+	require.NoError(t, watchCtx.Err())
+
+	resolver.Close()
+	assert.ErrorIs(t, watchCtx.Err(), context.Canceled)
+}

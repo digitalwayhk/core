@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -34,6 +35,7 @@ type ClusterConfig struct {
 	Discovery             ClusterDiscoveryConfig          `json:",optional"`
 	Shard                 ClusterShardConfig              `json:",optional"`
 	Services              map[string]ClusterServiceConfig `json:",optional"`
+	KeyedRouteHints       map[string]map[string]string    `json:",optional"`
 	Providers             ClusterProviderConfig           `json:",optional"`
 }
 
@@ -237,6 +239,27 @@ func (c *ClusterConfig) Validate() error {
 	}
 	if len(c.Services) != 0 {
 		return fmt.Errorf("cluster.services has %d entries but is not implemented; remove all service entries", len(c.Services))
+	}
+	if len(c.KeyedRouteHints) != 0 {
+		seenServices := make(map[string]string, len(c.KeyedRouteHints))
+		for rawService, pins := range c.KeyedRouteHints {
+			service := strings.ToLower(strings.TrimSpace(rawService))
+			if service == "" {
+				return errors.New("cluster.keyedRouteHints service name must not be empty")
+			}
+			if prev, exists := seenServices[service]; exists {
+				return fmt.Errorf("cluster.keyedRouteHints has duplicate service %q (conflicts with %q)", rawService, prev)
+			}
+			seenServices[service] = rawService
+			for rawKey, rawTarget := range pins {
+				if strings.TrimSpace(rawKey) == "" {
+					return fmt.Errorf("cluster.keyedRouteHints[%q] contains an empty hash key", rawService)
+				}
+				if strings.TrimSpace(rawTarget) == "" {
+					return fmt.Errorf("cluster.keyedRouteHints[%q][%q] target must not be empty", rawService, rawKey)
+				}
+			}
+		}
 	}
 
 	if c.Providers.Consul.Prefix != "" && c.Providers.Consul.Prefix != DefaultClusterConsulPrefix {

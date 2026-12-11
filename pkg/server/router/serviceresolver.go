@@ -39,14 +39,15 @@ type resolverEntry struct {
 // ServiceResolver 把服务名解析为同进程 ServiceContext 或集群健康节点。
 // 它不拥有 ClusterProvider，只负责维护按目标服务划分的 Watch 快照。
 type ServiceResolver struct {
-	mu        sync.RWMutex
-	provider  cluster.DiscoveryProvider
-	local     func(string) *ServiceContext
-	balancer  cluster.LoadBalancer
-	keyed     cluster.LoadBalancer
-	entries   map[string]*resolverEntry
-	protocols map[string]struct{}
-	closed    bool
+	mu             sync.RWMutex
+	provider       cluster.DiscoveryProvider
+	local          func(string) *ServiceContext
+	balancer       cluster.LoadBalancer
+	keyed          cluster.LoadBalancer
+	keyedByService map[string]cluster.LoadBalancer
+	entries        map[string]*resolverEntry
+	protocols      map[string]struct{}
+	closed         bool
 }
 
 func NewServiceResolver(provider cluster.DiscoveryProvider, local func(string) *ServiceContext, protocols ...string) *ServiceResolver {
@@ -54,14 +55,33 @@ func NewServiceResolver(provider cluster.DiscoveryProvider, local func(string) *
 		local = func(string) *ServiceContext { return nil }
 	}
 	resolver := &ServiceResolver{
-		provider: provider,
-		local:    local,
-		balancer: cluster.NewRoundRobinBalancer(),
-		keyed:    cluster.NewConsistentHashBalancer(),
-		entries:  make(map[string]*resolverEntry),
+		provider:       provider,
+		local:          local,
+		balancer:       cluster.NewRoundRobinBalancer(),
+		keyed:          cluster.NewConsistentHashBalancer(),
+		keyedByService: make(map[string]cluster.LoadBalancer),
+		entries:        make(map[string]*resolverEntry),
 	}
 	resolver.SetProtocols(protocols...)
 	return resolver
+}
+
+// SetKeyedRouteHints configures per-service pinned keyed route hints with consistent-hash fallback.
+func (r *ServiceResolver) SetKeyedRouteHints(hints map[string]map[string]string) {
+	if r == nil {
+		return
+	}
+	next := make(map[string]cluster.LoadBalancer, len(hints))
+	for rawService, pins := range hints {
+		service := strings.ToLower(strings.TrimSpace(rawService))
+		if service == "" || len(pins) == 0 {
+			continue
+		}
+		next[service] = cluster.NewPinnedConsistentHashBalancer(pins)
+	}
+	r.mu.Lock()
+	r.keyedByService = next
+	r.mu.Unlock()
 }
 
 // SetProtocols 设置当前调用方允许使用的协议集合。空集合保持旧行为，允许所有过渡协议。
@@ -191,12 +211,14 @@ func (r *ServiceResolver) resolve(ctx context.Context, serviceName, hashKey stri
 	r.mu.RLock()
 	nodes := entry.nodes
 	protocols := r.protocols
+	svcKeyed := r.keyedByService[serviceName]
 	r.mu.RUnlock()
 	healthy := filterHealthyNodes(nodes, protocols)
 	if len(healthy) == 0 {
 		if refreshed := r.refreshEntryIfNeeded(ctx, serviceName, entry); refreshed != nil {
 			r.mu.RLock()
 			protocols = r.protocols
+			svcKeyed = r.keyedByService[serviceName]
 			r.mu.RUnlock()
 			healthy = filterHealthyNodes(refreshed, protocols)
 		}
@@ -207,7 +229,11 @@ func (r *ServiceResolver) resolve(ctx context.Context, serviceName, hashKey stri
 	balancer := r.balancer
 	hint := cluster.BalanceHint{}
 	if hashKey != "" {
-		balancer = r.keyed
+		if svcKeyed != nil {
+			balancer = svcKeyed
+		} else {
+			balancer = r.keyed
+		}
 		hint.HashKey = hashKey
 	}
 	node, err := balancer.Pick(ctx, healthy, hint)
@@ -272,7 +298,8 @@ func (r *ServiceResolver) ensureEntry(ctx context.Context, serviceName string) (
 	}
 	entry := &resolverEntry{nodes: cloneResolverNodes(nodes)}
 	entry.lastRefreshNanos.Store(time.Now().UnixNano())
-	cancel, err := r.provider.Watch(context.Background(), serviceName, func(updated []*cluster.NodeInfo) {
+	watchCtx, watchCancel := context.WithCancel(context.Background())
+	cancel, err := r.provider.Watch(watchCtx, serviceName, func(updated []*cluster.NodeInfo) {
 		r.mu.Lock()
 		if current := r.entries[serviceName]; current != nil && !r.closed {
 			current.nodes = cloneResolverNodes(updated)
@@ -280,9 +307,15 @@ func (r *ServiceResolver) ensureEntry(ctx context.Context, serviceName string) (
 		r.mu.Unlock()
 	})
 	if err != nil {
+		watchCancel()
 		return nil, fmt.Errorf("%w: watch %s: %v", ErrTargetServiceUnavailable, serviceName, err)
 	}
-	entry.cancel = cancel
+	entry.cancel = func() {
+		watchCancel()
+		if cancel != nil {
+			cancel()
+		}
+	}
 	r.entries[serviceName] = entry
 	return entry, nil
 }

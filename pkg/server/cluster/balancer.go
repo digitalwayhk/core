@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -164,6 +165,99 @@ func consistentHashNodeIdentity(node *NodeInfo) string {
 		return node.ID
 	}
 	return fmt.Sprintf("%s\x00%s\x00%d\x00%d", node.ServiceName, node.Address, node.Port, node.GRPCPort)
+}
+
+// ---- pinned consistent-hash ----
+
+// PinnedConsistentHashBalancer allows explicit HashKey-to-target pinning on top of ConsistentHashBalancer.
+// If no pin matches or the pinned node is not among healthy candidates, it falls back cleanly to ConsistentHashBalancer.
+type PinnedConsistentHashBalancer struct {
+	pins     map[string]string
+	fallback *ConsistentHashBalancer
+}
+
+// NewPinnedConsistentHashBalancer constructs a balancer with defensive copies of key-to-target route hints.
+func NewPinnedConsistentHashBalancer(pins map[string]string) *PinnedConsistentHashBalancer {
+	copied := make(map[string]string, len(pins))
+	for rawKey, rawTarget := range pins {
+		k := strings.TrimSpace(rawKey)
+		t := strings.TrimSpace(rawTarget)
+		if k == "" || t == "" {
+			continue
+		}
+		copied[k] = t
+	}
+	return &PinnedConsistentHashBalancer{
+		pins:     copied,
+		fallback: NewConsistentHashBalancer(),
+	}
+}
+
+// Pick selects the healthy pinned candidate when present, otherwise delegates to ConsistentHashBalancer.
+func (b *PinnedConsistentHashBalancer) Pick(ctx context.Context, candidates []*NodeInfo, hint BalanceHint) (*NodeInfo, error) {
+	if len(candidates) == 0 {
+		return nil, ErrEmptyCandidates
+	}
+	if b != nil && len(b.pins) > 0 && hint.HashKey != "" {
+		if target := b.pins[hint.HashKey]; target != "" {
+			var selected *NodeInfo
+			for _, candidate := range candidates {
+				if !nodeMatchesPin(candidate, target) {
+					continue
+				}
+				if selected == nil {
+					selected = candidate
+					continue
+				}
+				if consistentHashNodeIdentity(candidate) < consistentHashNodeIdentity(selected) {
+					selected = candidate
+				}
+			}
+			if selected != nil {
+				return selected, nil
+			}
+		}
+	}
+	if b != nil && b.fallback != nil {
+		return b.fallback.Pick(ctx, candidates, hint)
+	}
+	return NewConsistentHashBalancer().Pick(ctx, candidates, hint)
+}
+
+func nodeMatchesPin(node *NodeInfo, target string) bool {
+	if node == nil || target == "" {
+		return false
+	}
+	if node.Address == target || node.ServiceInstanceID == target || node.ID == target {
+		return true
+	}
+	if strings.IndexByte(target, ':') < 0 {
+		return false
+	}
+	return matchHostPort(node.Address, node.GRPCPort, target) || matchHostPort(node.Address, node.Port, target)
+}
+
+func matchHostPort(host string, port int, target string) bool {
+	if host == "" || port <= 0 {
+		return false
+	}
+	var buf [16]byte
+	portBytes := strconv.AppendInt(buf[:0], int64(port), 10)
+	needLen := len(portBytes) + 1
+	if len(target) <= needLen || target[len(target)-needLen] != ':' {
+		return false
+	}
+	tail := target[len(target)-len(portBytes):]
+	for i := 0; i < len(portBytes); i++ {
+		if tail[i] != portBytes[i] {
+			return false
+		}
+	}
+	addr := target[:len(target)-needLen]
+	if strings.IndexByte(host, ':') >= 0 {
+		return len(addr) == len(host)+2 && addr[0] == '[' && addr[len(addr)-1] == ']' && addr[1:len(addr)-1] == host
+	}
+	return addr == host
 }
 
 // ---- weighted ----

@@ -188,6 +188,86 @@ func TestConsistentHash_ZeroAllocationsAndUniformity(t *testing.T) {
 	}
 }
 
+// TestPinnedConsistentHash_PinsAndFallsBackCleanly 验证低基数 key 确定性 pin 到 1:1:1、顺序无关、单节点故障零抖动回退及零分配。
+func TestPinnedConsistentHash_PinsAndFallsBackCleanly(t *testing.T) {
+	ctx := testCtx()
+	nodeA := &cluster.NodeInfo{ID: "trades-a", ServiceName: "trades", ServiceInstanceID: "inst-a", Address: "192.168.0.113", Port: 18085, GRPCPort: 28085}
+	nodeB := &cluster.NodeInfo{ID: "trades-b", ServiceName: "trades", ServiceInstanceID: "inst-b", Address: "192.168.0.59", Port: 18085, GRPCPort: 28085}
+	nodeC := &cluster.NodeInfo{ID: "trades-c", ServiceName: "trades", ServiceInstanceID: "inst-c", Address: "192.168.0.185", Port: 18085, GRPCPort: 28085}
+
+	nodesForward := []*cluster.NodeInfo{nodeA, nodeB, nodeC}
+	nodesReverse := []*cluster.NodeInfo{nodeC, nodeB, nodeA}
+
+	b := cluster.NewPinnedConsistentHashBalancer(map[string]string{
+		"market:876284043331525": "192.168.0.113",
+		"market:876284382902213": "192.168.0.59:28085",
+		"market:876289607116741": "inst-c",
+		"  ":                     "ignored",
+		"empty-target":           "   ",
+	})
+
+	// 1. 严格 1:1:1 映射且不受候选顺序影响。
+	for _, list := range [][]*cluster.NodeInfo{nodesForward, nodesReverse} {
+		p1, err := b.Pick(ctx, list, cluster.BalanceHint{HashKey: "market:876284043331525"})
+		require.NoError(t, err)
+		assert.Equal(t, "192.168.0.113", p1.Address)
+
+		p2, err := b.Pick(ctx, list, cluster.BalanceHint{HashKey: "market:876284382902213"})
+		require.NoError(t, err)
+		assert.Equal(t, "192.168.0.59", p2.Address)
+
+		p3, err := b.Pick(ctx, list, cluster.BalanceHint{HashKey: "market:876289607116741"})
+		require.NoError(t, err)
+		assert.Equal(t, "192.168.0.185", p3.Address)
+	}
+
+	// 2. IPv6 host:port pin 匹配验证。
+	ipv6Node := &cluster.NodeInfo{ID: "v6", ServiceName: "trades", Address: "::1", Port: 18085, GRPCPort: 28085}
+	ipv6Bal := cluster.NewPinnedConsistentHashBalancer(map[string]string{"k6": "[::1]:28085"})
+	pickedV6, err := ipv6Bal.Pick(ctx, []*cluster.NodeInfo{nodeA, ipv6Node}, cluster.BalanceHint{HashKey: "k6"})
+	require.NoError(t, err)
+	assert.Equal(t, "::1", pickedV6.Address)
+
+	// 3. 被 pin 节点宕机时，仅受影响 key 自动回退至 ConsistentHashBalancer，其他 2 个 key 零抖动。
+	degraded := []*cluster.NodeInfo{nodeA, nodeC}
+	wantFallback, err := cluster.NewConsistentHashBalancer().Pick(ctx, degraded, cluster.BalanceHint{HashKey: "market:876284382902213"})
+	require.NoError(t, err)
+	gotFallback, err := b.Pick(ctx, degraded, cluster.BalanceHint{HashKey: "market:876284382902213"})
+	require.NoError(t, err)
+	assert.Equal(t, wantFallback.Address, gotFallback.Address)
+
+	stayA, err := b.Pick(ctx, degraded, cluster.BalanceHint{HashKey: "market:876284043331525"})
+	require.NoError(t, err)
+	assert.Equal(t, "192.168.0.113", stayA.Address)
+	stayC, err := b.Pick(ctx, degraded, cluster.BalanceHint{HashKey: "market:876289607116741"})
+	require.NoError(t, err)
+	assert.Equal(t, "192.168.0.185", stayC.Address)
+
+	// 4. 未 pin 的 key 走 ConsistentHashBalancer。
+	wantUnpinned, err := cluster.NewConsistentHashBalancer().Pick(ctx, nodesForward, cluster.BalanceHint{HashKey: "user:42"})
+	require.NoError(t, err)
+	gotUnpinned, err := b.Pick(ctx, nodesForward, cluster.BalanceHint{HashKey: "user:42"})
+	require.NoError(t, err)
+	assert.Equal(t, wantUnpinned.Address, gotUnpinned.Address)
+
+	// 5. 热路径零堆分配（IP pin 与 host:GRPCPort pin）。
+	allocsIP := testing.AllocsPerRun(100, func() {
+		n, err := b.Pick(ctx, nodesForward, cluster.BalanceHint{HashKey: "market:876284043331525"})
+		if err != nil || n == nil {
+			t.Fatal(err)
+		}
+	})
+	assert.Zero(t, allocsIP, "PinnedConsistentHashBalancer IP pin must be zero-alloc")
+
+	allocsHostPort := testing.AllocsPerRun(100, func() {
+		n, err := b.Pick(ctx, nodesForward, cluster.BalanceHint{HashKey: "market:876284382902213"})
+		if err != nil || n == nil {
+			t.Fatal(err)
+		}
+	})
+	assert.Zero(t, allocsHostPort, "PinnedConsistentHashBalancer host:port pin must be zero-alloc")
+}
+
 // ---- Weighted ----
 
 func TestWeighted_HigherWeightPickedMore(t *testing.T) {

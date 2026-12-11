@@ -265,6 +265,59 @@ func TestClusterConfigValidate_ImplementedConfigurationRemainsSupported(t *testi
 	assert.NoError(t, c.Validate())
 }
 
+// TestClusterConfig_KeyedRouteHints 验证 KeyedRouteHints 的合法配置与非法输入拒绝规则。
+func TestClusterConfig_KeyedRouteHints(t *testing.T) {
+	valid := ClusterConfig{
+		Mode:     "on",
+		Provider: "local",
+		KeyedRouteHints: map[string]map[string]string{
+			"trades": {
+				"market:876284043331525": "192.168.0.113",
+				"market:876284382902213": "192.168.0.59",
+			},
+		},
+	}
+	require.NoError(t, valid.Validate())
+
+	badCases := []struct {
+		name  string
+		hints map[string]map[string]string
+		want  string
+	}{
+		{
+			name:  "empty service name",
+			hints: map[string]map[string]string{"  ": {"market:1": "10.0.0.1"}},
+			want:  "service name must not be empty",
+		},
+		{
+			name: "case-insensitive duplicate service",
+			hints: map[string]map[string]string{
+				"Trades": {"market:1": "10.0.0.1"},
+				"trades": {"market:2": "10.0.0.2"},
+			},
+			want: "duplicate service",
+		},
+		{
+			name:  "empty hash key",
+			hints: map[string]map[string]string{"trades": {" ": "10.0.0.1"}},
+			want:  "empty hash key",
+		},
+		{
+			name:  "empty target",
+			hints: map[string]map[string]string{"trades": {"market:1": "  "}},
+			want:  "target must not be empty",
+		},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := ClusterConfig{Mode: "auto", Provider: "local", KeyedRouteHints: tc.hints}
+			err := cfg.Validate()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+		})
+	}
+}
+
 // TestTransportConfigApplyDefaults_EmptyStruct 验证传输配置默认值。
 func TestTransportConfigApplyDefaults_EmptyStruct(t *testing.T) {
 	var tr TransportConfig

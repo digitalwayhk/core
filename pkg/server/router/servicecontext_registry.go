@@ -344,6 +344,9 @@ func initServiceContextPost(sc *ServiceContext, service types.IService, con *con
 
 	protocols := append([]string{con.Transport.Internal}, con.Transport.Fallback...)
 	sc.ServiceResolver = NewServiceResolver(sc.ClusterProvider, GetContext, protocols...)
+	if len(con.Cluster.KeyedRouteHints) > 0 {
+		sc.ServiceResolver.SetKeyedRouteHints(con.Cluster.KeyedRouteHints)
+	}
 	if sel, selErr := transport.BuildSelector(con.Transport); selErr != nil {
 		// Any error from BuildSelector means the user explicitly configured a
 		// transport protocol that cannot be built (e.g. quic, mq not yet implemented).

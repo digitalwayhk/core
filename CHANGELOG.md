@@ -28,6 +28,32 @@
 
 - 无。
 
+## [v1.18.5] - 2026-12-11
+
+### Added
+
+- 新增 `config.ClusterConfig.KeyedRouteHints`（`map[string]map[string]string`）、`cluster.PinnedConsistentHashBalancer` / `cluster.NewPinnedConsistentHashBalancer` 及 `router.ServiceResolver.SetKeyedRouteHints`：允许按服务为低基数热点 HashKey（如 `trades`/`positions` 的 `market:<id>`）固定健康首选端点以实现确定性均衡，被 pin 实例不健康时零抖动自动回退至 `ConsistentHashBalancer`，并同步更新 `CONFIG_RUNTIME_CAPABILITY_MATRIX.md`。
+
+### Changed
+
+- 优化 `nosql.PrefixedBadgerDB` disposition 写路径：缓存前缀哈希 `dispositionPrefixCached`、复用单次计算的 key/group 哈希并以 `strconv.AppendUint` + `strings.Builder` 替代热路径 `fmt.Sprintf`，保持磁盘键格式与序列化结构 100% 兼容。
+
+### Deprecated
+
+- 无。
+
+### Removed
+
+- 无。
+
+### Fixed
+
+- 修复 `router.ServiceResolver.ensureEntry` 未为 `DiscoveryProvider.Watch` 派生可取消 context、导致关闭/切换时 Consul 阻塞轮询延迟退出的问题。
+
+### Security
+
+- 无。
+
 ## [v1.18.4] - 2026-12-10
 
 ### Added

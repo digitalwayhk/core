@@ -160,6 +160,7 @@
 | `ServerConfig.Cluster.Shard.EmptyCandidatePolicy` | rejected | ClusterConfig.Validate | 非默认值返回 not implemented |
 | `ServerConfig.Cluster.Shard.KeyPriority` | rejected | ClusterConfig.Validate | 非空值返回 not implemented |
 | `ServerConfig.Cluster.Services` | rejected | ClusterConfig.Validate | 非空 service shard map 返回 not implemented |
+| `ServerConfig.Cluster.KeyedRouteHints` | supported | router/cluster | TestClusterConfig_KeyedRouteHints, TestServiceResolver_KeyedRouteHints |
 | `ServerConfig.Cluster.Providers` | supported | cluster factory | provider 容器按 Provider 选择并验证子配置 |
 | `ServerConfig.Cluster.Providers.Etcd` | supported | EtcdProvider | factory 透传 endpoints/prefix/TTL 并关闭 client |
 | `ServerConfig.Cluster.Providers.Etcd.Endpoints` | supported | EtcdProvider | clientv3 客户端构造消费，强制模式缺失时拒绝 |

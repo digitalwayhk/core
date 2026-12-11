@@ -7,7 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/dgraph-io/badger/v4"
@@ -20,6 +21,9 @@ func dispositionHashBytes(v []byte) string {
 	return hex.EncodeToString(s[:])
 }
 func (p *PrefixedBadgerDB[T]) dispositionPrefix() string {
+	if p != nil && p.dispositionPrefixCached != "" {
+		return p.dispositionPrefixCached
+	}
 	return "\x00wb2:" + dispositionHash(p.prefix) + ":"
 }
 func dispositionRead(txn *badger.Txn, key string, v any) error {
@@ -46,7 +50,29 @@ func dispositionGroup[T types.IModel](r *WriteBehindFailureRecord[T]) string {
 	return dispositionHash("key:" + r.Snapshot.Key)
 }
 func (p *PrefixedBadgerDB[T]) dispositionQueueKey(r *WriteBehindFailureRecord[T]) string {
-	return fmt.Sprintf("%sq:%s:%020d:%s", p.dispositionPrefix(), dispositionGroup(r), r.Sequence, r.ID)
+	return dispositionQueueKeyWithGroup(p.dispositionPrefix(), dispositionGroup(r), r.Sequence, r.ID)
+}
+
+func dispositionQueueKeyWithGroup(base, group string, sequence uint64, id string) string {
+	var raw [20]byte
+	digits := strconv.AppendUint(raw[:0], sequence, 10)
+	var b strings.Builder
+	seqLen := len(digits)
+	if seqLen < 20 {
+		seqLen = 20
+	}
+	b.Grow(len(base) + 2 + len(group) + 1 + seqLen + 1 + len(id))
+	b.WriteString(base)
+	b.WriteString("q:")
+	b.WriteString(group)
+	b.WriteByte(':')
+	for i := len(digits); i < 20; i++ {
+		b.WriteByte('0')
+	}
+	b.Write(digits)
+	b.WriteByte(':')
+	b.WriteString(id)
+	return b.String()
 }
 
 func (p *PrefixedBadgerDB[T]) legacyDispositionCheck() error {
@@ -135,10 +161,12 @@ func (p *PrefixedBadgerDB[T]) ensureDispositionSnapshot(txn *badger.Txn, key str
 		return err
 	}
 	var previous string
-	if err = dispositionRead(txn, base+"key:"+dispositionHash(key), &previous); err != nil && !errors.Is(err, badger.ErrKeyNotFound) {
+	keyPointer := base + "key:" + dispositionHash(key)
+	if err = dispositionRead(txn, keyPointer, &previous); err != nil && !errors.Is(err, badger.ErrKeyNotFound) {
 		return err
 	}
 	r := WriteBehindFailureRecord[T]{ID: id, Store: rt.policy.StoreID, Fingerprint: fp, Snapshot: &snapshot, Group: group, Sequence: sequence, PreviousID: previous, State: WriteBehindReady, Scope: WriteBehindScopeKey}
+	rGroupHash := dispositionGroup(&r)
 	if previous != "" {
 		var old WriteBehindFailureRecord[T]
 		if err = dispositionRead(txn, base+"r:"+previous, &old); err != nil {
@@ -148,12 +176,13 @@ func (p *PrefixedBadgerDB[T]) ensureDispositionSnapshot(txn *badger.Txn, key str
 		// 未投递版本仍按原合并语义替换；在途/失败版本永久保留其原始恢复责任。
 		if old.State == WriteBehindReady && old.Attempts == 0 {
 			old.State = WriteBehindSuperseded
-			if err = p.saveDisposition(txn, &old, groups); err != nil {
+			oldGroupHash := dispositionGroup(&old)
+			if err = p.saveDispositionWithGroup(txn, &old, base, oldGroupHash, groups); err != nil {
 				return err
 			}
 			// 必须比较实际组身份；同key改组仍须在最终写集上核验旧组。
-			if dispositionGroup(&old) == dispositionGroup(&r) {
-				delete(groups, dispositionGroup(&old))
+			if oldGroupHash == rGroupHash {
+				delete(groups, oldGroupHash)
 			}
 		}
 		// 已解除的直接前序可压缩，但必须继承其更老责任；在途回调实际退出前保留直接引用。
@@ -161,10 +190,10 @@ func (p *PrefixedBadgerDB[T]) ensureDispositionSnapshot(txn *badger.Txn, key str
 			r.PreviousID = old.PreviousID
 		}
 	}
-	if err = p.saveDisposition(txn, &r); err != nil {
+	if err = p.saveDispositionWithGroup(txn, &r, base, rGroupHash); err != nil {
 		return err
 	}
-	if err = dispositionWrite(txn, base+"key:"+dispositionHash(key), id); err != nil {
+	if err = dispositionWrite(txn, keyPointer, id); err != nil {
 		return err
 	}
 	if !deferred {
@@ -174,8 +203,10 @@ func (p *PrefixedBadgerDB[T]) ensureDispositionSnapshot(txn *badger.Txn, key str
 }
 
 func (p *PrefixedBadgerDB[T]) saveDisposition(txn *badger.Txn, r *WriteBehindFailureRecord[T], deferredGroups ...map[string]struct{}) error {
-	base := p.dispositionPrefix()
-	group := dispositionGroup(r)
+	return p.saveDispositionWithGroup(txn, r, p.dispositionPrefix(), dispositionGroup(r), deferredGroups...)
+}
+
+func (p *PrefixedBadgerDB[T]) saveDispositionWithGroup(txn *badger.Txn, r *WriteBehindFailureRecord[T], base, group string, deferredGroups ...map[string]struct{}) error {
 	stored, err := p.terminalDispositionForStorage(txn, r)
 	if err != nil {
 		return err
@@ -189,7 +220,7 @@ func (p *PrefixedBadgerDB[T]) saveDisposition(txn *badger.Txn, r *WriteBehindFai
 		return err
 	}
 	if dispositionTerminal(r.State) {
-		if err := txn.Delete([]byte(p.dispositionQueueKey(r))); err != nil {
+		if err := txn.Delete([]byte(dispositionQueueKeyWithGroup(base, group, r.Sequence, r.ID))); err != nil {
 			return err
 		}
 		// 批量确认统一在写集完成后清理组标记，避免每个成员重建整个pending-write迭代器。
@@ -204,7 +235,7 @@ func (p *PrefixedBadgerDB[T]) saveDisposition(txn *badger.Txn, r *WriteBehindFai
 		if err := txn.Set([]byte(base+"g:"+group), nil); err != nil {
 			return err
 		}
-		if err := dispositionWrite(txn, p.dispositionQueueKey(r), r.ID); err != nil {
+		if err := dispositionWrite(txn, dispositionQueueKeyWithGroup(base, group, r.Sequence, r.ID), r.ID); err != nil {
 			return err
 		}
 	}

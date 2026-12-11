@@ -194,8 +194,9 @@ type PrefixedBadgerDB[T types.IModel] struct {
 	localConfirmationSubmit func(*writeBehindConfirmation[T]) error // 独立组结果仍进入同FIFO，绑定前设置。
 
 	manager  *SharedBadgerManager
-	prefix   string // "user:", "order:", "product:"
-	sqPrefix string // 预构建 "\x00sq:" + prefix，避免热路径重复拼接
+	prefix                  string // "user:", "order:", "product:"
+	sqPrefix                string // 预构建 "\x00sq:" + prefix，避免热路径重复拼接
+	dispositionPrefixCached string // 预构建 "\x00wb2:" + sha256(prefix) + ":"，避免热路径重复哈希
 
 	syncDB         bool
 	syncList       *entity.ModelList[T]
@@ -284,13 +285,14 @@ func NewSharedBadgerDB[T types.IModel](basePath string, config ...BadgerDBConfig
 	}
 
 	db := &PrefixedBadgerDB[T]{
-		manager:       manager,
-		prefix:        prefix,
-		sqPrefix:      syncQueueKeyPrefix + prefix,
-		closeCh:       make(chan struct{}),
-		syncTrigger:   make(chan struct{}, 1),
-		sadTrigger:    make(chan struct{}, 1),
-		sadQueueItems: make(map[string]syncAfterDeleteCandidate[T]),
+		manager:                 manager,
+		prefix:                  prefix,
+		sqPrefix:                syncQueueKeyPrefix + prefix,
+		dispositionPrefixCached: "\x00wb2:" + dispositionHash(prefix) + ":",
+		closeCh:                 make(chan struct{}),
+		syncTrigger:             make(chan struct{}, 1),
+		sadTrigger:              make(chan struct{}, 1),
+		sadQueueItems:           make(map[string]syncAfterDeleteCandidate[T]),
 	}
 	if manager.config.SyncFlushThreshold > 0 || manager.config.WriteBehindFailure != nil {
 		if err := db.initAdaptivePending(); err != nil {
