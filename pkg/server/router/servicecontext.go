@@ -437,6 +437,17 @@ func initService(iser types.IService) *types.Service {
 	return service
 }
 
+type trySnowWorker interface {
+	TryNextId() (int64, error)
+}
+
+func (own *ServiceContext) isTerminated() bool {
+	own.lifecycleMu.RLock()
+	terminated := own.terminated
+	own.lifecycleMu.RUnlock()
+	return terminated
+}
+
 func (own *ServiceContext) NewID() uint {
 	if own.stableIdentity != nil {
 		defer func() {
@@ -451,6 +462,50 @@ func (own *ServiceContext) NewID() uint {
 		}()
 	}
 	return uint(own.snow.NextId())
+}
+
+// TryNewID 以非 panic 方式分配业务 ID，适用于后台协程安全重试。
+// 在 stable 模式下，准入暂时不可用时返回可由 errors.Is(err, identity.ErrAdmissionUnavailable) 识别的错误，
+// 且不关闭生成器、不触发服务停止；当服务已终止、生成器已关闭或未初始化时返回明确错误。
+func (own *ServiceContext) TryNewID() (uint, error) {
+	if own == nil {
+		return 0, fmt.Errorf("service context unavailable: %w", identity.ErrGeneratorUninitialized)
+	}
+	if own.isTerminated() {
+		return 0, fmt.Errorf("service id generator unavailable: %w", identity.ErrGeneratorClosed)
+	}
+	if own.stableIdentity != nil && own.stableIdentity.stopped.Load() {
+		return 0, fmt.Errorf("stable generator unavailable: %w", identity.ErrGeneratorClosed)
+	}
+	snow := own.snow
+	if snow == nil {
+		return 0, fmt.Errorf("service id generator uninitialized: %w", identity.ErrGeneratorUninitialized)
+	}
+	if trySnow, ok := snow.(trySnowWorker); ok {
+		id, err := trySnow.TryNextId()
+		if err != nil {
+			if own.stableIdentity != nil &&
+				!errors.Is(err, identity.ErrAdmissionUnavailable) &&
+				!errors.Is(err, identity.ErrGeneratorUninitialized) &&
+				!own.stableIdentity.stopped.Load() &&
+				!own.isTerminated() {
+				own.setRuntimeError(fmt.Errorf("stable generator failed: %w", err))
+				if own.Service != nil {
+					go own.SetRunState(false)
+				}
+			}
+			return 0, err
+		}
+		if id < 0 {
+			return 0, errors.New("service id generator returned negative ID")
+		}
+		return uint(id), nil
+	}
+	id := snow.NextId()
+	if id < 0 {
+		return 0, errors.New("service id generator returned negative ID")
+	}
+	return uint(id), nil
 }
 
 func (own *ServiceContext) SetPid(pid int) {

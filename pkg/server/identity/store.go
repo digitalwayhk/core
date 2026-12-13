@@ -27,3 +27,9 @@ type Store interface {
 
 // ErrAdmissionUnavailable 表示临时未就绪，不能把短断连转为永久生成器故障。
 var ErrAdmissionUnavailable = errors.New("identity: service admission unavailable")
+
+// ErrGeneratorClosed 表示生成器已关闭，不再允许分配新 ID。
+var ErrGeneratorClosed = errors.New("identity: generator is closed")
+
+// ErrGeneratorUninitialized 表示生成器尚未初始化，无法分配受保护 ID。
+var ErrGeneratorUninitialized = errors.New("identity: generator is uninitialized")

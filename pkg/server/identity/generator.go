@@ -99,52 +99,69 @@ func (g *Generator) reserve(ctx context.Context, tick int64) error {
 	return nil
 }
 
-// NextId 拒绝无保护 ID；失败以可识别 panic 保持旧公开签名，不返回零或伪成功。
-func (g *Generator) NextId() int64 {
+// TryNextId 在所有稳定身份与时间窗口约束满足时返回新 ID；失败不 panic 并返回明确错误。
+// 当准入暂时不可用（errors.Is(err, ErrAdmissionUnavailable)）时，不会关闭生成器，便于后台协程安全重试。
+// 当生成器未初始化或已关闭时返回可识别错误，其他永久性故障会立即关闭生成器并拒绝后续发号。
+func (g *Generator) TryNextId() (int64, error) {
+	if g == nil {
+		return 0, fmt.Errorf("stable generator unavailable: %w", ErrGeneratorUninitialized)
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	fail := func(err error) {
+	if g.authority == nil || g.file == nil || g.binding == nil || g.source == nil || g.now == nil {
+		return 0, fmt.Errorf("stable generator unavailable: %w", ErrGeneratorUninitialized)
+	}
+	fail := func(err error) (int64, error) {
 		if !errors.Is(err, ErrAdmissionUnavailable) {
 			g.closed = true
 		}
-		panic(fmt.Errorf("stable generator unavailable: %w", err))
+		return 0, fmt.Errorf("stable generator unavailable: %w", err)
 	}
 	if g.closed {
-		fail(errors.New("generator is closed"))
+		return fail(ErrGeneratorClosed)
 	}
 	if g.Guard != nil {
 		if err := g.Guard(); err != nil {
-			fail(err)
+			return fail(err)
 		}
 	}
 	wall := g.now().UnixMilli()
 	if wall < g.lastWall {
-		fail(errors.New("clock moved backwards"))
+		return fail(errors.New("clock moved backwards"))
 	}
 	g.lastWall = wall
 	id := g.source.NextId()
 	if uint16((id>>6)&63) != g.binding.WorkerID {
-		fail(errors.New("generated worker does not match binding"))
+		return fail(errors.New("generated worker does not match binding"))
 	}
 	if id < 0 {
-		fail(errors.New("negative generated ID"))
+		return fail(errors.New("negative generated ID"))
 	}
 	tick := (id >> 12) + GeneratorBaseTime
 	if tick <= g.floor {
-		fail(errors.New("generated time overlaps previous boot"))
+		return fail(errors.New("generated time overlaps previous boot"))
 	}
 	if tick > g.until {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		err := g.reserve(ctx, max(tick, wall))
 		cancel()
 		if err != nil {
-			fail(err)
+			return fail(err)
 		}
 	}
 	if g.Guard != nil {
 		if err := g.Guard(); err != nil {
-			fail(err)
+			return fail(err)
 		}
+	}
+	return id, nil
+}
+
+// NextId 拒绝无保护 ID；失败以可识别 panic 保持旧公开签名，不返回零或伪成功。
+func (g *Generator) NextId() int64 {
+	id, err := g.TryNextId()
+	if err != nil {
+		panic(err)
 	}
 	return id
 }

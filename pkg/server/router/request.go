@@ -3,12 +3,14 @@ package router
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	corejson "github.com/digitalwayhk/core/pkg/json"
+	"github.com/digitalwayhk/core/pkg/server/identity"
 	"github.com/digitalwayhk/core/pkg/server/safe"
 	"github.com/digitalwayhk/core/pkg/server/types"
 	"github.com/digitalwayhk/core/pkg/utils"
@@ -189,6 +191,15 @@ func (own *Request) GetClientIP() string {
 }
 func (own *Request) NewID() uint {
 	return own.service.NewID()
+}
+
+// TryNewID 以非 panic 方式通过当前请求绑定的服务上下文分配业务 ID。
+// 请求为空或未绑定服务上下文时返回明确错误，不回退到包级生成器。
+func (own *Request) TryNewID() (uint, error) {
+	if own == nil || own.service == nil {
+		return 0, fmt.Errorf("request cannot allocate a business ID without a service context: %w", identity.ErrGeneratorUninitialized)
+	}
+	return own.service.TryNewID()
 }
 func (own *Request) Authorized() bool {
 	return own.auth
@@ -440,6 +451,15 @@ func (own *InitRequest) NewID() uint {
 		panic("metadata request cannot allocate a business ID without a service context")
 	}
 	return own.service.NewID()
+}
+
+// TryNewID 以非 panic 方式通过元数据请求绑定的服务上下文分配业务 ID。
+// 无服务上下文的元数据请求返回明确错误，不回退到包级生成器。
+func (own *InitRequest) TryNewID() (uint, error) {
+	if own == nil || own.service == nil {
+		return 0, fmt.Errorf("metadata request cannot allocate a business ID without a service context: %w", identity.ErrGeneratorUninitialized)
+	}
+	return own.service.TryNewID()
 }
 
 // CheckServiceAdmission 在 Parse/业务执行前检查自身稳定注册准入，健康探针保持可访问。
