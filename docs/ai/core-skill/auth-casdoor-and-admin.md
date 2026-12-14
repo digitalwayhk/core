@@ -216,6 +216,7 @@ HMACAuth:
 - HMAC Hook 使用 ServiceContext 级 `MaxInFlight` 名额、服务 Timeout、panic 隔离并 fail closed；REST 从读 body 到 Provider 返回全程占用同一名额。Provider 必须响应请求、WebSocket 会话和 ServiceContext 关闭的 `ctx` 取消；服务停止时 Core 先禁止新调用、取消存量 Hook，再在生命周期超时内等待。忽略取消的调用会继续占用 Hook 槽位直到真正返回，防止超时 goroutine 无界堆积；关闭等待超时会记入 `ShutdownError`。
 - WebSocket HMAC 只在 logon 调用一次，订阅不重放签名或 nonce；每次认证订阅仍校验目标域必须为 Auth 用户域并继续执行 `OnAuthRequest`。会话到期时间不晚于 `Auth.AccessExpire`，Provider 返回更早的 `Identity.ExpiresAt` 时取更早值；到期先标记失效并关闭连接，再清理订阅。断连必须取消进行中的 HMAC Hook、停止到期计时器并释放缓存身份；重新登录一律清理旧的认证订阅，避免同 UID 降权后仍保留旧授权。
 - HMAC logon 成功后立即清除 SessionRequest 中的 Signature、Nonce、Timestamp、RecvWindow，并只保留掩码后的 ApiKey、可信身份、Claims 和到期时间。
+- Bearer logon（含 `login` 别名及 `status` 查询）响应中的 `SessionResponse.ApiKey` 固定为空字符串 `""`，不得回显明文 `Token`；若请求同时携带 `Token` 与 HMAC 字段，Bearer 优先并同步清除会话中未使用的 `ApiKey`、`Signature`、`Timestamp`、`Nonce` 与 `RecvWindow`。
 
 验证命令：
 

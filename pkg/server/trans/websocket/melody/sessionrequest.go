@@ -5,6 +5,7 @@ import (
 	"time"
 )
 
+// SessionRequest 表示 WebSocket logon/login 请求载荷与会话认证快照。
 type SessionRequest struct {
 	ApiKey     string `json:"apiKey"`
 	Signature  string `json:"signature"`
@@ -16,18 +17,24 @@ type SessionRequest struct {
 	userName   string
 }
 
+// Response 构造 WebSocket 登录与状态查询响应。
+// 仅在非 Bearer（HMAC）路径返回会话中的 ApiKey（经 logon 脱敏后的摘要），
+// Bearer 路径始终返回空字符串，避免回显明文 Token 或未验证的附加 ApiKey。
 func (own *SessionRequest) Response() *SessionResponse {
-	key := own.ApiKey
-	if key == "" {
-		key = own.Token
+	key := ""
+	if own != nil && own.Token == "" {
+		key = own.ApiKey
 	}
+	now := time.Now().Unix()
 	return &SessionResponse{
 		ApiKey:           key,
-		AuthorizedSince:  time.Now().Unix(),
-		ConnectedSince:   time.Now().Unix(),
+		AuthorizedSince:  now,
+		ConnectedSince:   now,
 		ReturnRateLimits: false,
 	}
 }
+
+// Validate 校验登录请求是否携带有效的 Bearer Token 或完整的 HMAC 鉴权字段。
 func (own *SessionRequest) Validate() error {
 	if own == nil {
 		return errors.New("invalid session request")
@@ -38,6 +45,7 @@ func (own *SessionRequest) Validate() error {
 	return nil
 }
 
+// SessionResponse 表示 WebSocket logon/login/status/logout 的标准响应结构。
 type SessionResponse struct {
 	ApiKey           string `json:"apiKey"`
 	AuthorizedSince  int64  `json:"authorizedSince"`

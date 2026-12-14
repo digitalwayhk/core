@@ -4,8 +4,13 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +21,7 @@ import (
 	"github.com/digitalwayhk/core/pkg/server/safe"
 	"github.com/digitalwayhk/core/pkg/server/types"
 	"github.com/golang-jwt/jwt/v4"
+	"github.com/gorilla/websocket"
 	"github.com/olahol/melody"
 	"github.com/stretchr/testify/require"
 )
@@ -555,6 +561,226 @@ func TestMelodyClientCloseMarksDeliveryClosedSynchronously(t *testing.T) {
 	client.stateMu.RUnlock()
 	require.True(t, closed)
 	require.True(t, client.IsClosed())
+}
+
+// TestSessionRequestResponseRedactsBearerTokenAndPreservesHMACApiKey 验证 SessionRequest.Response
+// 在 Bearer 路径下不回显明文 Token 或未验证的附加 ApiKey，同时保留 HMAC 路径原有 ApiKey 语义并安全处理 nil 接收者。
+func TestSessionRequestResponseRedactsBearerTokenAndPreservesHMACApiKey(t *testing.T) {
+	t.Run("BearerOnly", func(t *testing.T) {
+		resp := (&SessionRequest{Token: "bearer-secret-token"}).Response()
+		require.NotNil(t, resp)
+		require.Empty(t, resp.ApiKey)
+		require.Positive(t, resp.AuthorizedSince)
+		require.Positive(t, resp.ConnectedSince)
+		require.False(t, resp.ReturnRateLimits)
+	})
+
+	t.Run("BearerWithExtraApiKey", func(t *testing.T) {
+		resp := (&SessionRequest{Token: "bearer-secret-token", ApiKey: "raw-api-key"}).Response()
+		require.NotNil(t, resp)
+		require.Empty(t, resp.ApiKey)
+	})
+
+	t.Run("HMACApiKeyPreserved", func(t *testing.T) {
+		resp := (&SessionRequest{ApiKey: "masked-hmac-key"}).Response()
+		require.NotNil(t, resp)
+		require.Equal(t, "masked-hmac-key", resp.ApiKey)
+	})
+
+	t.Run("NilReceiver", func(t *testing.T) {
+		var req *SessionRequest
+		var resp *SessionResponse
+		require.NotPanics(t, func() {
+			resp = req.Response()
+		})
+		require.NotNil(t, resp)
+		require.Empty(t, resp.ApiKey)
+	})
+}
+
+// TestBearerLogonSanitizesUnusedHMACFieldsAndDoesNotEchoToken 验证 Bearer logon 清理未使用的 HMAC 字段、
+// 不在 Response 回显 Token，且保留 Token 供后续认证订阅重验使用。
+func TestBearerLogonSanitizesUnusedHMACFieldsAndDoesNotEchoToken(t *testing.T) {
+	serverConfig := config.NewServiceDefaultConfig("shop", 0)
+	serverConfig.Auth.AccessSecret = "websocket-access-secret"
+	jwtToken := websocketAccessToken(t, serverConfig.Auth.AccessSecret, "user-1")
+	sc := &router.ServiceContext{
+		Config:  serverConfig,
+		Service: &types.Service{Name: "shop"},
+	}
+	subscriptions := &SessionSubscriptions{manage: &MelodyManager{serviceContext: sc}}
+	req := &SessionRequest{
+		Token:      jwtToken,
+		ApiKey:     "key-public",
+		Signature:  "signature-secret",
+		Timestamp:  1_900_000_000_000,
+		Nonce:      "nonce-1",
+		RecvWindow: "5000",
+	}
+
+	require.NoError(t, subscriptions.Logon(req))
+	require.Equal(t, jwtToken, subscriptions.req.Token)
+	require.Empty(t, subscriptions.req.ApiKey)
+	require.Empty(t, subscriptions.req.Signature)
+	require.Empty(t, subscriptions.req.Nonce)
+	require.Empty(t, subscriptions.req.RecvWindow)
+	require.Zero(t, subscriptions.req.Timestamp)
+	require.Empty(t, req.Response().ApiKey)
+	require.Empty(t, subscriptions.req.Response().ApiKey)
+
+	verified, err := subscriptions.authorizeAuthenticatedSubscription(
+		&types.RouterInfo{Path: "/private/orders", Method: "GET", PathType: types.PrivateType, Auth: true},
+		&webSocketAuthTestRequest{service: "shop"},
+	)
+	require.NoError(t, err)
+	require.Equal(t, "user-1", verified.UID)
+}
+
+// TestWebSocketLogonAndStatusFramesRedactBearerTokenAndKeepHMACBehavior 验证真实 WebSocket 连接上
+// Bearer logon/login/status 响应帧均不回显明文 Token 或附加 apiKey，而 HMAC 路径继续返回脱敏摘要 ApiKey。
+func TestWebSocketLogonAndStatusFramesRedactBearerTokenAndKeepHMACBehavior(t *testing.T) {
+	type wsFrame struct {
+		Event   string          `json:"event"`
+		Channel string          `json:"channel"`
+		Data    json.RawMessage `json:"data"`
+	}
+	readWSFrame := func(t *testing.T, conn *websocket.Conn) (wsFrame, string) {
+		t.Helper()
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+		msgType, raw, err := conn.ReadMessage()
+		require.NoError(t, err)
+		require.Equal(t, websocket.TextMessage, msgType)
+		var frame wsFrame
+		require.NoError(t, json.Unmarshal(raw, &frame))
+		return frame, string(raw)
+	}
+
+	t.Run("BearerLogonLoginAndStatus", func(t *testing.T) {
+		serverConfig := config.NewServiceDefaultConfig("shop", 0)
+		serverConfig.Auth.AccessSecret = "websocket-access-secret"
+		jwtToken := websocketAccessToken(t, serverConfig.Auth.AccessSecret, "user-1")
+		sc := &router.ServiceContext{
+			Config:  serverConfig,
+			Service: &types.Service{Name: "shop"},
+		}
+		sc.Router = &router.ServiceRouter{Service: sc}
+		wsManager := NewMelodyManager(sc)
+		server := httptest.NewServer(http.HandlerFunc(wsManager.ServeWS))
+		defer server.Close()
+		defer func() { _ = wsManager.Close() }()
+
+		conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		require.NoError(t, conn.WriteJSON(map[string]any{
+			"event":   "sub",
+			"channel": "logon",
+			"data": map[string]any{
+				"token":  jwtToken,
+				"apiKey": "unused-key",
+			},
+		}))
+		frame, raw := readWSFrame(t, conn)
+		require.Equal(t, "success", frame.Event)
+		require.Equal(t, "logon", frame.Channel)
+		var resp SessionResponse
+		require.NoError(t, json.Unmarshal(frame.Data, &resp))
+		require.Empty(t, resp.ApiKey)
+		require.Contains(t, raw, `"apiKey":""`)
+		require.NotContains(t, raw, jwtToken)
+		require.NotContains(t, raw, "unused-key")
+
+		require.NoError(t, conn.WriteJSON(map[string]any{
+			"event":   "sub",
+			"channel": "status",
+			"data":    map[string]any{},
+		}))
+		frame, raw = readWSFrame(t, conn)
+		require.Equal(t, "success", frame.Event)
+		require.Equal(t, "status", frame.Channel)
+		resp = SessionResponse{}
+		require.NoError(t, json.Unmarshal(frame.Data, &resp))
+		require.Empty(t, resp.ApiKey)
+		require.NotContains(t, raw, jwtToken)
+		require.NotContains(t, raw, "unused-key")
+
+		require.NoError(t, conn.WriteJSON(map[string]any{
+			"event":   "sub",
+			"channel": "login",
+			"data": map[string]any{
+				"token": jwtToken,
+			},
+		}))
+		frame, raw = readWSFrame(t, conn)
+		require.Equal(t, "success", frame.Event)
+		require.Equal(t, "login", frame.Channel)
+		resp = SessionResponse{}
+		require.NoError(t, json.Unmarshal(frame.Data, &resp))
+		require.Empty(t, resp.ApiKey)
+		require.NotContains(t, raw, jwtToken)
+	})
+
+	t.Run("HMACLogonAndStatusPreserveMaskedApiKey", func(t *testing.T) {
+		serverConfig := config.NewServiceDefaultConfig("shop", 0)
+		serverConfig.Auth.AccessExpire = 3600
+		sc := &router.ServiceContext{
+			Config:  serverConfig,
+			Service: &types.Service{Name: "shop"},
+			HMACAuthProvider: webSocketHMACProviderFunc(func(_ context.Context, args types.HMACAuthArgs) (*types.HMACAuthResult, error) {
+				require.Equal(t, "key-public", args.AccessKey)
+				return &types.HMACAuthResult{
+					Identity: types.AuthIdentity{
+						UID: "42", Username: "alice", AuthType: types.AuthTypeUser,
+						Provider: "apikey", ProviderSubject: "credential-7",
+					},
+				}, nil
+			}),
+		}
+		sc.Router = &router.ServiceRouter{Service: sc}
+		wsManager := NewMelodyManager(sc)
+		server := httptest.NewServer(http.HandlerFunc(wsManager.ServeWS))
+		defer server.Close()
+		defer func() { _ = wsManager.Close() }()
+
+		conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		sum := sha256.Sum256([]byte("key-public"))
+		wantMasked := hex.EncodeToString(sum[:8])
+
+		require.NoError(t, conn.WriteJSON(map[string]any{
+			"event":   "sub",
+			"channel": "logon",
+			"data": map[string]any{
+				"apiKey":    "key-public",
+				"signature": "signature-secret",
+				"timestamp": 1_900_000_000_000,
+				"nonce":     "nonce-1",
+			},
+		}))
+		frame, raw := readWSFrame(t, conn)
+		require.Equal(t, "success", frame.Event)
+		require.Equal(t, "logon", frame.Channel)
+		var resp SessionResponse
+		require.NoError(t, json.Unmarshal(frame.Data, &resp))
+		require.Equal(t, wantMasked, resp.ApiKey)
+		require.NotContains(t, raw, "key-public")
+		require.NotContains(t, raw, "signature-secret")
+
+		require.NoError(t, conn.WriteJSON(map[string]any{
+			"event":   "sub",
+			"channel": "status",
+			"data":    map[string]any{},
+		}))
+		frame, _ = readWSFrame(t, conn)
+		require.Equal(t, "success", frame.Event)
+		require.Equal(t, "status", frame.Channel)
+		resp = SessionResponse{}
+		require.NoError(t, json.Unmarshal(frame.Data, &resp))
+		require.Equal(t, wantMasked, resp.ApiKey)
+	})
 }
 
 func websocketAccessToken(t *testing.T, secret, uid string) string {

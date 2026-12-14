@@ -379,6 +379,7 @@ func (s *SessionSubscriptions) logonLocked(req *SessionRequest) error {
 	s.stopHMACExpiryTimerLocked()
 	req.userID = identity.UID
 	req.userName = identity.Username
+	sanitizeBearerSessionRequest(req)
 	s.req = req
 	s.identity = identity
 	s.hmacAuth = false
@@ -491,6 +492,17 @@ func (s *SessionSubscriptions) webSocketHTTPRequest() *http.Request {
 		return nil
 	}
 	return s.client.session.Request
+}
+
+func sanitizeBearerSessionRequest(req *SessionRequest) {
+	if req == nil {
+		return
+	}
+	req.ApiKey = ""
+	req.Signature = ""
+	req.Timestamp = 0
+	req.Nonce = ""
+	req.RecvWindow = ""
 }
 
 func sanitizeHMACSessionRequest(req *SessionRequest) {
