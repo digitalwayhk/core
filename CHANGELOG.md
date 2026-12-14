@@ -26,6 +26,32 @@
 
 ### Security
 
+- 无。
+
+## [v1.18.7] - 2026-12-14
+
+### Added
+
+- 无。
+
+### Changed
+
+- 无。
+
+### Deprecated
+
+- 无。
+
+### Removed
+
+- 无。
+
+### Fixed
+
+- 无。
+
+### Security
+
 - 修复 WebSocket Bearer `logon`/`login`/`status` 响应中 `SessionResponse.ApiKey` 原样明文回显 `SessionRequest.Token` 的安全缺陷（Q-050）：Bearer 路径下 `SessionResponse.ApiKey` 固定返回空字符串 `""` 并清除未使用的附加 HMAC 字段，原有 HMAC 鉴权路径的掩码 `ApiKey` 行为与响应字段结构保持不变。
 
 ## [v1.18.5] - 2026-12-11
@@ -52,7 +78,7 @@
 
 ### Security
 
-- 修复 WebSocket Bearer `logon`/`login`/`status` 响应中 `SessionResponse.ApiKey` 原样明文回显 `SessionRequest.Token` 的安全缺陷（Q-050）：Bearer 路径下 `SessionResponse.ApiKey` 固定返回空字符串 `""` 并清除未使用的附加 HMAC 字段，原有 HMAC 鉴权路径的掩码 `ApiKey` 行为与响应字段结构保持不变。
+- 无。
 
 ## [v1.18.4] - 2026-12-10
 
@@ -516,7 +542,7 @@
 
 ### Security
 
-- 修复 WebSocket Bearer `logon`/`login`/`status` 响应中 `SessionResponse.ApiKey` 原样明文回显 `SessionRequest.Token` 的安全缺陷（Q-050）：Bearer 路径下 `SessionResponse.ApiKey` 固定返回空字符串 `""` 并清除未使用的附加 HMAC 字段，原有 HMAC 鉴权路径的掩码 `ApiKey` 行为与响应字段结构保持不变。
+- 无。
 
 ## [v1.6.4] - 2026-10-31
 
@@ -644,7 +670,7 @@
 
 ### Security
 
-- 修复 WebSocket Bearer `logon`/`login`/`status` 响应中 `SessionResponse.ApiKey` 原样明文回显 `SessionRequest.Token` 的安全缺陷（Q-050）：Bearer 路径下 `SessionResponse.ApiKey` 固定返回空字符串 `""` 并清除未使用的附加 HMAC 字段，原有 HMAC 鉴权路径的掩码 `ApiKey` 行为与响应字段结构保持不变。
+- 无。
 
 ## [v1.4.4] - 2026-10-20
 
