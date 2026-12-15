@@ -161,6 +161,7 @@ func (own *Search[T]) Do(req types.IRequest) (interface{}, error) {
 	}
 	if ms, ok := own.instance.(IManageSearch); ok {
 		data := ms.OnSearchData(list.ToArray(), item.Total)
+		applySearchTruncation(data, item)
 		return ms.SearchAfter(own, data, req)
 	}
 	return nil, err
@@ -374,7 +375,18 @@ func (own *Search[T]) childSearch(req types.IRequest) (interface{}, error) {
 	}
 	if ms, ok := own.instance.(IManageSearch); ok {
 		data := ms.OnSearchData(resultPtr.Elem().Interface(), childitem.Total)
+		applySearchTruncation(data, childitem)
 		return ms.ChildSearchAfter(own, data, req)
 	}
 	return nil, err
+}
+
+func applySearchTruncation(data *view.TableData, item *pt.SearchItem) {
+	if data == nil || item == nil || !item.Truncated {
+		return
+	}
+	data.Truncated = true
+	if data.TruncatedMessage == "" {
+		data.TruncatedMessage = item.TruncatedMessage
+	}
 }

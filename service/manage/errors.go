@@ -24,6 +24,15 @@ func newRecordNotFoundError() error {
 	)
 }
 
+func newRecordAmbiguousError() error {
+	return servertypes.NewPublicError(
+		servertypes.ErrorKindConflict,
+		servertypes.PublicCodeConflict,
+		"record target is ambiguous",
+		errors.New("manage record target matched multiple records"),
+	)
+}
+
 func newValidationError(msg string) error {
 	return servertypes.NewPublicError(
 		servertypes.ErrorKindValidation,

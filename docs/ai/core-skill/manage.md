@@ -23,8 +23,13 @@ func NewProductManage() *ProductManage {
 标准 CRUD 的框架错误使用稳定 PublicError：Add 的 ID/hash 写前重复和数据库唯一约束冲突
 返回 Conflict / HTTP 409 / `record already exists`；Edit 缺少 ID 返回 Validation /
 HTTP 400 / `record id is required`；Edit、Remove 目标不存在返回 NotFound / HTTP 404 /
-`record not found`。这些通用文案不得携带 ID、hash、SQL 或具体业务模型名称。消费方若需要
+`record not found`；默认按 `ID` 定位旧记录使用 `Size=2` 探测，若命中多条（如跨分片本地自增 ID 碰撞）
+则 fail-closed 返回 Conflict / HTTP 409 / `record target is ambiguous`。这些通用文案不得携带 ID、hash、SQL 或具体业务模型名称。消费方若需要
 更具体的业务提示，应在自己的显式校验中返回 PublicError，不能依赖数据库原文。
+
+对于水平分片或按业务键寻址的 Manage 控制器，可实现可选泛型接口 `manage.IManageTargetResolver[T]`（`ResolveManageTarget(sender, model, req) (*T, error)`），在 `Edit.Validation`、`Remove.Validation` 与 `Submit.Do` 阶段接管旧记录定位（优先于 `GetID() != 0` 校验，返回 `(nil, nil)` 转 404，保留 `ValidationAfter`），避免仅按分片本地 `id` 误命中其他分片。
+
+默认 OLTP 查询单次分页上限由 `persistence/types.DefaultMaxPageSize`（`5000`）定义。当请求 `Size > DefaultMaxPageSize` 且结果发生截断时，`oltp.load`/`sqlload` 自动置位 `SearchItem.{Truncated, TruncatedMessage}`，`Search.Do` / 子表查询会在调用 `SearchAfter` / `ChildSearchAfter` 前将截断标志透传至 `view.TableData.{truncated, truncatedMessage}`（带 `omitempty`，未截断时不输出额外字段）。跨分片聚合分页若超窗口且任一分片触达上限，适配器可直接设置上述截断状态或按产品契约返回明确校验错误。
 
 `POST .../search` 是同一条路由、三种模式：主模型列表、外键关联表、主表某行的子表。分流看请求体是否带 `field`+`foreign` 或 `parent`+`childmodel`，不要另写 URL。
 

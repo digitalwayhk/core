@@ -122,8 +122,40 @@ func TestSearchSortJSONTags(t *testing.T) {
 
 func TestTableDataJSONTags(t *testing.T) {
 	got := jsonFieldNames(t, reflect.TypeOf(TableData{}))
-	want := []string{"rows", "tag", "total"}
+	want := []string{"rows", "tag", "total", "truncated", "truncatedMessage"}
 	assertStringSlice(t, want, got)
+}
+
+func TestTableDataTruncationJSONCompatibility(t *testing.T) {
+	raw, err := json.Marshal(TableData{Rows: []int{}, Total: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := payload["truncated"]; ok {
+		t.Fatalf("non-truncated TableData must omit truncated key: %s", raw)
+	}
+	if _, ok := payload["truncatedMessage"]; ok {
+		t.Fatalf("non-truncated TableData must omit truncatedMessage key: %s", raw)
+	}
+
+	rawTrunc, err := json.Marshal(TableData{Rows: []int{}, Total: 5001, Truncated: true, TruncatedMessage: "capped"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload = nil
+	if err := json.Unmarshal(rawTrunc, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := payload["truncated"].(bool); !ok || !got {
+		t.Fatalf("expected truncated=true in %s", rawTrunc)
+	}
+	if got, ok := payload["truncatedMessage"].(string); !ok || got != "capped" {
+		t.Fatalf("expected truncatedMessage=capped in %s", rawTrunc)
+	}
 }
 
 func TestViewModelRoundTripKeepsFrozenNames(t *testing.T) {

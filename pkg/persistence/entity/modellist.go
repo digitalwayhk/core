@@ -202,14 +202,17 @@ func setHash(item interface{}, hash string) {
 }
 func modelUpdateValid[T types.IModel](list *ModelList[T], item interface{}) error {
 	if im, ok := item.(types.IModel); ok {
-		// 通过 fn callback 传递 model，避免直接修改共享字段 list.searchItem.Model
-		old, err := list.SearchId(im.GetID(), func(si *types.SearchItem) {
-			si.Model = item
-		})
-		if err != nil {
+		// 使用 Size=2 探测：避免跨分片/多结果集中同 ID 命中多个目标时静默取第一条误改。
+		searchItem := list.GetSearchItem()
+		searchItem.AddWhereN("Id", im.GetID())
+		searchItem.SkipCount = true
+		searchItem.Page = 1
+		searchItem.Size = 2
+		searchItem.Model = item
+		if err := list.LoadList(searchItem); err != nil {
 			return err
 		}
-		if old == nil {
+		if len(list.searchList) == 0 {
 			return servertypes.NewPublicError(
 				servertypes.ErrorKindNotFound,
 				servertypes.PublicCodeNotFound,
@@ -217,6 +220,15 @@ func modelUpdateValid[T types.IModel](list *ModelList[T], item interface{}) erro
 				errors.New("model update target not found"),
 			)
 		}
+		if len(list.searchList) > 1 {
+			return servertypes.NewPublicError(
+				servertypes.ErrorKindConflict,
+				servertypes.PublicCodeConflict,
+				"record target is ambiguous",
+				errors.New("model update target matched multiple records"),
+			)
+		}
+		old := list.searchList[0]
 		if rc, ok := item.(types.IRowCode); ok {
 			hash := rc.GetHash()
 			if hash != "" && getHash(old) != hash {

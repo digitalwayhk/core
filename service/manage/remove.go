@@ -41,25 +41,12 @@ func (own *Remove[T]) Validation(req types.IRequest) error {
 	if stop {
 		return err
 	}
-	if own.Model == nil {
-		return newRecordIDRequiredError()
-	}
-	id := (*own.Model).GetID()
-	if id == 0 {
-		return newRecordIDRequiredError()
-	}
-	old, err := own.list.SearchId(id, func(si *pt.SearchItem) {
-		si.Model = own.Model
-	})
+	old, err := resolveManageOldItem(&own.Operation, own, req)
 	if err != nil {
 		return err
 	}
-	if old == nil {
-		return newRecordNotFoundError()
-	}
 	own.OldItem = old
-	err = own.Operation.ValidationAfter(own, req)
-	return err
+	return own.Operation.ValidationAfter(own, req)
 }
 func (own *Remove[T]) Do(req types.IRequest) (interface{}, error) {
 	if remove, ok := own.instance.(IManageService); ok {
@@ -74,6 +61,9 @@ func (own *Remove[T]) Do(req types.IRequest) (interface{}, error) {
 	item := own.OldItem
 	if item == nil {
 		item = own.Model
+	}
+	if own.list == nil {
+		own.initList()
 	}
 	err := own.list.Remove(item)
 	if err != nil {

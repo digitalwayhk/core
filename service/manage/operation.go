@@ -1,6 +1,8 @@
 package manage
 
 import (
+	"errors"
+
 	"github.com/digitalwayhk/core/pkg/persistence/entity"
 	pt "github.com/digitalwayhk/core/pkg/persistence/types"
 
@@ -130,4 +132,51 @@ func (own *Operation[T]) RouterInfo() *st.RouterInfo {
 }
 func (own *Operation[T]) GetInstance() interface{} {
 	return own.instance
+}
+
+func loadManageTargetByID[T pt.IModel](list *entity.ModelList[T], id uint, model *T) (*T, error) {
+	if list == nil {
+		return nil, errors.New("model list is not initialized")
+	}
+	item := list.GetSearchItem()
+	item.AddWhereN("Id", id)
+	item.SkipCount = true
+	item.Page = 1
+	item.Size = 2
+	item.Model = model
+	if err := list.LoadList(item); err != nil {
+		return nil, err
+	}
+	rows := list.ToArray()
+	if len(rows) == 0 {
+		return nil, newRecordNotFoundError()
+	}
+	if len(rows) > 1 {
+		return nil, newRecordAmbiguousError()
+	}
+	return rows[0], nil
+}
+
+func resolveManageOldItem[T pt.IModel](op *Operation[T], sender interface{}, req st.IRequest) (*T, error) {
+	if op.Model == nil {
+		return nil, newRecordIDRequiredError()
+	}
+	if resolver, ok := op.instance.(IManageTargetResolver[T]); ok {
+		old, err := resolver.ResolveManageTarget(sender, op.Model, req)
+		if err != nil {
+			return nil, err
+		}
+		if old == nil {
+			return nil, newRecordNotFoundError()
+		}
+		return old, nil
+	}
+	id := (*op.Model).GetID()
+	if id == 0 {
+		return nil, newRecordIDRequiredError()
+	}
+	if op.list == nil {
+		op.initList()
+	}
+	return loadManageTargetByID(op.list, id, op.Model)
 }

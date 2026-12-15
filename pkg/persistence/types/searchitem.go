@@ -12,6 +12,10 @@ import (
 	"gorm.io/gorm/schema"
 )
 
+// DefaultMaxPageSize 是 OLTP 单次分页查询的默认上限（防单次大查询 OOM）；
+// 同时作为跨分片聚合分页窗口与截断检测的统一契约上限。
+const DefaultMaxPageSize = 5000
+
 // Symbol constants for WhereItem query operators.
 const (
 	SymbolIsNull    = "isnull"
@@ -46,7 +50,11 @@ type SearchItem struct {
 	Size    int
 	Total   int64
 	// SkipCount 供无需完整总数的业务热路径跳过 COUNT 往返；Total 保持为零。
-	SkipCount     bool
+	SkipCount bool
+	// Truncated 表示本次查询因触发单次分页上限（DefaultMaxPageSize）或适配器窗口限制而发生结果截断。
+	Truncated bool
+	// TruncatedMessage 为可选的安全截断提示文案，供 Manage 透传至 TableData 或调用方记录。
+	TruncatedMessage string
 	WhereList     []*WhereItem
 	SortList      []*SortItem
 	Model         interface{}

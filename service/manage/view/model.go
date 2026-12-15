@@ -276,9 +276,11 @@ func parseSearchTime(value string, format DataTimeTypeModel) time.Time {
 }
 
 type TableData struct {
-	Rows  interface{} `json:"rows"`
-	Total int64       `json:"total"`
-	Tag   string      `json:"tag"` // 扩展字段,传递到前端，前端不处理，在SearchItem中返回
+	Rows             interface{} `json:"rows"`
+	Total            int64       `json:"total"`
+	Tag              string      `json:"tag"` // 扩展字段,传递到前端，前端不处理，在SearchItem中返回
+	Truncated        bool        `json:"truncated,omitempty"`
+	TruncatedMessage string      `json:"truncatedMessage,omitempty"`
 }
 type ForeigData struct {
 	Rows  interface{} `json:"rows"`

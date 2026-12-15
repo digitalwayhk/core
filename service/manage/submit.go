@@ -39,21 +39,9 @@ func (own *Submit[T]) Validation(req types.IRequest) error {
 	return err
 }
 func (own *Submit[T]) Do(req types.IRequest) (interface{}, error) {
-	if own.Model == nil {
-		return nil, newRecordIDRequiredError()
-	}
-	obm := getIModel(own.Model)
-	if obm == nil || obm.GetID() == 0 {
-		return nil, newRecordIDRequiredError()
-	}
-	model, err := own.list.SearchId(obm.GetID(), func(si *pt.SearchItem) {
-		si.Model = own.Model
-	})
+	model, err := resolveManageOldItem(&own.Operation, own, req)
 	if err != nil {
 		return nil, err
-	}
-	if model == nil {
-		return nil, newRecordNotFoundError()
 	}
 
 	// Prefer the typed ISubmitHook[T] over the generic DoBefore to avoid
@@ -76,6 +64,9 @@ func (own *Submit[T]) Do(req types.IRequest) (interface{}, error) {
 	if bm != nil {
 		if bm.State == 0 {
 			bm.State = 1
+			if own.list == nil {
+				own.initList()
+			}
 			if err := own.list.Update(model); err != nil {
 				return nil, err
 			}
@@ -91,10 +82,6 @@ func (own *Submit[T]) Do(req types.IRequest) (interface{}, error) {
 		}
 	}
 	return model, nil
-}
-func getIModel(instance interface{}) pt.IModel {
-	im, _ := instance.(pt.IModel)
-	return im
 }
 func getbaseModel(instance interface{}) *entity.BaseModel {
 	if bm, ok := instance.(*entity.BaseModel); ok {

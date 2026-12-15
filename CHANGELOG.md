@@ -6,7 +6,8 @@
 
 ### Added
 
-- 无。
+- 新增 `manage.IManageTargetResolver[T]` 可选泛型接口，允许分片或按业务键寻址的 Manage 控制器在 `Edit.Validation`、`Remove.Validation` 与 `Submit.Do` 中按业务键/分片键接管目标旧记录定位，替代默认按本地自增 `id` 的跨分片查询。
+- 新增 `persistence/types.DefaultMaxPageSize`（`5000`）与 `types.SearchItem.{Truncated, TruncatedMessage}`、`view.TableData.{Truncated, TruncatedMessage}`（JSON 字段 `truncated`/`truncatedMessage` 带 `omitempty`，非截断响应字节不变）：`oltp.load`/`sqlload` 在 `Size > DefaultMaxPageSize` 发生实际截断时自动标记，并在 `manage.Search.Do` / 子表查询中自动透传。
 
 ### Changed
 
@@ -26,7 +27,7 @@
 
 ### Security
 
-- 无。
+- 收紧默认按 `ID` 定位目标记录的校验语义：`manage.Edit.Validation`、`manage.Remove.Validation`、`manage.Submit.Do` 与 `entity.ModelList.Update` 改为 `Size=2` 探测；当跨分片/多结果集中同 `id` 命中多条记录时 fail-closed 返回 HTTP `409` / `PublicCodeConflict`（`record target is ambiguous`），杜绝静默取首条跨分片误改或误删。
 
 ## [v1.18.10] - 2026-12-30
 

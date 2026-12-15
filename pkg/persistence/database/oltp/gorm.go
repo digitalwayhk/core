@@ -2,6 +2,7 @@ package oltp
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 
@@ -189,6 +190,8 @@ func deleteData(db *gorm.DB, data interface{}) error {
 	return nil
 }
 func sqlload(dbsql types.IDBSQL, db *gorm.DB, item *types.SearchItem, result interface{}) error {
+	item.Truncated = false
+	item.TruncatedMessage = ""
 	sql := dbsql.SearchSQL()
 	if sql == "" {
 		return errors.New("sql is empty")
@@ -220,12 +223,17 @@ func sqlload(dbsql types.IDBSQL, db *gorm.DB, item *types.SearchItem, result int
 				q = q.Order(ord)
 			}
 		}
-		return q.Find(result).Error
+		if err := q.Find(result).Error; err != nil {
+			return err
+		}
+		markLoadTruncated(item, result)
 	}
 	return nil
 }
 
 func load(db *gorm.DB, item *types.SearchItem, result interface{}) error {
+	item.Truncated = false
+	item.TruncatedMessage = ""
 	if item.Context != nil {
 		db = db.WithContext(item.Context)
 	}
@@ -249,7 +257,11 @@ func load(db *gorm.DB, item *types.SearchItem, result interface{}) error {
 			if ord := item.Order(); ord != "" {
 				q = q.Order(ord)
 			}
-			return q.Find(result).Error
+			if err := q.Find(result).Error; err != nil {
+				return err
+			}
+			markLoadTruncated(item, result)
+			return nil
 		}
 		// 每次链式查询重新应用 Scope，避免 clone==0 的 Statement 在 Count 与 Find 间相互污染
 		countDB := applyModelScope(db, ist).Model(item.Model)
@@ -287,6 +299,7 @@ func load(db *gorm.DB, item *types.SearchItem, result interface{}) error {
 				)
 				return tx.Error
 			}
+			markLoadTruncated(item, result)
 		}
 		return nil
 	}
@@ -308,7 +321,11 @@ func load(db *gorm.DB, item *types.SearchItem, result interface{}) error {
 		if item.IsPreload {
 			db = db.Preload(clause.Associations)
 		}
-		return db.Scan(result).Error
+		if err := db.Scan(result).Error; err != nil {
+			return err
+		}
+		markLoadTruncated(item, result)
+		return nil
 	}
 	countDB := db.Model(item.Model)
 	if query != "" {
@@ -334,6 +351,7 @@ func load(db *gorm.DB, item *types.SearchItem, result interface{}) error {
 			logx.Errorf("load find error: %v", tx.Error)
 			return tx.Error
 		}
+		markLoadTruncated(item, result)
 	}
 	return nil
 }
@@ -380,13 +398,57 @@ func applyPaginate(db *gorm.DB, page, size int) *gorm.DB {
 		page = 1
 	}
 	switch {
-	case size > 5000:
-		size = 5000
+	case size > types.DefaultMaxPageSize:
+		size = types.DefaultMaxPageSize
 	case size <= 0:
 		size = 10
 	}
 	offset := (page - 1) * size
 	return db.Offset(offset).Limit(size)
+}
+
+func markLoadTruncated(item *types.SearchItem, result interface{}) {
+	if item == nil || item.Size <= types.DefaultMaxPageSize {
+		return
+	}
+	truncated := false
+	if item.SkipCount {
+		n := loadedResultLen(result)
+		if item.Page > 1 {
+			truncated = n > 0
+		} else {
+			truncated = n >= types.DefaultMaxPageSize
+		}
+	} else {
+		truncated = item.Total > int64(types.DefaultMaxPageSize)
+	}
+	if !truncated {
+		return
+	}
+	item.Truncated = true
+	if item.TruncatedMessage == "" {
+		item.TruncatedMessage = fmt.Sprintf(
+			"query page size exceeded maximum limit (%d); narrow filters to inspect remaining records",
+			types.DefaultMaxPageSize,
+		)
+	}
+}
+
+func loadedResultLen(result interface{}) int {
+	if result == nil {
+		return 0
+	}
+	v := reflect.ValueOf(result)
+	for v.IsValid() && v.Kind() == reflect.Ptr {
+		if v.IsNil() {
+			return 0
+		}
+		v = v.Elem()
+	}
+	if v.IsValid() && (v.Kind() == reflect.Slice || v.Kind() == reflect.Array) {
+		return v.Len()
+	}
+	return 0
 }
 func DropTable(db *gorm.DB, dst interface{}) error {
 	err := db.Migrator().DropTable(dst)

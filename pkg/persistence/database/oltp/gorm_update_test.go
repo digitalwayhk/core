@@ -141,10 +141,91 @@ func TestApplyPaginateBoundaries(t *testing.T) {
 	require.Equal(t, uint(6), pageTwo[0].ID)
 	require.Equal(t, uint(10), pageTwo[4].ID)
 
-	// 验证 size > 5000 被上限截断为 5000
+	// 验证 size > DefaultMaxPageSize(5000) 被上限截断为 5000
+	require.Equal(t, 5000, types.DefaultMaxPageSize)
 	drySQL := db.Session(&gorm.Session{DryRun: true})
 	stmt := applyPaginate(drySQL.Model(&scopedLoadRecord{}), 1, 9999).Find(&pageZero).Statement
 	require.Contains(t, strings.ToUpper(stmt.SQL.String()), "LIMIT 5000")
+}
+
+type sqlQueryLoadRecord struct {
+	ID        uint `gorm:"primaryKey"`
+	AccountID string
+	Name      string
+}
+
+func (*sqlQueryLoadRecord) SearchSQL() string {
+	return "SELECT id, account_id, name FROM scoped_load_records"
+}
+
+// TestLoadMarksTruncationAndResetsOnReuse 验证在标准/IScopes/IDBSQL路径下超出 DefaultMaxPageSize 的真实截断标记与复用清零。
+func TestLoadMarksTruncationAndResetsOnReuse(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&scopedLoadRecord{}, &filteredScopeRecord{}))
+
+	const totalRows = types.DefaultMaxPageSize + 1
+	records := make([]scopedLoadRecord, totalRows)
+	scopedRecords := make([]filteredScopeRecord, totalRows)
+	for i := 0; i < totalRows; i++ {
+		records[i] = scopedLoadRecord{ID: uint(i + 1), AccountID: "a", Name: "n"}
+		scopedRecords[i] = filteredScopeRecord{ID: uint(i + 1), AccountID: "account-a", Name: "n"}
+	}
+	require.NoError(t, db.CreateInBatches(records, 500).Error)
+	require.NoError(t, db.CreateInBatches(scopedRecords, 500).Error)
+
+	// 1. 非 IScopes + Count：请求 5001 命中 5001 条 -> Truncated=true 且返回 5000 条
+	q := &types.SearchItem{Page: 1, Size: types.DefaultMaxPageSize + 1, Model: &scopedLoadRecord{}}
+	var got []*scopedLoadRecord
+	require.NoError(t, load(db, q, &got))
+	require.Len(t, got, types.DefaultMaxPageSize)
+	require.EqualValues(t, totalRows, q.Total)
+	require.True(t, q.Truncated)
+	require.Contains(t, q.TruncatedMessage, "5000")
+
+	// 复用同一个 SearchItem 进行非截断小页查询时必须清零 Truncated
+	q.Size = 10
+	got = nil
+	require.NoError(t, load(db, q, &got))
+	require.Len(t, got, 10)
+	require.False(t, q.Truncated)
+	require.Empty(t, q.TruncatedMessage)
+
+	// 2. 非 IScopes + SkipCount：满限 5000 行时 Truncated=true；少于 5000 行时不误报
+	qSkipFull := &types.SearchItem{Page: 1, Size: types.DefaultMaxPageSize + 1, Model: &scopedLoadRecord{}, SkipCount: true}
+	var gotSkip []*scopedLoadRecord
+	require.NoError(t, load(db, qSkipFull, &gotSkip))
+	require.Len(t, gotSkip, types.DefaultMaxPageSize)
+	require.True(t, qSkipFull.Truncated)
+
+	qSkipSmall := &types.SearchItem{Page: 1, Size: types.DefaultMaxPageSize + 1, Model: &scopedLoadRecord{}, SkipCount: true}
+	qSkipSmall.AddWhereNS("ID", "<=", 15)
+	var gotSmall []*scopedLoadRecord
+	require.NoError(t, load(db, qSkipSmall, &gotSmall))
+	require.Len(t, gotSmall, 15)
+	require.False(t, qSkipSmall.Truncated)
+
+	// 3. IScopes + Count & SkipCount
+	qScoped := &types.SearchItem{Page: 1, Size: types.DefaultMaxPageSize + 1, Model: &filteredScopeRecord{}}
+	var gotScoped []*filteredScopeRecord
+	require.NoError(t, load(db, qScoped, &gotScoped))
+	require.Len(t, gotScoped, types.DefaultMaxPageSize)
+	require.EqualValues(t, totalRows, qScoped.Total)
+	require.True(t, qScoped.Truncated)
+
+	qScopedSkip := &types.SearchItem{Page: 1, Size: types.DefaultMaxPageSize + 1, Model: &filteredScopeRecord{}, SkipCount: true}
+	var gotScopedSkip []*filteredScopeRecord
+	require.NoError(t, load(db, qScopedSkip, &gotScopedSkip))
+	require.Len(t, gotScopedSkip, types.DefaultMaxPageSize)
+	require.True(t, qScopedSkip.Truncated)
+
+	// 4. IDBSQL (sqlload)
+	qSQL := &types.SearchItem{Page: 1, Size: types.DefaultMaxPageSize + 1, Model: &sqlQueryLoadRecord{}}
+	var gotSQL []*sqlQueryLoadRecord
+	require.NoError(t, load(db, qSQL, &gotSQL))
+	require.Len(t, gotSQL, types.DefaultMaxPageSize)
+	require.EqualValues(t, totalRows, qSQL.Total)
+	require.True(t, qSQL.Truncated)
 }
 
 // TestLoadScopedAndUnscopedEmptyWhereOrder 验证空 WhereList 不生成空 WHERE 且带 Scopes 的 Count/Find 相互隔离。

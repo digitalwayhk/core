@@ -18,6 +18,20 @@ type IReleaseHook[T persistencetypes.IModel] interface {
 	OnRelease(item *T, req servertypes.IRequest) error
 }
 
+// IManageTargetResolver 允许按业务键或分片键寻址的 Manage 控制器接管 Edit、Remove 和 Submit 的目标旧记录定位，
+// 替代框架默认仅按主键值（id）的查询，避免分片本地自增 ID 跨分片碰撞引发误改或误删。
+//
+// 调用时机与契约：
+//   - Edit / Remove：在 Validation 阶段（ValidationBefore 通过且 Model != nil 之后、默认 GetID() != 0 校验之前）调用；
+//     返回值写入 operation.OldItem，随后继续执行 ValidationAfter。
+//   - Submit：在 Do 阶段（Model != nil 校验之后、默认 GetID() != 0 校验之前）调用；
+//     返回值作为目标记录传给 ISubmitHook[T].OnSubmit（或回退 DoBefore / State 变更 / DoAfter）。
+//   - 返回 (nil, nil) 时按目标不存在处理，框架返回标准 404（record not found）；
+//   - 返回非 nil error 时原样透传（支持 PublicError）。
+type IManageTargetResolver[T persistencetypes.IModel] interface {
+	ResolveManageTarget(sender interface{}, model *T, req servertypes.IRequest) (*T, error)
+}
+
 // IDoBefore 定义 ManageService 可选的细粒度前置 Hook。
 // 业务基座嵌入 HookedManageService 后，只需要在最终 Manage 或中间基座重写关心的方法。
 type IDoBefore[T persistencetypes.IModel] interface {
