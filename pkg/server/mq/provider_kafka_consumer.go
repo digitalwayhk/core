@@ -6,16 +6,42 @@ package mq
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
+	"github.com/zeromicro/go-zero/core/logx"
 )
+
+const (
+	defaultConsumerMaxBufferedMessages int64 = 8192
+	defaultConsumerMaxBufferedBytes    int64 = 64 << 20
+	kafkaRecordFixedOverhead           int64 = 256
+	defaultKafkaPoisonKeyThreshold           = 3
+	defaultKafkaMaxRetryBackoff              = 30 * time.Second
+	defaultKafkaFailureLogInterval           = 30 * time.Second
+)
+
+var defaultKafkaRetryBackoffSteps = []time.Duration{
+	25 * time.Millisecond,
+	100 * time.Millisecond,
+	250 * time.Millisecond,
+	500 * time.Millisecond,
+	1 * time.Second,
+	2 * time.Second,
+	4 * time.Second,
+	8 * time.Second,
+	15 * time.Second,
+	30 * time.Second,
+}
 
 type kafkaOffsetSlot struct {
 	offset int64
@@ -202,11 +228,97 @@ func (t *kafkaPartitionTracker) isDirty() bool {
 	return t.dirty
 }
 
+func (t *kafkaPartitionTracker) pendingLen() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.pending)
+}
+
+func (t *kafkaPartitionTracker) headOffset() (int64, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.pending) == 0 {
+		return 0, false
+	}
+	return t.pending[0].offset, true
+}
+
+func (t *kafkaPartitionTracker) clearDirtyUpTo(eo kgo.EpochOffset) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.hasCommit && t.lastCommit.Offset <= eo.Offset {
+		t.dirty = false
+	}
+}
+
 type kafkaKeyQueue struct {
 	key     string
 	mu      sync.Mutex
 	items   []*kgo.Record
 	running bool
+	blocked bool
+}
+
+func (q *kafkaKeyQueue) isBlocked() bool {
+	if q == nil {
+		return false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.blocked
+}
+
+type kafkaConsumerFetchClient interface {
+	PollRecords(ctx context.Context, maxPollRecords int) ([]kgo.FetchTopicPartition, []kgo.FetchError)
+	PauseFetchTopics(topics ...string) []string
+	ResumeFetchTopics(topics ...string)
+	PauseFetchPartitions(topicPartitions map[string][]int32) map[string][]int32
+	ResumeFetchPartitions(topicPartitions map[string][]int32)
+	Close()
+}
+
+type kgoConsumerFetchClient struct {
+	cl *kgo.Client
+}
+
+func (c *kgoConsumerFetchClient) PollRecords(ctx context.Context, maxPollRecords int) ([]kgo.FetchTopicPartition, []kgo.FetchError) {
+	var fetches kgo.Fetches
+	if maxPollRecords > 0 {
+		fetches = c.cl.PollRecords(ctx, maxPollRecords)
+	} else {
+		fetches = c.cl.PollFetches(ctx)
+	}
+	if ctx.Err() != nil {
+		return nil, nil
+	}
+	errs := fetches.Errors()
+	var parts []kgo.FetchTopicPartition
+	fetches.EachPartition(func(fp kgo.FetchTopicPartition) {
+		if len(fp.Records) > 0 {
+			parts = append(parts, fp)
+		}
+	})
+	return parts, errs
+}
+
+func (c *kgoConsumerFetchClient) PauseFetchTopics(topics ...string) []string {
+	return c.cl.PauseFetchTopics(topics...)
+}
+
+func (c *kgoConsumerFetchClient) ResumeFetchTopics(topics ...string) {
+	c.cl.ResumeFetchTopics(topics...)
+}
+
+func (c *kgoConsumerFetchClient) PauseFetchPartitions(topicPartitions map[string][]int32) map[string][]int32 {
+	return c.cl.PauseFetchPartitions(topicPartitions)
+}
+
+func (c *kgoConsumerFetchClient) ResumeFetchPartitions(topicPartitions map[string][]int32) {
+	c.cl.ResumeFetchPartitions(topicPartitions)
+}
+
+func (c *kgoConsumerFetchClient) Close() {
+	c.cl.Close()
 }
 
 type kafkaConsumerRunner struct {
@@ -220,21 +332,46 @@ type kafkaConsumerRunner struct {
 	serialAll    bool
 	sem          chan struct{}
 
-	cl                *kgo.Client
-	commitOffsetsSync func(ctx context.Context, offsets map[string]map[int32]kgo.EpochOffset, onDone func(*kgo.Client, *kmsg.OffsetCommitRequest, *kmsg.OffsetCommitResponse, error))
-	ctx               context.Context
-	cancel            context.CancelFunc
-	commitCh          chan struct{}
-	wg                sync.WaitGroup
+	cl                 *kgo.Client
+	fetch              kafkaConsumerFetchClient
+	commitOffsetsSync  func(ctx context.Context, offsets map[string]map[int32]kgo.EpochOffset, onDone func(*kgo.Client, *kmsg.OffsetCommitRequest, *kmsg.OffsetCommitResponse, error))
+	ctx                context.Context
+	cancel             context.CancelFunc
+	commitCh           chan struct{}
+	drainCh            chan struct{}
+	done               chan struct{}
+	wg                 sync.WaitGroup
+	highMsgs           int64
+	lowMsgs            int64
+	highBytes          int64
+	lowBytes           int64
+	partPendingHigh    int64
+	partPendingLow     int64
+	poisonThreshold    int
+	failureLogEvery    time.Duration
+	retryDelayFn       func(backoff []time.Duration, attempt int) time.Duration
+	capacityRegistered bool
 
 	partMu sync.Mutex
 	parts  map[int32]*kafkaPartitionRuntime
+
+	bpMu             sync.Mutex
+	totalQueuedMsgs  int64
+	totalQueuedBytes int64
+
+	fetchCtrlMu sync.Mutex
+	topicPaused bool
+	pausedParts map[int32]bool
 }
 
 type kafkaPartitionRuntime struct {
-	tracker *kafkaPartitionTracker
-	ctx     context.Context
-	cancel  context.CancelFunc
+	partition   int32
+	tracker     *kafkaPartitionTracker
+	ctx         context.Context
+	cancel      context.CancelFunc
+	queuedMsgs  atomic.Int64
+	queuedBytes atomic.Int64
+	blockedKeys atomic.Int64
 
 	keyMu  sync.Mutex
 	keys   map[string]*kafkaKeyQueue
@@ -301,12 +438,16 @@ func (p *KafkaProvider) SubscribeReliable(
 		ctx:          subCtx,
 		cancel:       cancel,
 		commitCh:     make(chan struct{}, 1),
+		drainCh:      make(chan struct{}, 1),
+		done:         make(chan struct{}),
 		parts:        make(map[int32]*kafkaPartitionRuntime),
+		pausedParts:  make(map[int32]bool),
 	}
 	if options.batchHandler != nil && options.batchLimit > 0 {
 		runner.batchHandle = options.batchHandler.run
 		runner.maxBatch = options.batchLimit
 	}
+	runner.configureBackpressureLimits(concurrency)
 
 	cl, err := kgo.NewClient(
 		kgo.SeedBrokers(p.brokers...),
@@ -325,11 +466,14 @@ func (p *KafkaProvider) SubscribeReliable(
 		return nil, err
 	}
 	runner.cl = cl
+	runner.fetch = &kgoConsumerFetchClient{cl: cl}
+	p.deliveryMetrics.consumerPrefetchCapacity.Add(runner.highMsgs)
+	runner.capacityRegistered = true
 
 	stopKey := fmt.Sprintf("reliable:%s:%s:%d", subject, options.Group, p.subSeq.Add(1))
 	stopFn := p.registerSubscription(stopKey, func() {
 		cancel()
-		cl.Close()
+		<-runner.done
 	})
 
 	p.wg.Add(1)
@@ -362,21 +506,41 @@ func (p *KafkaProvider) SubscribeSharedKeyBatchReliable(
 }
 
 func (r *kafkaConsumerRunner) onAssigned(ctx context.Context, _ *kgo.Client, assigned map[string][]int32) {
+	parts := assigned[r.topic]
+	if len(parts) == 0 {
+		return
+	}
 	r.partMu.Lock()
-	defer r.partMu.Unlock()
-	for _, part := range assigned[r.topic] {
+	var stale []*kafkaPartitionRuntime
+	for _, part := range parts {
 		if old := r.parts[part]; old != nil {
 			old.cancel()
-			old.inprog.Wait()
-		}
-		pctx, pcancel := context.WithCancel(r.ctx)
-		r.parts[part] = &kafkaPartitionRuntime{
-			tracker: newKafkaPartitionTracker(r.topic, part),
-			ctx:     pctx,
-			cancel:  pcancel,
-			keys:    make(map[string]*kafkaKeyQueue),
+			stale = append(stale, old)
+			delete(r.parts, part)
 		}
 	}
+	r.partMu.Unlock()
+
+	fc := r.fetchClient()
+	for _, old := range stale {
+		old.inprog.Wait()
+		r.resetPartitionAccounting(old)
+		r.clearPartitionPause(fc, old.partition)
+	}
+
+	r.partMu.Lock()
+	for _, part := range parts {
+		pctx, pcancel := context.WithCancel(r.ctx)
+		r.parts[part] = &kafkaPartitionRuntime{
+			partition: part,
+			tracker:   newKafkaPartitionTracker(r.topic, part),
+			ctx:       pctx,
+			cancel:    pcancel,
+			keys:      make(map[string]*kafkaKeyQueue),
+		}
+	}
+	r.partMu.Unlock()
+	r.signalDrain()
 }
 
 func (r *kafkaConsumerRunner) onRevoked(ctx context.Context, cl *kgo.Client, revoked map[string][]int32) {
@@ -395,14 +559,18 @@ func (r *kafkaConsumerRunner) onRevoked(ctx context.Context, cl *kgo.Client, rev
 	}
 	r.partMu.Unlock()
 
+	fc := r.fetchClient()
 	toCommit := make(map[string]map[int32]kgo.EpochOffset)
 	topicMap := make(map[int32]kgo.EpochOffset)
 	for _, pr := range removing {
 		pr.inprog.Wait()
+		r.resetPartitionAccounting(pr)
+		r.clearPartitionPause(fc, pr.partition)
 		if eo, ok := pr.tracker.peekCommit(); ok {
 			topicMap[pr.tracker.partition] = eo
 		}
 	}
+	r.signalDrain()
 	if len(topicMap) > 0 {
 		toCommit[r.topic] = topicMap
 		commitCtx := ctx
@@ -411,7 +579,11 @@ func (r *kafkaConsumerRunner) onRevoked(ctx context.Context, cl *kgo.Client, rev
 			commitCtx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 		}
-		cl.CommitOffsetsSync(commitCtx, toCommit, nil)
+		if cl != nil {
+			cl.CommitOffsetsSync(commitCtx, toCommit, nil)
+		} else if r.commitOffsetsSync != nil {
+			r.commitOffsetsSync(commitCtx, toCommit, nil)
+		}
 	}
 }
 
@@ -527,7 +699,495 @@ func (r *kafkaConsumerRunner) runCommitLoop() {
 	}
 }
 
+func (r *kafkaConsumerRunner) fetchClient() kafkaConsumerFetchClient {
+	if r.fetch != nil {
+		return r.fetch
+	}
+	if r.cl != nil {
+		return &kgoConsumerFetchClient{cl: r.cl}
+	}
+	return nil
+}
+
+func (r *kafkaConsumerRunner) configureBackpressureLimits(concurrency int) {
+	if concurrency <= 0 {
+		if cap(r.sem) > 0 {
+			concurrency = cap(r.sem)
+		} else {
+			concurrency = 1
+		}
+	}
+	var highMsgs int64
+	if r.options.Count > 0 {
+		highMsgs = max(r.options.Count, int64(concurrency))
+	} else if r.batchHandle != nil && r.maxBatch > 0 {
+		highMsgs = min(defaultConsumerMaxBufferedMessages, max(int64(concurrency*4), int64(concurrency*r.maxBatch)))
+	} else if !r.serialAll {
+		highMsgs = min(defaultConsumerMaxBufferedMessages, max(int64(16), int64(concurrency*4)))
+	} else {
+		highMsgs = 64
+	}
+	if r.options.lifecycle != nil && r.options.lifecycle.Retry.MaxAckPending > 0 {
+		maxAck := max(int64(1), int64(r.options.lifecycle.Retry.MaxAckPending))
+		if maxAck < highMsgs {
+			highMsgs = maxAck
+		}
+	}
+	if r.highMsgs <= 0 {
+		r.highMsgs = highMsgs
+		r.lowMsgs = highMsgs / 2
+	} else if r.lowMsgs < 0 {
+		r.lowMsgs = r.highMsgs / 2
+	}
+
+	if r.highBytes <= 0 {
+		highBytes := defaultConsumerMaxBufferedBytes
+		var fetchMax int64
+		if r.provider != nil {
+			if r.provider.cfg.OwnedMaxBufferedBytes > 0 {
+				highBytes = r.provider.cfg.OwnedMaxBufferedBytes
+			}
+			if r.provider.cfg.FetchMaxBytes > 0 {
+				fetchMax = int64(r.provider.cfg.FetchMaxBytes)
+			}
+		}
+		if fetchMax > 0 && highBytes < 2*fetchMax {
+			highBytes = 2 * fetchMax
+		}
+		r.highBytes = highBytes
+		r.lowBytes = max(int64(1), highBytes/2)
+	} else if r.lowBytes <= 0 {
+		r.lowBytes = max(int64(1), r.highBytes/2)
+	}
+
+	if r.partPendingHigh <= 0 {
+		var partPendingHigh int64
+		if r.options.Count > 0 {
+			partPendingHigh = max(r.highMsgs*2, int64(8))
+		} else {
+			partPendingHigh = max(r.highMsgs*2, int64(256))
+		}
+		r.partPendingHigh = partPendingHigh
+		r.partPendingLow = max(int64(1), partPendingHigh/2)
+	} else if r.partPendingLow < 0 {
+		r.partPendingLow = max(int64(1), r.partPendingHigh/2)
+	}
+
+	if r.poisonThreshold <= 0 {
+		r.poisonThreshold = defaultKafkaPoisonKeyThreshold
+	}
+	if r.failureLogEvery <= 0 {
+		r.failureLogEvery = defaultKafkaFailureLogInterval
+	}
+}
+
+func (r *kafkaConsumerRunner) logInterval() time.Duration {
+	if r.failureLogEvery > 0 {
+		return r.failureLogEvery
+	}
+	return defaultKafkaFailureLogInterval
+}
+
+func (r *kafkaConsumerRunner) retryDelay(backoff []time.Duration, attempt int) time.Duration {
+	if r.retryDelayFn != nil {
+		return r.retryDelayFn(backoff, attempt)
+	}
+	return kafkaRetryDelay(backoff, attempt)
+}
+
+func (r *kafkaConsumerRunner) signalDrain() {
+	if r.drainCh == nil {
+		return
+	}
+	select {
+	case r.drainCh <- struct{}{}:
+	default:
+	}
+}
+
+func (r *kafkaConsumerRunner) snapshotPartitions() []*kafkaPartitionRuntime {
+	r.partMu.Lock()
+	defer r.partMu.Unlock()
+	parts := make([]*kafkaPartitionRuntime, 0, len(r.parts))
+	for _, pr := range r.parts {
+		parts = append(parts, pr)
+	}
+	return parts
+}
+
+func (r *kafkaConsumerRunner) addPartitionQueued(pr *kafkaPartitionRuntime, deltaMsgs, deltaBytes int64) {
+	if pr == nil || (deltaMsgs == 0 && deltaBytes == 0) {
+		return
+	}
+	r.bpMu.Lock()
+	prevTotalMsgs := r.totalQueuedMsgs
+	prevTotalBytes := r.totalQueuedBytes
+	curPartMsgs := pr.queuedMsgs.Load()
+	curPartBytes := pr.queuedBytes.Load()
+	newPartMsgs := max(int64(0), curPartMsgs+deltaMsgs)
+	newPartBytes := max(int64(0), curPartBytes+deltaBytes)
+	actualDeltaMsgs := newPartMsgs - curPartMsgs
+	actualDeltaBytes := newPartBytes - curPartBytes
+	pr.queuedMsgs.Store(newPartMsgs)
+	pr.queuedBytes.Store(newPartBytes)
+	r.totalQueuedMsgs = max(int64(0), r.totalQueuedMsgs+actualDeltaMsgs)
+	r.totalQueuedBytes = max(int64(0), r.totalQueuedBytes+actualDeltaBytes)
+	appliedMsgs := r.totalQueuedMsgs - prevTotalMsgs
+	appliedBytes := r.totalQueuedBytes - prevTotalBytes
+	r.bpMu.Unlock()
+
+	if r.provider != nil {
+		if appliedMsgs != 0 {
+			r.provider.deliveryMetrics.consumerQueuedMessages.Add(appliedMsgs)
+		}
+		if appliedBytes != 0 {
+			r.provider.deliveryMetrics.consumerQueuedBytes.Add(appliedBytes)
+		}
+	}
+}
+
+func (r *kafkaConsumerRunner) queuedTotals() (int64, int64) {
+	r.bpMu.Lock()
+	defer r.bpMu.Unlock()
+	return r.totalQueuedMsgs, r.totalQueuedBytes
+}
+
+func (r *kafkaConsumerRunner) resetPartitionAccounting(pr *kafkaPartitionRuntime) {
+	if pr == nil {
+		return
+	}
+	r.bpMu.Lock()
+	remMsgs := pr.queuedMsgs.Swap(0)
+	remBytes := pr.queuedBytes.Swap(0)
+	prevTotalMsgs := r.totalQueuedMsgs
+	prevTotalBytes := r.totalQueuedBytes
+	r.totalQueuedMsgs = max(int64(0), r.totalQueuedMsgs-remMsgs)
+	r.totalQueuedBytes = max(int64(0), r.totalQueuedBytes-remBytes)
+	appliedMsgs := r.totalQueuedMsgs - prevTotalMsgs
+	appliedBytes := r.totalQueuedBytes - prevTotalBytes
+	r.bpMu.Unlock()
+
+	remBlocked := pr.blockedKeys.Swap(0)
+	if r.provider != nil {
+		if appliedMsgs != 0 {
+			r.provider.deliveryMetrics.consumerQueuedMessages.Add(appliedMsgs)
+		}
+		if appliedBytes != 0 {
+			r.provider.deliveryMetrics.consumerQueuedBytes.Add(appliedBytes)
+		}
+		if remBlocked > 0 {
+			r.provider.deliveryMetrics.blockedKeys.Add(-remBlocked)
+		}
+	}
+}
+
+func (r *kafkaConsumerRunner) setKeyBlocked(pr *kafkaPartitionRuntime, kq *kafkaKeyQueue, blocked bool) bool {
+	if pr == nil || kq == nil {
+		return false
+	}
+	kq.mu.Lock()
+	changed := kq.blocked != blocked
+	kq.blocked = blocked
+	kq.mu.Unlock()
+	if !changed {
+		return false
+	}
+	if blocked {
+		pr.blockedKeys.Add(1)
+		if r.provider != nil {
+			r.provider.deliveryMetrics.blockedKeys.Add(1)
+		}
+	} else {
+		pr.blockedKeys.Add(-1)
+		if r.provider != nil {
+			r.provider.deliveryMetrics.blockedKeys.Add(-1)
+		}
+	}
+	return true
+}
+
+func (r *kafkaConsumerRunner) isPartitionPaused(partition int32) bool {
+	r.fetchCtrlMu.Lock()
+	defer r.fetchCtrlMu.Unlock()
+	return r.pausedParts[partition]
+}
+
+func (r *kafkaConsumerRunner) pausePartition(
+	fc kafkaConsumerFetchClient,
+	partition int32,
+	reason string,
+	pendingOffsets int64,
+	headOffset int64,
+	blockedKeys int64,
+) bool {
+	r.fetchCtrlMu.Lock()
+	if r.pausedParts == nil {
+		r.pausedParts = make(map[int32]bool)
+	}
+	if r.pausedParts[partition] {
+		r.fetchCtrlMu.Unlock()
+		return false
+	}
+	r.pausedParts[partition] = true
+	if fc != nil && r.topic != "" {
+		fc.PauseFetchPartitions(map[string][]int32{r.topic: {partition}})
+	}
+	r.fetchCtrlMu.Unlock()
+
+	if r.provider != nil {
+		r.provider.deliveryMetrics.consumerPartitionIsolationPauses.Add(1)
+		r.provider.deliveryMetrics.consumerPausedPartitions.Add(1)
+	}
+	logx.Errorw("mq_kafka_reliable_partition_paused",
+		logx.Field("subject", r.subject),
+		logx.Field("topic", r.topic),
+		logx.Field("group", r.options.Group),
+		logx.Field("partition", partition),
+		logx.Field("reason", reason),
+		logx.Field("pending_offsets", pendingOffsets),
+		logx.Field("head_offset", headOffset),
+		logx.Field("blocked_keys", blockedKeys),
+	)
+	return true
+}
+
+func (r *kafkaConsumerRunner) resumePartition(fc kafkaConsumerFetchClient, partition int32, pendingOffsets int64) bool {
+	r.fetchCtrlMu.Lock()
+	if !r.pausedParts[partition] {
+		r.fetchCtrlMu.Unlock()
+		return false
+	}
+	delete(r.pausedParts, partition)
+	if fc != nil && r.topic != "" {
+		fc.ResumeFetchPartitions(map[string][]int32{r.topic: {partition}})
+	}
+	r.fetchCtrlMu.Unlock()
+
+	if r.provider != nil {
+		r.provider.deliveryMetrics.consumerPausedPartitions.Add(-1)
+	}
+	logx.Infow("mq_kafka_reliable_partition_resumed",
+		logx.Field("subject", r.subject),
+		logx.Field("topic", r.topic),
+		logx.Field("group", r.options.Group),
+		logx.Field("partition", partition),
+		logx.Field("pending_offsets", pendingOffsets),
+	)
+	return true
+}
+
+func (r *kafkaConsumerRunner) clearPartitionPause(fc kafkaConsumerFetchClient, partition int32) {
+	r.fetchCtrlMu.Lock()
+	wasPaused := r.pausedParts[partition]
+	if wasPaused {
+		delete(r.pausedParts, partition)
+		if fc != nil && r.topic != "" {
+			fc.ResumeFetchPartitions(map[string][]int32{r.topic: {partition}})
+		}
+	}
+	r.fetchCtrlMu.Unlock()
+	if wasPaused && r.provider != nil {
+		r.provider.deliveryMetrics.consumerPausedPartitions.Add(-1)
+	}
+}
+
+func (r *kafkaConsumerRunner) pauseTopic(fc kafkaConsumerFetchClient) {
+	r.fetchCtrlMu.Lock()
+	if r.topicPaused {
+		r.fetchCtrlMu.Unlock()
+		return
+	}
+	r.topicPaused = true
+	if fc != nil && r.topic != "" {
+		fc.PauseFetchTopics(r.topic)
+	}
+	r.fetchCtrlMu.Unlock()
+	if r.provider != nil {
+		r.provider.deliveryMetrics.consumerBackpressurePauses.Add(1)
+	}
+}
+
+func (r *kafkaConsumerRunner) resumeTopic(fc kafkaConsumerFetchClient) {
+	r.fetchCtrlMu.Lock()
+	if !r.topicPaused {
+		r.fetchCtrlMu.Unlock()
+		return
+	}
+	r.topicPaused = false
+	if fc != nil && r.topic != "" {
+		fc.ResumeFetchTopics(r.topic)
+		if len(r.pausedParts) > 0 {
+			parts := make([]int32, 0, len(r.pausedParts))
+			for part := range r.pausedParts {
+				parts = append(parts, part)
+			}
+			fc.PauseFetchPartitions(map[string][]int32{r.topic: parts})
+		}
+	}
+	r.fetchCtrlMu.Unlock()
+}
+
+func (r *kafkaConsumerRunner) waitBackpressureAndComputePollLimit(fc kafkaConsumerFetchClient) (int, bool) {
+	var ticker *time.Ticker
+	defer func() {
+		if ticker != nil {
+			ticker.Stop()
+		}
+	}()
+	pausedTopicHere := false
+	defer func() {
+		if pausedTopicHere {
+			r.resumeTopic(fc)
+		}
+	}()
+
+	for {
+		if r.ctx.Err() != nil {
+			return 0, false
+		}
+
+		parts := r.snapshotPartitions()
+		pausedCount := 0
+		activeQueuedMsgs := int64(0)
+		var activePoisonParts []*kafkaPartitionRuntime
+
+		for _, pr := range parts {
+			pending := int64(pr.tracker.pendingLen())
+			blocked := pr.blockedKeys.Load()
+			isPaused := r.isPartitionPaused(pr.partition)
+
+			if !isPaused && r.partPendingHigh > 0 && pending >= r.partPendingHigh {
+				headOff, _ := pr.tracker.headOffset()
+				r.pausePartition(fc, pr.partition, "head_of_line_blocked", pending, headOff, blocked)
+				isPaused = true
+			} else if isPaused && pending <= r.partPendingLow && blocked == 0 {
+				r.resumePartition(fc, pr.partition, pending)
+				isPaused = false
+			}
+
+			if isPaused {
+				pausedCount++
+			} else {
+				activeQueuedMsgs += pr.queuedMsgs.Load()
+				if blocked > 0 {
+					activePoisonParts = append(activePoisonParts, pr)
+				}
+			}
+		}
+
+		_, totalBytes := r.queuedTotals()
+
+		// 当全局活跃预取预算被毒丸分区占满时，优先单分区隔离含毒丸分区，避免饿死健康分区。
+		if r.highMsgs > 0 && activeQueuedMsgs >= r.highMsgs && len(activePoisonParts) > 0 {
+			for _, pr := range activePoisonParts {
+				pending := int64(pr.tracker.pendingLen())
+				headOff, _ := pr.tracker.headOffset()
+				blocked := pr.blockedKeys.Load()
+				if r.pausePartition(fc, pr.partition, "poison_key_backpressure", pending, headOff, blocked) {
+					pausedCount++
+					activeQueuedMsgs -= pr.queuedMsgs.Load()
+				}
+			}
+			if activeQueuedMsgs < 0 {
+				activeQueuedMsgs = 0
+			}
+		}
+
+		if len(parts) > 0 && pausedCount == len(parts) {
+			if ticker == nil {
+				ticker = time.NewTicker(50 * time.Millisecond)
+			}
+			select {
+			case <-r.ctx.Done():
+				return 0, false
+			case <-r.drainCh:
+			case <-ticker.C:
+			}
+			continue
+		}
+
+		overHigh := (r.highMsgs > 0 && activeQueuedMsgs >= r.highMsgs) || (r.highBytes > 0 && totalBytes >= r.highBytes)
+		if !pausedTopicHere {
+			if overHigh {
+				r.pauseTopic(fc)
+				pausedTopicHere = true
+			} else {
+				avail := int64(0)
+				if r.highMsgs > 0 {
+					avail = r.highMsgs - activeQueuedMsgs
+					if avail < 1 {
+						avail = 1
+					}
+				}
+				return int(avail), true
+			}
+		} else {
+			belowLow := (r.highMsgs <= 0 || activeQueuedMsgs <= r.lowMsgs) && (r.highBytes <= 0 || totalBytes <= r.lowBytes)
+			if belowLow {
+				r.resumeTopic(fc)
+				pausedTopicHere = false
+				avail := int64(0)
+				if r.highMsgs > 0 {
+					avail = r.highMsgs - activeQueuedMsgs
+					if avail < 1 {
+						avail = 1
+					}
+				}
+				return int(avail), true
+			}
+		}
+
+		if ticker == nil {
+			ticker = time.NewTicker(50 * time.Millisecond)
+		}
+		select {
+		case <-r.ctx.Done():
+			return 0, false
+		case <-r.drainCh:
+		case <-ticker.C:
+		}
+	}
+}
+
+func (r *kafkaConsumerRunner) cleanupPartitionsAndCapacityOnStop() {
+	parts := r.snapshotPartitions()
+	for _, pr := range parts {
+		r.resetPartitionAccounting(pr)
+	}
+	r.fetchCtrlMu.Lock()
+	r.topicPaused = false
+	pausedCount := len(r.pausedParts)
+	r.pausedParts = make(map[int32]bool)
+	r.fetchCtrlMu.Unlock()
+	if pausedCount > 0 && r.provider != nil {
+		r.provider.deliveryMetrics.consumerPausedPartitions.Add(-int64(pausedCount))
+	}
+	if r.capacityRegistered && r.highMsgs > 0 && r.provider != nil {
+		r.provider.deliveryMetrics.consumerPrefetchCapacity.Add(-r.highMsgs)
+	}
+	r.capacityRegistered = false
+}
+
 func (r *kafkaConsumerRunner) run() {
+	if r.highMsgs <= 0 || r.highBytes <= 0 || r.partPendingHigh <= 0 {
+		r.configureBackpressureLimits(0)
+	}
+	if !r.capacityRegistered && r.highMsgs > 0 && r.provider != nil {
+		r.provider.deliveryMetrics.consumerPrefetchCapacity.Add(r.highMsgs)
+		r.capacityRegistered = true
+	}
+	defer func() {
+		r.cleanupPartitionsAndCapacityOnStop()
+		if r.done != nil {
+			close(r.done)
+		}
+	}()
+
+	fc := r.fetchClient()
+	if fc == nil {
+		return
+	}
+
 	commitDone := make(chan struct{})
 	go func() {
 		defer close(commitDone)
@@ -535,13 +1195,15 @@ func (r *kafkaConsumerRunner) run() {
 	}()
 
 	for {
-		fetches := r.cl.PollFetches(r.ctx)
-		if r.ctx.Err() != nil {
-			r.cancelAndWaitPartitions()
-			<-commitDone
-			return
+		maxPoll, ok := r.waitBackpressureAndComputePollLimit(fc)
+		if !ok {
+			break
 		}
-		if errs := fetches.Errors(); len(errs) > 0 {
+		parts, errs := fc.PollRecords(r.ctx, maxPoll)
+		if r.ctx.Err() != nil {
+			break
+		}
+		if len(errs) > 0 {
 			for _, fe := range errs {
 				if fe.Err != nil && !errors.Is(fe.Err, context.Canceled) {
 					time.Sleep(25 * time.Millisecond)
@@ -549,19 +1211,25 @@ func (r *kafkaConsumerRunner) run() {
 				}
 			}
 		}
-		fetches.EachPartition(func(fp kgo.FetchTopicPartition) {
+		for _, fp := range parts {
 			if fp.Topic != r.topic || len(fp.Records) == 0 {
-				return
+				continue
 			}
 			r.partMu.Lock()
 			pr := r.parts[fp.Partition]
 			r.partMu.Unlock()
 			if pr == nil {
-				return
+				continue
 			}
 			r.dispatchPartitionRecords(pr, fp.Records)
-		})
+		}
 	}
+
+	r.cancelAndWaitPartitions()
+	<-commitDone
+	r.flushCommits(true)
+	r.cleanupPartitionsAndCapacityOnStop()
+	fc.Close()
 }
 
 func (r *kafkaConsumerRunner) cancelAndWaitPartitions() {
@@ -636,6 +1304,7 @@ func (r *kafkaConsumerRunner) flushPendingCommits(syncCommit bool) bool {
 
 	var failed bool
 	var failedParts int64
+	var failedPartSet map[int32]bool
 	r.doCommitOffsetsSync(commitCtx, offsets, func(_ *kgo.Client, _ *kmsg.OffsetCommitRequest, resp *kmsg.OffsetCommitResponse, err error) {
 		if err != nil {
 			failed = true
@@ -659,6 +1328,10 @@ func (r *kafkaConsumerRunner) flushPendingCommits(syncCommit bool) bool {
 				}
 				if eo, ok := topicMap[partResp.Partition]; ok {
 					failedParts++
+					if failedPartSet == nil {
+						failedPartSet = make(map[int32]bool)
+					}
+					failedPartSet[partResp.Partition] = true
 					if tr := committedTrackers[partResp.Partition]; tr != nil {
 						tr.restoreDirtyIfUnchanged(eo)
 					}
@@ -666,6 +1339,15 @@ func (r *kafkaConsumerRunner) flushPendingCommits(syncCommit bool) bool {
 			}
 		}
 	})
+	if syncCommit && !failed {
+		for part, eo := range topicMap {
+			if !failedPartSet[part] {
+				if tr := committedTrackers[part]; tr != nil {
+					tr.clearDirtyUpTo(eo)
+				}
+			}
+		}
+	}
 
 	if r.provider != nil {
 		if failed {
@@ -696,7 +1378,12 @@ func (r *kafkaConsumerRunner) recordKey(rec *kgo.Record) string {
 }
 
 func (r *kafkaConsumerRunner) dispatchPartitionRecords(pr *kafkaPartitionRuntime, records []*kgo.Record) {
+	var batchBytes int64
+	for _, rec := range records {
+		batchBytes += kafkaRecordApproxBytes(rec)
+	}
 	pr.tracker.enqueueBatch(records)
+	r.addPartitionQueued(pr, int64(len(records)), batchBytes)
 
 	pr.keyMu.Lock()
 	var toStart []*kafkaKeyQueue
@@ -719,7 +1406,9 @@ func (r *kafkaConsumerRunner) dispatchPartitionRecords(pr *kafkaPartitionRuntime
 
 	for _, kq := range toStart {
 		pr.inprog.Add(1)
-		r.provider.deliveryMetrics.scheduled.Add(1)
+		if r.provider != nil {
+			r.provider.deliveryMetrics.scheduled.Add(1)
+		}
 		queue := kq
 		go func() {
 			defer pr.inprog.Done()
@@ -730,6 +1419,7 @@ func (r *kafkaConsumerRunner) dispatchPartitionRecords(pr *kafkaPartitionRuntime
 
 func (r *kafkaConsumerRunner) drainKeyQueue(pr *kafkaPartitionRuntime, kq *kafkaKeyQueue) {
 	defer func() {
+		r.setKeyBlocked(pr, kq, false)
 		// 可选清理空键队列，防止长期运行中已冷键累积占用 map
 		pr.keyMu.Lock()
 		kq.mu.Lock()
@@ -760,11 +1450,15 @@ func (r *kafkaConsumerRunner) drainKeyQueue(pr *kafkaPartitionRuntime, kq *kafka
 			}
 			batch := append([]*kgo.Record(nil), kq.items[:take]...)
 			kq.mu.Unlock()
-			if !r.processBatchWithRetry(pr, kq.key, batch) {
+			if !r.processBatchWithRetry(pr, kq, batch) {
 				kq.mu.Lock()
 				kq.running = false
 				kq.mu.Unlock()
 				return
+			}
+			var doneBytes int64
+			for _, rec := range batch {
+				doneBytes += kafkaRecordApproxBytes(rec)
 			}
 			kq.mu.Lock()
 			rem := len(kq.items) - len(batch)
@@ -774,23 +1468,36 @@ func (r *kafkaConsumerRunner) drainKeyQueue(pr *kafkaPartitionRuntime, kq *kafka
 			}
 			kq.items = maybeShrinkRecordQueue(kq.items[:rem])
 			kq.mu.Unlock()
+			r.addPartitionQueued(pr, -int64(len(batch)), -doneBytes)
+			pending := int64(pr.tracker.pendingLen())
+			if r.isPartitionPaused(pr.partition) && pending <= r.partPendingLow && pr.blockedKeys.Load() == 0 {
+				r.resumePartition(r.fetchClient(), pr.partition, pending)
+			}
+			r.signalDrain()
 			continue
 		}
 
 		head := kq.items[0]
 		kq.mu.Unlock()
-		if !r.processSingleWithRetry(pr, head) {
+		if !r.processSingleWithRetry(pr, kq, head) {
 			kq.mu.Lock()
 			kq.running = false
 			kq.mu.Unlock()
 			return
 		}
+		doneBytes := kafkaRecordApproxBytes(head)
 		kq.mu.Lock()
 		rem := len(kq.items) - 1
 		copy(kq.items, kq.items[1:])
 		kq.items[rem] = nil
 		kq.items = maybeShrinkRecordQueue(kq.items[:rem])
 		kq.mu.Unlock()
+		r.addPartitionQueued(pr, -1, -doneBytes)
+		pending := int64(pr.tracker.pendingLen())
+		if r.isPartitionPaused(pr.partition) && pending <= r.partPendingLow && pr.blockedKeys.Load() == 0 {
+			r.resumePartition(r.fetchClient(), pr.partition, pending)
+		}
+		r.signalDrain()
 	}
 }
 
@@ -808,11 +1515,22 @@ func maybeShrinkRecordQueue(items []*kgo.Record) []*kgo.Record {
 	return items
 }
 
-func (r *kafkaConsumerRunner) acquireSlot(ctx context.Context) bool {
+func (r *kafkaConsumerRunner) acquireSlot(ctx context.Context, isolated bool) bool {
+	if isolated && cap(r.sem) > 1 && len(r.sem) >= cap(r.sem)-1 {
+		timer := time.NewTimer(50 * time.Millisecond)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		}
+	}
 	select {
 	case r.sem <- struct{}{}:
-		active := r.provider.deliveryMetrics.inflight.Add(1)
-		for old := r.provider.deliveryMetrics.peakInflight.Load(); active > old && !r.provider.deliveryMetrics.peakInflight.CompareAndSwap(old, active); old = r.provider.deliveryMetrics.peakInflight.Load() {
+		if r.provider != nil {
+			active := r.provider.deliveryMetrics.inflight.Add(1)
+			for old := r.provider.deliveryMetrics.peakInflight.Load(); active > old && !r.provider.deliveryMetrics.peakInflight.CompareAndSwap(old, active); old = r.provider.deliveryMetrics.peakInflight.Load() {
+			}
 		}
 		return true
 	case <-ctx.Done():
@@ -821,11 +1539,113 @@ func (r *kafkaConsumerRunner) acquireSlot(ctx context.Context) bool {
 }
 
 func (r *kafkaConsumerRunner) releaseSlot() {
-	r.provider.deliveryMetrics.inflight.Add(-1)
+	if r.provider != nil {
+		r.provider.deliveryMetrics.inflight.Add(-1)
+	}
 	<-r.sem
 }
 
-func (r *kafkaConsumerRunner) processSingleWithRetry(pr *kafkaPartitionRuntime, rec *kgo.Record) bool {
+type kafkaDeliveryFailureInfo struct {
+	mode          string
+	key           string
+	firstOffset   int64
+	batchSize     int
+	attempt       int
+	firstFailedAt time.Time
+	lastLogAt     *time.Time
+	err           error
+	backoff       []time.Duration
+	hasDLQ        bool
+}
+
+func (r *kafkaConsumerRunner) handleDeliveryFailure(
+	pr *kafkaPartitionRuntime,
+	kq *kafkaKeyQueue,
+	info kafkaDeliveryFailureInfo,
+) time.Duration {
+	delay := r.retryDelay(info.backoff, info.attempt)
+	now := time.Now()
+	blockedMs := int64(0)
+	if !info.firstFailedAt.IsZero() {
+		blockedMs = now.Sub(info.firstFailedAt).Milliseconds()
+	}
+	pending := pr.tracker.pendingLen()
+	headOff, hasHead := pr.tracker.headOffset()
+	headBlocked := hasHead && headOff == info.firstOffset
+
+	threshold := r.poisonThreshold
+	if threshold <= 0 {
+		threshold = defaultKafkaPoisonKeyThreshold
+	}
+	enteredBlocked := false
+	if !info.hasDLQ && info.attempt >= threshold {
+		enteredBlocked = r.setKeyBlocked(pr, kq, true)
+		if enteredBlocked {
+			r.signalDrain()
+		}
+	}
+
+	if enteredBlocked || shouldLogKafkaFailure(info.attempt, now, *info.lastLogAt, r.logInterval()) {
+		*info.lastLogAt = now
+		event := "mq_kafka_reliable_handler_failed"
+		if enteredBlocked {
+			event = "mq_kafka_reliable_poison_key_blocked"
+		}
+		logx.Errorw(event,
+			logx.Field("subject", r.subject),
+			logx.Field("topic", r.topic),
+			logx.Field("group", r.options.Group),
+			logx.Field("partition", pr.partition),
+			logx.Field("first_offset", info.firstOffset),
+			logx.Field("batch_size", info.batchSize),
+			logx.Field("mode", info.mode),
+			logx.Field("key_hash", kafkaKeyHash(info.key)),
+			logx.Field("attempt", info.attempt),
+			logx.Field("blocked_duration_ms", blockedMs),
+			logx.Field("next_backoff_ms", delay.Milliseconds()),
+			logx.Field("failure_class", kafkaFailureClass(info.err)),
+			logx.Field("error_type", fmt.Sprintf("%T", info.err)),
+			logx.Field("error_hash", kafkaErrorHash(info.err)),
+			logx.Field("partition_pending", pending),
+			logx.Field("partition_head_offset", headOff),
+			logx.Field("partition_head_blocked", headBlocked),
+		)
+	}
+	return delay
+}
+
+func (r *kafkaConsumerRunner) recordDeliverySuccess(
+	pr *kafkaPartitionRuntime,
+	kq *kafkaKeyQueue,
+	mode string,
+	key string,
+	firstOffset int64,
+	attempt int,
+	firstFailedAt time.Time,
+) {
+	wasBlocked := r.setKeyBlocked(pr, kq, false)
+	if attempt > 0 {
+		blockedMs := int64(0)
+		if !firstFailedAt.IsZero() {
+			blockedMs = time.Since(firstFailedAt).Milliseconds()
+		}
+		logx.Infow("mq_kafka_reliable_key_recovered",
+			logx.Field("subject", r.subject),
+			logx.Field("topic", r.topic),
+			logx.Field("group", r.options.Group),
+			logx.Field("partition", pr.partition),
+			logx.Field("first_offset", firstOffset),
+			logx.Field("mode", mode),
+			logx.Field("key_hash", kafkaKeyHash(key)),
+			logx.Field("attempts", attempt+1),
+			logx.Field("blocked_duration_ms", blockedMs),
+			logx.Field("was_poison_blocked", wasBlocked),
+		)
+		r.signalDrain()
+	}
+}
+
+func (r *kafkaConsumerRunner) processSingleWithRetry(pr *kafkaPartitionRuntime, kq *kafkaKeyQueue, rec *kgo.Record) bool {
 	var maxDeliveries int
 	var backoff []time.Duration
 	var dlqSubject string
@@ -836,13 +1656,20 @@ func (r *kafkaConsumerRunner) processSingleWithRetry(pr *kafkaPartitionRuntime, 
 		dlqSubject = r.options.lifecycle.Retry.DeadLetterSubject
 		handlerTimeout = r.options.lifecycle.Retry.HandlerTimeout
 	}
+	hasDLQ := maxDeliveries > 0 && dlqSubject != ""
+	key := ""
+	if kq != nil {
+		key = kq.key
+	}
 
 	attempt := 0
+	var firstFailedAt time.Time
+	var lastLogAt time.Time
 	for {
 		if pr.ctx.Err() != nil {
 			return false
 		}
-		if !r.acquireSlot(pr.ctx) {
+		if !r.acquireSlot(pr.ctx, kq.isBlocked()) {
 			return false
 		}
 		msg := &Message{
@@ -852,12 +1679,17 @@ func (r *kafkaConsumerRunner) processSingleWithRetry(pr *kafkaPartitionRuntime, 
 			Ack:     func() error { return nil },
 		}
 		started := time.Now()
-		r.provider.deliveryMetrics.handlerCalls.Add(1)
+		if r.provider != nil {
+			r.provider.deliveryMetrics.handlerCalls.Add(1)
+		}
 		err := r.invokeSingle(pr.ctx, handlerTimeout, msg)
-		r.provider.deliveryMetrics.handlerNanos.Add(time.Since(started).Nanoseconds())
+		if r.provider != nil {
+			r.provider.deliveryMetrics.handlerNanos.Add(time.Since(started).Nanoseconds())
+		}
 		r.releaseSlot()
 
 		if err == nil {
+			r.recordDeliverySuccess(pr, kq, "single", key, rec.Offset, attempt, firstFailedAt)
 			if pr.tracker.markDoneOffsets([]int64{rec.Offset}) {
 				r.notifyCommit()
 			}
@@ -867,20 +1699,54 @@ func (r *kafkaConsumerRunner) processSingleWithRetry(pr *kafkaPartitionRuntime, 
 			return false
 		}
 		attempt++
-		r.provider.lifecycleMetrics.redelivered.Add(1)
+		if firstFailedAt.IsZero() {
+			firstFailedAt = time.Now()
+		}
+		if r.provider != nil {
+			r.provider.lifecycleMetrics.redelivered.Add(1)
+		}
 
-		if maxDeliveries > 0 && attempt >= maxDeliveries && dlqSubject != "" {
-			if dlqErr := r.sendToDLQ(pr.ctx, dlqSubject, rec); dlqErr == nil {
-				r.provider.lifecycleMetrics.deadLetters.Add(1)
+		if hasDLQ && attempt >= maxDeliveries {
+			dlqErr := r.sendToDLQ(pr.ctx, dlqSubject, rec)
+			if dlqErr == nil {
+				if r.provider != nil {
+					r.provider.lifecycleMetrics.deadLetters.Add(1)
+				}
+				r.recordDeliverySuccess(pr, kq, "single", key, rec.Offset, attempt, firstFailedAt)
 				if pr.tracker.markDoneOffsets([]int64{rec.Offset}) {
 					r.notifyCommit()
 				}
 				return true
 			}
-			r.provider.lifecycleMetrics.deadLetterFailed.Add(1)
+			if r.provider != nil {
+				r.provider.lifecycleMetrics.deadLetterFailed.Add(1)
+			}
+			if shouldLogKafkaFailure(attempt, time.Now(), lastLogAt, r.logInterval()) {
+				logx.Errorw("mq_kafka_reliable_dead_letter_failed",
+					logx.Field("subject", r.subject),
+					logx.Field("dlq_subject", dlqSubject),
+					logx.Field("group", r.options.Group),
+					logx.Field("partition", pr.partition),
+					logx.Field("offset", rec.Offset),
+					logx.Field("failure_class", kafkaFailureClass(dlqErr)),
+					logx.Field("error_type", fmt.Sprintf("%T", dlqErr)),
+					logx.Field("error_hash", kafkaErrorHash(dlqErr)),
+				)
+			}
 		}
 
-		delay := kafkaRetryDelay(backoff, attempt)
+		delay := r.handleDeliveryFailure(pr, kq, kafkaDeliveryFailureInfo{
+			mode:          "single",
+			key:           key,
+			firstOffset:   rec.Offset,
+			batchSize:     1,
+			attempt:       attempt,
+			firstFailedAt: firstFailedAt,
+			lastLogAt:     &lastLogAt,
+			err:           err,
+			backoff:       backoff,
+			hasDLQ:        hasDLQ,
+		})
 		timer := time.NewTimer(delay)
 		select {
 		case <-pr.ctx.Done():
@@ -891,7 +1757,11 @@ func (r *kafkaConsumerRunner) processSingleWithRetry(pr *kafkaPartitionRuntime, 
 	}
 }
 
-func (r *kafkaConsumerRunner) processBatchWithRetry(pr *kafkaPartitionRuntime, key string, batch []*kgo.Record) bool {
+func (r *kafkaConsumerRunner) processBatchWithRetry(pr *kafkaPartitionRuntime, kq *kafkaKeyQueue, batch []*kgo.Record) bool {
+	key := ""
+	if kq != nil {
+		key = kq.key
+	}
 	msgs := make([]*Message, len(batch))
 	offsets := make([]int64, len(batch))
 	for i, rec := range batch {
@@ -903,21 +1773,27 @@ func (r *kafkaConsumerRunner) processBatchWithRetry(pr *kafkaPartitionRuntime, k
 			Ack:     func() error { return errors.New("kafka: reliable batch is acknowledged after handler success") },
 		}
 	}
+	var backoff []time.Duration
 	var handlerTimeout time.Duration
 	if r.options.lifecycle != nil {
+		backoff = r.options.lifecycle.Retry.Backoff
 		handlerTimeout = r.options.lifecycle.Retry.HandlerTimeout
 	}
 	attempt := 0
+	var firstFailedAt time.Time
+	var lastLogAt time.Time
 	for {
 		if pr.ctx.Err() != nil {
 			return false
 		}
-		if !r.acquireSlot(pr.ctx) {
+		if !r.acquireSlot(pr.ctx, kq.isBlocked()) {
 			return false
 		}
-		r.provider.deliveryMetrics.batchCalls.Add(1)
-		r.provider.deliveryMetrics.batchMessages.Add(int64(len(msgs)))
-		for old := r.provider.deliveryMetrics.batchPeak.Load(); int64(len(msgs)) > old && !r.provider.deliveryMetrics.batchPeak.CompareAndSwap(old, int64(len(msgs))); old = r.provider.deliveryMetrics.batchPeak.Load() {
+		if r.provider != nil {
+			r.provider.deliveryMetrics.batchCalls.Add(1)
+			r.provider.deliveryMetrics.batchMessages.Add(int64(len(msgs)))
+			for old := r.provider.deliveryMetrics.batchPeak.Load(); int64(len(msgs)) > old && !r.provider.deliveryMetrics.batchPeak.CompareAndSwap(old, int64(len(msgs))); old = r.provider.deliveryMetrics.batchPeak.Load() {
+			}
 		}
 		workCtx := pr.ctx
 		var workCancel context.CancelFunc
@@ -925,28 +1801,57 @@ func (r *kafkaConsumerRunner) processBatchWithRetry(pr *kafkaPartitionRuntime, k
 			workCtx, workCancel = context.WithTimeout(pr.ctx, handlerTimeout)
 		}
 		started := time.Now()
-		r.provider.deliveryMetrics.handlerCalls.Add(1)
+		if r.provider != nil {
+			r.provider.deliveryMetrics.handlerCalls.Add(1)
+		}
 		err := invokeSharedBatchHandler(workCtx, key, msgs, r.batchHandle)
-		r.provider.deliveryMetrics.handlerNanos.Add(time.Since(started).Nanoseconds())
+		if err == nil && handlerTimeout > 0 && errors.Is(workCtx.Err(), context.DeadlineExceeded) {
+			err = workCtx.Err()
+		}
+		if r.provider != nil {
+			r.provider.deliveryMetrics.handlerNanos.Add(time.Since(started).Nanoseconds())
+		}
 		if workCancel != nil {
 			workCancel()
 		}
 		r.releaseSlot()
 
 		if err == nil {
-			r.provider.deliveryMetrics.batchAcked.Add(int64(len(msgs)))
+			if r.provider != nil {
+				r.provider.deliveryMetrics.batchAcked.Add(int64(len(msgs)))
+			}
+			r.recordDeliverySuccess(pr, kq, "shared_batch", key, offsets[0], attempt, firstFailedAt)
 			if pr.tracker.markDoneOffsets(offsets) {
 				r.notifyCommit()
 			}
 			return true
 		}
-		r.provider.deliveryMetrics.batchFailed.Add(1)
+		if r.provider != nil {
+			r.provider.deliveryMetrics.batchFailed.Add(1)
+		}
 		if pr.ctx.Err() != nil {
 			return false
 		}
 		attempt++
-		r.provider.lifecycleMetrics.redelivered.Add(int64(len(msgs)))
-		timer := time.NewTimer(kafkaRetryDelay(nil, attempt))
+		if firstFailedAt.IsZero() {
+			firstFailedAt = time.Now()
+		}
+		if r.provider != nil {
+			r.provider.lifecycleMetrics.redelivered.Add(int64(len(msgs)))
+		}
+		delay := r.handleDeliveryFailure(pr, kq, kafkaDeliveryFailureInfo{
+			mode:          "shared_batch",
+			key:           key,
+			firstOffset:   offsets[0],
+			batchSize:     len(msgs),
+			attempt:       attempt,
+			firstFailedAt: firstFailedAt,
+			lastLogAt:     &lastLogAt,
+			err:           err,
+			backoff:       backoff,
+			hasDLQ:        false,
+		})
+		timer := time.NewTimer(delay)
 		select {
 		case <-pr.ctx.Done():
 			timer.Stop()
@@ -970,7 +1875,10 @@ func (r *kafkaConsumerRunner) invokeSingle(ctx context.Context, timeout time.Dur
 	if err = r.singleHandle(msg); err != nil {
 		return err
 	}
-	return ctx.Err()
+	if timeout > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return ctx.Err()
+	}
+	return nil
 }
 
 func (r *kafkaConsumerRunner) sendToDLQ(ctx context.Context, dlqSubject string, rec *kgo.Record) error {
@@ -1006,28 +1914,98 @@ func (r *kafkaConsumerRunner) notifyCommit() {
 }
 
 func kafkaRetryDelay(backoff []time.Duration, attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	idx := attempt - 1
 	if len(backoff) > 0 {
-		idx := attempt - 1
-		if idx < 0 {
-			idx = 0
+		if idx < len(backoff) {
+			if backoff[idx] > 0 {
+				return backoff[idx]
+			}
+			return 250 * time.Millisecond
 		}
-		if idx >= len(backoff) {
-			idx = len(backoff) - 1
+		base := backoff[len(backoff)-1]
+		if base <= 0 {
+			base = 250 * time.Millisecond
 		}
-		if backoff[idx] > 0 {
-			return backoff[idx]
+		capMax := defaultKafkaMaxRetryBackoff
+		if base > capMax {
+			capMax = base
 		}
+		shift := idx - len(backoff) + 1
+		delay := base
+		for i := 0; i < shift; i++ {
+			if delay >= capMax/2 {
+				delay = capMax
+				break
+			}
+			delay *= 2
+		}
+		if delay > capMax {
+			delay = capMax
+		}
+		return delay
 	}
+	if idx >= len(defaultKafkaRetryBackoffSteps) {
+		return defaultKafkaMaxRetryBackoff
+	}
+	return defaultKafkaRetryBackoffSteps[idx]
+}
+
+func kafkaRecordApproxBytes(rec *kgo.Record) int64 {
+	if rec == nil {
+		return 0
+	}
+	total := kafkaRecordFixedOverhead + int64(len(rec.Key)) + int64(len(rec.Value))
+	for _, h := range rec.Headers {
+		total += int64(len(h.Key) + len(h.Value))
+	}
+	return total
+}
+
+func kafkaKeyHash(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:8])
+}
+
+func kafkaErrorHash(err error) string {
+	if err == nil {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(err.Error()))
+	return hex.EncodeToString(sum[:8])
+}
+
+func kafkaFailureClass(err error) string {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "handler_timeout"
+	case errors.Is(err, context.Canceled):
+		return "context_canceled"
+	case errors.Is(err, ErrOrderingKeyRequired), errors.Is(err, ErrSharedKeyBatchOptions):
+		return "contract_invalid"
+	case strings.Contains(err.Error(), "handler panic:"):
+		return "handler_panic"
+	default:
+		return "handler_failed"
+	}
+}
+
+func shouldLogKafkaFailure(attempt int, now, lastLogAt time.Time, interval time.Duration) bool {
 	if attempt <= 1 {
-		return 15 * time.Millisecond
+		return true
 	}
-	if attempt == 2 {
-		return 50 * time.Millisecond
+	if attempt <= 8 {
+		return attempt&(attempt-1) == 0
 	}
-	if attempt == 3 {
-		return 150 * time.Millisecond
+	if interval <= 0 {
+		interval = defaultKafkaFailureLogInterval
 	}
-	return 300 * time.Millisecond
+	return lastLogAt.IsZero() || now.Sub(lastLogAt) >= interval
 }
 
 // Unused atomic suppression helper for static linters if needed later

@@ -10,7 +10,7 @@
 
 ### Changed
 
-- 无。
+- 为 `kafkaConsumerRunner`（覆盖 `SubscribeReliable` 与 `SubscribeSharedKeyBatchReliable`）新增 `Prefetch`（`options.Count`）与字节高/低水位背压控制（通过 `PollRecords` 上限与 `PauseFetchTopics`/`ResumeFetchTopics` 控制在途队列）、指数退避递增策略（无 DLQ 时递增至 `30s` 封顶替代固定 `300ms` 循环）、单分区毒丸隔离暂停（`PauseFetchPartitions`/`ResumeFetchPartitions`）以及低基数运行指标（`prefetched_messages`、`queued_work`、`prefetch_capacity`、`consumer_queued_bytes`、`blocked_keys`、`consumer_paused_partitions`、`consumer_backpressure_pauses_total`、`consumer_partition_isolation_pauses_total`），并登记至 `observability` 允许列表。
 
 ### Deprecated
 
@@ -22,7 +22,10 @@
 
 ### Fixed
 
-- 无。
+- 修复 `SubscribeSharedKeyBatchReliable` / `kafkaConsumerRunner` 忽略 `Prefetch`（`options.Count`）且缺少拉取背压导致内存与 goroutine 无界膨胀的问题。
+- 修复无 DLQ 无限重试模式下，单 key 持续失败以 `300ms` 死循环静默钉死整分区连续前缀位点的问题：补齐脱敏结构化告警日志（`mq_kafka_reliable_handler_failed`、`mq_kafka_reliable_poison_key_blocked`、`mq_kafka_reliable_key_recovered`、`mq_kafka_reliable_partition_paused`、`mq_kafka_reliable_partition_resumed`）、批次路径透传 `Backoff` 配置、失败指数退避与单分区隔离及槽位让渡保护健康分区进度。
+- 修复 `KafkaProvider.SubscribeReliable` 返回的 `stopFn` 在 `cancel()` 后立即调用 `cl.Close()` 引起的停机竞态问题：`stopFn` 改为等待 `runner.run()` 完成 `cancelAndWaitPartitions()`、`<-commitDone` 与最终同步提交 `flushCommits(true)` 之后再关闭客户端，杜绝尾部位点丢失与重放。
+- 修复 `WebServer.failureCallback` 收到运行期致命错误 `<-sc.Failure()` 后仅调用 `own.Stop()` 导致 `WebServer.Start()` 正常返回 `exit 0` 的问题：记录首个运行期致命错误并在全部业务与传输层优雅停机完成后由 `Start()` 传播 `panic`，确保真实进程以非零退出码退出以便编排与排障准确识别（正常 `Stop()` 与外部信号停机仍保持退出码 `0`）。
 
 ### Security
 

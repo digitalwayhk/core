@@ -76,6 +76,7 @@ var allowedGaugeNames = map[string]struct{}{
 	"backlog_messages":  {},
 	"pending_messages":  {},
 	"prefetch_capacity": {}, "prefetched_messages": {}, "queued_work": {},
+	"consumer_queued_bytes": {}, "consumer_paused_partitions": {},
 	"owned_queued_messages": {}, "owned_queued_bytes": {},
 }
 
@@ -116,6 +117,7 @@ var allowedCounterNames = map[string]struct{}{
 	"reliable_publish_to_read_seconds_total": {}, "reliable_schedule_wait_seconds_total": {},
 	"reliable_handler_seconds_total": {}, "reliable_pel_wait_seconds_total": {},
 	"reliable_pel_wait_samples_total": {}, "reliable_scheduled_total": {}, "reliable_handler_calls_total": {},
+	"consumer_backpressure_pauses_total": {}, "consumer_partition_isolation_pauses_total": {},
 	"owned_backpressure_pauses_total": {},
 }
 

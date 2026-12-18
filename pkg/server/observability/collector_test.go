@@ -244,3 +244,54 @@ func TestCollectorExportsOwnedBackpressureMetrics(t *testing.T) {
 		"owned_backpressure_pauses_total": 3,
 	}, gotCounters)
 }
+
+func TestCollectorExportsKafkaConsumerBackpressureMetrics(t *testing.T) {
+	provider := &fakeProvider{
+		name: "mq",
+		gauges: map[string]float64{
+			"prefetched_messages":        12,
+			"queued_work":                12,
+			"prefetch_capacity":          64,
+			"consumer_queued_bytes":      16384,
+			"blocked_keys":               1,
+			"consumer_paused_partitions": 1,
+			"consumer_queued_bytes:p0":   99,
+		},
+		counters: map[string]float64{
+			"consumer_backpressure_pauses_total":        2,
+			"consumer_partition_isolation_pauses_total": 1,
+			"consumer_paused_partition_0_total":         99,
+		},
+	}
+	registry := prometheus.NewRegistry()
+	require.NoError(t, registry.Register(observability.NewComponentCollector("positions", []observability.RuntimeMetricProvider{provider})))
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	gotGauges := map[string]float64{}
+	gotCounters := map[string]float64{}
+	for _, family := range families {
+		for _, m := range family.GetMetric() {
+			for _, label := range m.GetLabel() {
+				if label.GetName() == "name" {
+					if m.Gauge != nil {
+						gotGauges[label.GetValue()] = m.GetGauge().GetValue()
+					} else if m.Counter != nil {
+						gotCounters[label.GetValue()] = m.GetCounter().GetValue()
+					}
+				}
+			}
+		}
+	}
+	require.Equal(t, map[string]float64{
+		"prefetched_messages":        12,
+		"queued_work":                12,
+		"prefetch_capacity":          64,
+		"consumer_queued_bytes":      16384,
+		"blocked_keys":               1,
+		"consumer_paused_partitions": 1,
+	}, gotGauges)
+	require.Equal(t, map[string]float64{
+		"consumer_backpressure_pauses_total":        2,
+		"consumer_partition_isolation_pauses_total": 1,
+	}, gotCounters)
+}

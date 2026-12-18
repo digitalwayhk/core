@@ -63,6 +63,8 @@ type WebServer struct {
 	group                      *service.ServiceGroup
 	saveConfig                 func(*config.ServerConfig) error
 	manageControlPlane         *manageauth.ControlPlaneRuntime
+	runtimeFailureMu           sync.Mutex
+	runtimeFailure             error
 }
 
 func (own *WebServer) persistConfig(cfg *config.ServerConfig) error {
@@ -149,15 +151,70 @@ func (own *WebServer) AddServiceContext(sc *router.ServiceContext) {
 }
 
 func (own *WebServer) failureCallback(sc *router.ServiceContext) {
+	if own == nil || sc == nil {
+		return
+	}
 	select {
 	case err := <-sc.Failure():
+		if err == nil {
+			return
+		}
+		serviceName := ""
+		if sc.Service != nil {
+			serviceName = sc.Service.Name
+		}
 		logx.Errorw("service_runtime_failed",
-			logx.Field("service", sc.Service.Name),
+			logx.Field("service", serviceName),
 			logx.Field("error", err),
 		)
+		own.recordRuntimeFailure(serviceName, err)
 		own.Stop()
 	case <-own.stopChannel():
 	}
+}
+
+func (own *WebServer) recordRuntimeFailure(serviceName string, err error) {
+	if own == nil || err == nil {
+		return
+	}
+	own.runtimeFailureMu.Lock()
+	defer own.runtimeFailureMu.Unlock()
+	if own.runtimeFailure != nil {
+		return
+	}
+	if serviceName != "" {
+		own.runtimeFailure = fmt.Errorf("service %s runtime failed: %w", serviceName, err)
+		return
+	}
+	own.runtimeFailure = fmt.Errorf("service runtime failed: %w", err)
+}
+
+func (own *WebServer) runtimeFailureErr() error {
+	if own == nil {
+		return nil
+	}
+	own.runtimeFailureMu.Lock()
+	existing := own.runtimeFailure
+	own.runtimeFailureMu.Unlock()
+	if existing != nil {
+		return existing
+	}
+	for _, sc := range own.serviceContextSnapshot() {
+		if sc == nil {
+			continue
+		}
+		if scErr := sc.RuntimeError(); scErr != nil {
+			serviceName := ""
+			if sc.Service != nil {
+				serviceName = sc.Service.Name
+			}
+			own.recordRuntimeFailure(serviceName, scErr)
+			break
+		}
+	}
+	own.runtimeFailureMu.Lock()
+	defer own.runtimeFailureMu.Unlock()
+	return own.runtimeFailure
 }
 
 func (own *WebServer) stateCallback(nsc *router.ServiceContext) {
@@ -284,12 +341,16 @@ func (own *WebServer) htmlServerSnapshot() *HTMLServer {
 
 func (own *WebServer) Start() {
 	own.prepareRunLifecycle()
+	var runtimeErr error
 	own.runOnce.Do(func() {
 		var constructed []service.Service
+		var groupStarted bool
 		defer func() {
 			if failure := recover(); failure != nil {
-				for index := len(constructed) - 1; index >= 0; index-- {
-					constructed[index].Stop()
+				if !groupStarted {
+					for index := len(constructed) - 1; index >= 0; index-- {
+						constructed[index].Stop()
+					}
 				}
 				own.endInitialization()
 				own.stopped.Store(true)
@@ -302,6 +363,7 @@ func (own *WebServer) Start() {
 		own.runMu.Lock()
 		if own.stopped.Load() {
 			own.runMu.Unlock()
+			runtimeErr = own.runtimeFailureErr()
 			return
 		}
 		own.runStarted.Store(true)
@@ -316,13 +378,19 @@ func (own *WebServer) Start() {
 				own.endInitialization()
 				own.markRunReady()
 				own.markRunDone()
+				runtimeErr = own.runtimeFailureErr()
 				return
 			}
 			panic(err)
 		}
 		group := own.buildServiceGroup(constructed)
+		groupStarted = true
 		own.runServiceGroup(group)
+		runtimeErr = own.runtimeFailureErr()
 	})
+	if runtimeErr != nil {
+		panic(runtimeErr)
+	}
 }
 
 func (own *WebServer) Stop() {
@@ -444,6 +512,7 @@ func (own *WebServer) buildServiceGroup(constructed []service.Service) *service.
 func (own *WebServer) runServiceGroup(group *service.ServiceGroup) {
 	own.prepareRunLifecycle()
 	defer own.markRunDone()
+	defer own.closeStopChannel()
 	defer func() {
 		own.stopBusinessServices()
 		group.Stop()

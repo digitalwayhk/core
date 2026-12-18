@@ -56,23 +56,30 @@ type KafkaProvider struct {
 	logDirGroup      singleflight.Group
 
 	deliveryMetrics struct {
-		published     atomic.Int64
-		publishFailed atomic.Int64
-		acked         atomic.Int64
-		ackFailed     atomic.Int64
-		scheduled     atomic.Int64
-		handlerCalls  atomic.Int64
-		handlerNanos  atomic.Int64
-		batchCalls    atomic.Int64
-		batchMessages atomic.Int64
-		batchAcked    atomic.Int64
-		batchFailed   atomic.Int64
-		batchPeak               atomic.Int64
-		inflight                atomic.Int64
-		peakInflight            atomic.Int64
-		ownedBackpressurePauses atomic.Int64
-		ownedQueuedMessages     atomic.Int64
-		ownedQueuedBytes        atomic.Int64
+		published                        atomic.Int64
+		publishFailed                    atomic.Int64
+		acked                            atomic.Int64
+		ackFailed                        atomic.Int64
+		scheduled                        atomic.Int64
+		handlerCalls                     atomic.Int64
+		handlerNanos                     atomic.Int64
+		batchCalls                       atomic.Int64
+		batchMessages                    atomic.Int64
+		batchAcked                       atomic.Int64
+		batchFailed                      atomic.Int64
+		batchPeak                        atomic.Int64
+		inflight                         atomic.Int64
+		peakInflight                     atomic.Int64
+		consumerQueuedMessages           atomic.Int64
+		consumerQueuedBytes              atomic.Int64
+		consumerPrefetchCapacity         atomic.Int64
+		consumerBackpressurePauses       atomic.Int64
+		consumerPartitionIsolationPauses atomic.Int64
+		consumerPausedPartitions         atomic.Int64
+		blockedKeys                      atomic.Int64
+		ownedBackpressurePauses          atomic.Int64
+		ownedQueuedMessages              atomic.Int64
+		ownedQueuedBytes                 atomic.Int64
 	}
 
 	wg sync.WaitGroup
@@ -638,11 +645,19 @@ func (p *KafkaProvider) RuntimeMetricSnapshot(ctx context.Context) observability
 	counters["shared_key_batch_messages_total"] = float64(p.deliveryMetrics.batchMessages.Load())
 	counters["shared_key_batch_acked_messages_total"] = float64(p.deliveryMetrics.batchAcked.Load())
 	counters["shared_key_batch_failures_total"] = float64(p.deliveryMetrics.batchFailed.Load())
+	counters["consumer_backpressure_pauses_total"] = float64(p.deliveryMetrics.consumerBackpressurePauses.Load())
+	counters["consumer_partition_isolation_pauses_total"] = float64(p.deliveryMetrics.consumerPartitionIsolationPauses.Load())
 	counters["owned_backpressure_pauses_total"] = float64(p.deliveryMetrics.ownedBackpressurePauses.Load())
 	gauges := map[string]float64{
 		"handler_inflight":           float64(p.deliveryMetrics.inflight.Load()),
 		"handler_peak":               float64(p.deliveryMetrics.peakInflight.Load()),
 		"shared_key_batch_peak_size": float64(p.deliveryMetrics.batchPeak.Load()),
+		"prefetched_messages":        float64(p.deliveryMetrics.consumerQueuedMessages.Load()),
+		"queued_work":                float64(p.deliveryMetrics.consumerQueuedMessages.Load()),
+		"prefetch_capacity":          float64(p.deliveryMetrics.consumerPrefetchCapacity.Load()),
+		"consumer_queued_bytes":      float64(p.deliveryMetrics.consumerQueuedBytes.Load()),
+		"blocked_keys":               float64(p.deliveryMetrics.blockedKeys.Load()),
+		"consumer_paused_partitions": float64(p.deliveryMetrics.consumerPausedPartitions.Load()),
 		"owned_queued_messages":      float64(p.deliveryMetrics.ownedQueuedMessages.Load()),
 		"owned_queued_bytes":         float64(p.deliveryMetrics.ownedQueuedBytes.Load()),
 	}
