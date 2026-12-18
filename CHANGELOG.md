@@ -10,6 +10,32 @@
 
 ### Changed
 
+- 无。
+
+### Deprecated
+
+- 无。
+
+### Removed
+
+- 无。
+
+### Fixed
+
+- 无。
+
+### Security
+
+- 无。
+
+## [v1.18.8] - 2026-12-18
+
+### Added
+
+- 无。
+
+### Changed
+
 - 为 `kafkaConsumerRunner`（覆盖 `SubscribeReliable` 与 `SubscribeSharedKeyBatchReliable`）新增 `Prefetch`（`options.Count`）与字节高/低水位背压控制（通过 `PollRecords` 上限与 `PauseFetchTopics`/`ResumeFetchTopics` 控制在途队列）、指数退避递增策略（无 DLQ 时递增至 `30s` 封顶替代固定 `300ms` 循环）、单分区毒丸隔离暂停（`PauseFetchPartitions`/`ResumeFetchPartitions`）以及低基数运行指标（`prefetched_messages`、`queued_work`、`prefetch_capacity`、`consumer_queued_bytes`、`blocked_keys`、`consumer_paused_partitions`、`consumer_backpressure_pauses_total`、`consumer_partition_isolation_pauses_total`），并登记至 `observability` 允许列表。
 
 ### Deprecated
