@@ -10,7 +10,7 @@ import (
 	"github.com/dgraph-io/badger/v4"
 )
 
-const dispositionConfirmationMaxItems = 64
+const dispositionConfirmationMaxItems = 32
 const dispositionConfirmationMaxBytes = 1 << 20
 
 type jsonSizeCounter int

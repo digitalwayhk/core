@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,7 +18,7 @@ import (
 
 const terminalDispositionFormat = "terminal-history-v1:"
 const terminalMetadataGrace = time.Minute
-const compactTerminalBlockSize = 64
+const compactTerminalBlockSize = 8
 
 func (p *PrefixedBadgerDB[T]) terminalHistoryKey(r *WriteBehindFailureRecord[T]) string {
 	return fmt.Sprintf("%sgc:%020d:%020d:%s", p.dispositionPrefix(), r.HistoryAt.UnixMilli(), r.Sequence, r.ID)
@@ -314,6 +315,7 @@ func (p *PrefixedBadgerDB[T]) CompactWriteBehindHistory(ctx context.Context, lim
 		}
 		lastSucceededKey = keys[end-1]
 		start = end
+		runtime.Gosched()
 	}
 	completedFullCheck := wrapped && len(keys) < limit
 	p.finishHistoryGCScan(gen, lastSucceededKey, completedFullCheck)
@@ -608,6 +610,7 @@ func (p *PrefixedBadgerDB[T]) compactTerminalBlock(ctx context.Context, keys []s
 	})
 	if errors.Is(e, badger.ErrTxnTooBig) && len(keys) > 1 {
 		n, a := p.compactTerminalBlock(ctx, keys[:len(keys)/2])
+		runtime.Gosched()
 		m, b := p.compactTerminalBlock(ctx, keys[len(keys)/2:])
 		n.Scanned += m.Scanned
 		n.Stripped += m.Stripped

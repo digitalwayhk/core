@@ -140,13 +140,17 @@ func TestC1_DispositionInlineSyncAfterDeleteZeroSadQueue(t *testing.T) {
 	require.Zero(t, res2.Confirmed)
 }
 
-func TestC2_ConfirmationAndCompactionBlock64AndTooBigSplitAndCursorNoRescan(t *testing.T) {
+func TestC2_ConfirmationAndCompactionAntiConvoyBlock8AndTooBigSplitAndCursorNoRescan(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("ConfirmationBlock64", func(t *testing.T) {
+	t.Run("ConfirmationAntiConvoyBlock8", func(t *testing.T) {
 		store := openCleanupTestStore(t, t.TempDir(), false, true, &cleanupTestTarget{})
 		store.db.manager.config.SyncBatchSize = 128
 		store.db.disposition.policy.ScanLimit = 128
+
+		require.Equal(t, 8, store.db.localConfirmationLimit, "facade 确认量子须保持 8 项反护航")
+		require.Equal(t, 32, dispositionConfirmationMaxItems, "非 facade 路径确认上限须保持 32 项")
+		require.Equal(t, 8, compactTerminalBlockSize, "终态历史回收量子须保持 8 项反护航")
 
 		records := make([]*cleanupTestRecord, 128)
 		for i := range records {
@@ -162,12 +166,12 @@ func TestC2_ConfirmationAndCompactionBlock64AndTooBigSplitAndCursorNoRescan(t *t
 		require.Zero(t, store.Metrics().Pending)
 
 		cfm := store.Metrics().Sync.ConfirmationLocal
-		require.Equal(t, uint64(2), cfm.Committed, "128 条确认应合为 2 块 × 64")
-		require.Equal(t, 64, cfm.MaxItems)
-		require.Equal(t, uint64(3), store.db.manager.db.MaxVersion()-beforeVer, "1 次选批 + 2 次确认")
+		require.Equal(t, uint64(16), cfm.Committed, "128 条确认应按 8 项反护航小块拆为 16 事务")
+		require.Equal(t, 8, cfm.MaxItems, "单事务不得出现 64 项护航墙")
+		require.Equal(t, uint64(17), store.db.manager.db.MaxVersion()-beforeVer, "1 次选批 + 16 次确认")
 	})
 
-	t.Run("CompactionBlock64AndTooBigSplit", func(t *testing.T) {
+	t.Run("CompactionAntiConvoyBlock8AndTooBigSplit", func(t *testing.T) {
 		store := openCleanupTestStore(t, t.TempDir(), false, true, &cleanupTestTarget{})
 		store.db.manager.config.SyncBatchSize = 128
 		store.db.disposition.policy.ScanLimit = 128
@@ -186,9 +190,9 @@ func TestC2_ConfirmationAndCompactionBlock64AndTooBigSplitAndCursorNoRescan(t *t
 		res, err := store.CompactWriteBehindHistory(ctx, 128)
 		require.NoError(t, err)
 		require.Equal(t, 128, res.Removed)
-		require.Equal(t, uint64(2), store.db.manager.db.MaxVersion()-beforeVer, "128 条过期终态应按 64 块 2 事务回收")
+		require.Equal(t, uint64(16), store.db.manager.db.MaxVersion()-beforeVer, "128 条过期终态应按 8 项小块 16 事务回收")
 
-		// 构造真实 Badger ErrTxnTooBig（MemTableSize=1MiB），验证 64 块二分隔离后仍完整回收。
+		// 构造真实 Badger ErrTxnTooBig（MemTableSize=1MiB），验证 8 项块二分隔离后仍完整回收。
 		bigBase := t.TempDir()
 		cfg := DefaultProductionConfig(bigBase)
 		cfg.AutoSync = false
@@ -216,7 +220,7 @@ func TestC2_ConfirmationAndCompactionBlock64AndTooBigSplitAndCursorNoRescan(t *t
 		})
 		require.NoError(t, bigStore.UseWriteBehindWithFailureHandler(&cleanupTestTarget{}, &cleanupTestTarget{}))
 
-		const bigCount = 64
+		const bigCount = 16
 		bigRecs := make([]*cleanupTestRecord, bigCount)
 		longGroup := strings.Repeat("g", 900)
 		for i := range bigRecs {
@@ -229,8 +233,8 @@ func TestC2_ConfirmationAndCompactionBlock64AndTooBigSplitAndCursorNoRescan(t *t
 		_, err = bigStore.ForceSyncAll(ctx)
 		require.NoError(t, err)
 
-		// 注入较长 ErrorMessage 并过期终态，使 64 项单事务必超 Badger MaxBatchSize。
-		longMsg := strings.Repeat("e", 4000)
+		// 注入较长 ErrorMessage（~32KB/条）并过期终态，使 8 项单事务（~264KB）必超 1MiB MemTable 的 MaxBatchSize（~157KB）。
+		longMsg := strings.Repeat("e", 32000)
 		recs, _, err := bigStore.ListWriteBehindFailures("", 100)
 		require.NoError(t, err)
 		require.Len(t, recs, bigCount)
@@ -681,10 +685,211 @@ func TestC4_SharedBadgerMaxGCRoundsBounded(t *testing.T) {
 	require.Equal(t, 10*time.Minute, cfg.GCInterval, "默认 GCInterval 配置契约不得改变")
 }
 
-func TestC2_SyncWithDispositionThrottlesHistoryCompaction(t *testing.T) {
-	require.GreaterOrEqual(t, dispositionHistoryActiveInterval, 200*time.Millisecond)
-	require.LessOrEqual(t, dispositionHistoryActiveInterval, 500*time.Millisecond)
+func TestC2_SyncWithDispositionAntiStarvationHistoryCompaction(t *testing.T) {
+	require.Equal(t, 25*time.Millisecond, dispositionHistoryActiveInterval)
 	require.Equal(t, time.Second, dispositionHistoryIdleInterval)
+	require.Equal(t, time.Minute, dispositionHistoryFullCheckInterval)
+
+	for _, tc := range []struct {
+		scanLimit  int
+		activeWork int
+		want       int
+	}{
+		{128, 1, 32},
+		{128, 16, 32},
+		{128, 32, 64},
+		{128, 52, 104},
+		{128, 128, 128},
+		{128, 0, 64},
+		{16, 64, 16},
+	} {
+		require.Equal(t, tc.want, dispositionHistoryPageLimit(tc.scanLimit, tc.activeWork), "scanLimit=%d activeWork=%d", tc.scanLimit, tc.activeWork)
+	}
+
+	countExpiredGC := func(db *PrefixedBadgerDB[cleanupTestRecord]) (int, error) {
+		prefix := []byte(db.dispositionPrefix() + "gc:00000000000000061000:")
+		count := 0
+		err := db.manager.db.View(func(txn *badger.Txn) error {
+			opts := badger.DefaultIteratorOptions
+			opts.PrefetchValues = false
+			opts.Prefix = prefix
+			it := txn.NewIterator(opts)
+			defer it.Close()
+			for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+				count++
+			}
+			return nil
+		})
+		return count, err
+	}
+
+	openPolicyStore := func(t *testing.T, base string, auto bool, minRetry, maxRetry time.Duration, syncBatch int, independentGroups int, target *cleanupTestTarget) *ReliableWriteStore[cleanupTestRecord] {
+		t.Helper()
+		cfg := DefaultProductionConfig(base)
+		cfg.AutoSync = auto
+		cfg.EnableLogger = false
+		cfg.SyncBatchSize = syncBatch
+		cfg.SyncBacklogDrainDelay = 0
+		cfg.SyncInterval = 10 * time.Millisecond
+		cfg.SyncMinInterval = time.Millisecond
+		cfg.SyncMaxInterval = 100 * time.Millisecond
+		cfg.WriteBehindFailure = &WriteBehindFailurePolicy{
+			StoreID:            "c2-anti-starvation",
+			MaxAttempts:        3,
+			MinRetryInterval:   minRetry,
+			MaxRetryInterval:   maxRetry,
+			HandlerMaxAttempts: 2,
+			HandlerTimeout:     time.Second,
+			HandlerWorkers:     1,
+			ScanLimit:          128,
+		}
+		store, _, err := NewReliableWriteStore[cleanupTestRecord](
+			ServiceIdentity{ServiceName: "c2-anti-starvation", DataCenterID: 1, MachineID: 1},
+			ReliableWriteStoreConfig{BasePath: base, Badger: cfg, CloseTimeout: time.Second},
+		)
+		require.NoError(t, err)
+		if independentGroups > 0 {
+			err = store.UseWriteBehindWithFailureHandlerOptions(target, target, WriteBehindExecutionOptions{IndependentGroups: independentGroups})
+		} else {
+			err = store.UseWriteBehindWithFailureHandler(target, target)
+		}
+		require.NoError(t, err)
+		return store
+	}
+
+	seedExpiredAndReady := func(t *testing.T, base string, minRetry, maxRetry time.Duration, expiredCount, readyCount int) {
+		t.Helper()
+		ctx := context.Background()
+		store := openPolicyStore(t, base, false, minRetry, maxRetry, 128, 0, &cleanupTestTarget{})
+		if expiredCount > 0 {
+			expired := make([]*cleanupTestRecord, expiredCount)
+			for i := range expired {
+				expired[i] = newCleanupTestRecord(t, fmt.Sprintf("c2-exp-%03d", i), 1, false, &cleanupTestProbe{})
+			}
+			_, err := store.SaveBatch(ctx, expired)
+			require.NoError(t, err)
+			_, err = store.ForceSyncAll(ctx)
+			require.NoError(t, err)
+			expireTerminalTestRecords(t, store)
+		}
+		if readyCount > 0 {
+			ready := make([]*cleanupTestRecord, readyCount)
+			for i := range ready {
+				ready[i] = newCleanupTestRecord(t, fmt.Sprintf("c2-rdy-%03d", i), 1, false, &cleanupTestProbe{})
+			}
+			_, err := store.SaveBatch(ctx, ready)
+			require.NoError(t, err)
+		}
+		normalizedPath := store.config.BasePath
+		err := store.Close(ctx)
+		if readyCount > 0 {
+			var pendingErr *PendingSyncError
+			require.ErrorAs(t, err, &pendingErr)
+		} else {
+			require.NoError(t, err)
+		}
+		require.NoError(t, CloseSharedManager(normalizedPath))
+	}
+
+	t.Run("ActiveSyncNo200msStall", func(t *testing.T) {
+		base := t.TempDir()
+		seedExpiredAndReady(t, base, 500*time.Millisecond, time.Second, 384, 104)
+
+		var mu sync.Mutex
+		var remainingByRound []int
+		var reopenErr atomic.Pointer[error]
+		var reopened *ReliableWriteStore[cleanupTestRecord]
+		target := &cleanupTestTarget{
+			sync: func(_ context.Context, items []*SyncQueueItem[cleanupTestRecord]) (*WriteBehindResult, error) {
+				rem, e := countExpiredGC(reopened.db)
+				if e != nil {
+					reopenErr.CompareAndSwap(nil, &e)
+				} else {
+					mu.Lock()
+					remainingByRound = append(remainingByRound, rem)
+					mu.Unlock()
+				}
+				keys := make([]string, 0, len(items))
+				for _, item := range items {
+					keys = append(keys, item.Key)
+				}
+				return &WriteBehindResult{ConfirmedKeys: keys}, nil
+			},
+		}
+		cfg := DefaultProductionConfig(base)
+		cfg.AutoSync = true
+		cfg.EnableLogger = false
+		cfg.SyncBatchSize = 8
+		cfg.SyncBacklogDrainDelay = 0
+		cfg.SyncInterval = 10 * time.Millisecond
+		cfg.SyncMinInterval = time.Millisecond
+		cfg.SyncMaxInterval = 100 * time.Millisecond
+		cfg.WriteBehindFailure = &WriteBehindFailurePolicy{
+			StoreID:            "c2-anti-starvation",
+			MaxAttempts:        3,
+			MinRetryInterval:   500 * time.Millisecond,
+			MaxRetryInterval:   time.Second,
+			HandlerMaxAttempts: 2,
+			HandlerTimeout:     time.Second,
+			HandlerWorkers:     1,
+			ScanLimit:          128,
+		}
+		var err error
+		reopened, _, err = NewReliableWriteStore[cleanupTestRecord](
+			ServiceIdentity{ServiceName: "c2-anti-starvation", DataCenterID: 1, MachineID: 1},
+			ReliableWriteStoreConfig{BasePath: base, Badger: cfg, CloseTimeout: time.Second},
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = reopened.Close(context.Background())
+			_ = CloseSharedManager(reopened.config.BasePath)
+		})
+		require.NoError(t, reopened.UseWriteBehindWithFailureHandler(target, target))
+
+		require.Eventually(t, func() bool {
+			return reopened.Metrics().Pending == 0
+		}, 5*time.Second, 5*time.Millisecond)
+		if errPtr := reopenErr.Load(); errPtr != nil {
+			require.NoError(t, *errPtr)
+		}
+		mu.Lock()
+		rounds := append([]int(nil), remainingByRound...)
+		mu.Unlock()
+		require.GreaterOrEqual(t, len(rounds), 13, "104 条新记录按 batch=8 应至少触发 13 轮同步，实际=%v", rounds)
+		require.Equal(t, 384, rounds[0], "第 1 轮前应有 384 条过期终态")
+		require.Equal(t, 352, rounds[1], "第 2 轮前应已推进 32 条，证明未受 200ms 节流阻塞")
+		require.Equal(t, 320, rounds[2], "第 3 轮前应再推进 32 条，证明连续有界推进")
+		require.Equal(t, 0, rounds[12], "第 13 轮前 12×32=384 条应已全部回收完成")
+		require.Equal(t, 8, reopened.Metrics().Sync.ConfirmationLocal.MaxItems, "确认事务单块不得超过 8 项")
+	})
+
+	t.Run("IdleDrainUses25msAndCap64", func(t *testing.T) {
+		base := t.TempDir()
+		seedExpiredAndReady(t, base, 5*time.Second, 10*time.Second, 256, 0)
+		reopened := openPolicyStore(t, base, true, 5*time.Second, 10*time.Second, 8, 0, &cleanupTestTarget{})
+		t.Cleanup(func() {
+			_ = reopened.Close(context.Background())
+			_ = CloseSharedManager(reopened.config.BasePath)
+		})
+		require.Eventually(t, func() bool {
+			rem, e := countExpiredGC(reopened.db)
+			return e == nil && rem == 0
+		}, 4*time.Second, 10*time.Millisecond, "闲时追赶应按 25ms/64 页平滑排空，不被 5s MinRetryInterval 或 1s 闲时节流卡死")
+	})
+
+	t.Run("IndependentGroupsAntiStarvation", func(t *testing.T) {
+		base := t.TempDir()
+		seedExpiredAndReady(t, base, 5*time.Second, 10*time.Second, 384, 0)
+		reopened := openPolicyStore(t, base, true, 5*time.Second, 10*time.Second, 8, 4, &cleanupTestTarget{})
+		t.Cleanup(func() {
+			_ = reopened.Close(context.Background())
+			_ = CloseSharedManager(reopened.config.BasePath)
+		})
+		require.Eventually(t, func() bool {
+			rem, e := countExpiredGC(reopened.db)
+			return e == nil && rem == 0
+		}, 4*time.Second, 10*time.Millisecond, "IndependentGroups 模式同样应按 25ms/64 页快速排空 384 条（旧 1s/128 需 >=10s）")
+	})
 }
 
 func BenchmarkDeleteEmptyDispositionGroups_64Groups(b *testing.B) {

@@ -17,9 +17,32 @@ import (
 
 const (
 	dispositionHistoryIdleInterval      = time.Second
-	dispositionHistoryActiveInterval    = 200 * time.Millisecond
+	dispositionHistoryActiveInterval    = 25 * time.Millisecond
 	dispositionHistoryFullCheckInterval = time.Minute
+	dispositionHistorySyncPageMin       = 32
+	dispositionHistorySyncPageMax       = 128
+	dispositionHistoryIdlePageLimit     = 64
 )
+
+func dispositionHistoryPageLimit(scanLimit, activeWork int) int {
+	limit := dispositionHistoryIdlePageLimit
+	if activeWork > 0 {
+		limit = dispositionHistorySyncPageMin
+		if scaled := activeWork * 2; scaled > limit {
+			limit = scaled
+		}
+		if limit > dispositionHistorySyncPageMax {
+			limit = dispositionHistorySyncPageMax
+		}
+	}
+	if scanLimit > 0 && scanLimit < limit {
+		limit = scanLimit
+	}
+	if limit < 1 {
+		return 1
+	}
+	return limit
+}
 
 type writeBehindDispositionJob[T types.IModel] struct {
 	record WriteBehindFailureRecord[T]
@@ -434,6 +457,7 @@ func (p *PrefixedBadgerDB[T]) syncWithDisposition() {
 		return
 	}
 	var historyNextAt time.Time
+	historyDraining := false
 	rt := p.disposition
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
@@ -442,10 +466,7 @@ func (p *PrefixedBadgerDB[T]) syncWithDisposition() {
 			return
 		}
 		confirmed, err := p.processDispositionRound(rt.ctx, p.manager.config.SyncBatchSize)
-		historyLimit := rt.policy.ScanLimit
-		if historyLimit > 128 {
-			historyLimit = 128
-		}
+		historyLimit := dispositionHistoryPageLimit(rt.policy.ScanLimit, confirmed)
 		var history WriteBehindHistoryCompaction
 		if !time.Now().Before(historyNextAt) {
 			var historyErr error
@@ -453,9 +474,15 @@ func (p *PrefixedBadgerDB[T]) syncWithDisposition() {
 			err = errors.Join(err, historyErr)
 			if historyErr != nil || (history.Removed == 0 && history.Stripped == 0) {
 				historyNextAt = time.Now().Add(dispositionHistoryIdleInterval)
+				historyDraining = false
+			} else if confirmed > 0 {
+				// 高压同步期不设 200ms 休眠，允许下一轮继续推进有界小页回收（块间已 Gosched）。
+				historyNextAt = time.Time{}
+				historyDraining = true
 			} else {
-				// 温和节流，避免历史回收紧循环抢占 BatchCommitter FIFO 饿死前台 Save。
+				// 闲时追赶期按 25ms 温和节流排空，避免紧循环抢占 BatchCommitter FIFO 饿死前台 Save。
 				historyNextAt = time.Now().Add(dispositionHistoryActiveInterval)
+				historyDraining = true
 			}
 		}
 		delay := rt.policy.MinRetryInterval
@@ -464,6 +491,13 @@ func (p *PrefixedBadgerDB[T]) syncWithDisposition() {
 		} else if history.Removed > 0 || history.Stripped > 0 {
 			if delay <= 0 || delay > dispositionHistoryActiveInterval {
 				delay = dispositionHistoryActiveInterval
+			}
+		} else if historyDraining && !historyNextAt.IsZero() {
+			remaining := time.Until(historyNextAt)
+			if remaining <= 0 {
+				delay = 0
+			} else if delay <= 0 || remaining < delay {
+				delay = remaining
 			}
 		}
 		reason := "no_progress"

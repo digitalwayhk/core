@@ -202,16 +202,25 @@ func (p *PrefixedBadgerDB[T]) syncWithIndependentGroups() {
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
 	var historyNext time.Time
+	historyDraining := false
 	for rt.ctx.Err() == nil {
 		jobs, _, err := p.enqueueIndependentGroups(rt.ctx, p.manager.config.SyncBatchSize)
+		var history WriteBehindHistoryCompaction
 		if !time.Now().Before(historyNext) {
-			limit := rt.policy.ScanLimit
-			if limit > 128 {
-				limit = 128
-			}
-			_, historyErr := p.CompactWriteBehindHistory(rt.ctx, limit)
+			limit := dispositionHistoryPageLimit(rt.policy.ScanLimit, len(jobs))
+			var historyErr error
+			history, historyErr = p.CompactWriteBehindHistory(rt.ctx, limit)
 			err = errors.Join(err, historyErr)
-			historyNext = time.Now().Add(time.Second)
+			if historyErr != nil || (history.Removed == 0 && history.Stripped == 0) {
+				historyNext = time.Now().Add(dispositionHistoryIdleInterval)
+				historyDraining = false
+			} else if len(jobs) > 0 {
+				historyNext = time.Time{}
+				historyDraining = true
+			} else {
+				historyNext = time.Now().Add(dispositionHistoryActiveInterval)
+				historyDraining = true
+			}
 		}
 		delay := rt.policy.MinRetryInterval
 		if delay <= 0 {
@@ -219,9 +228,20 @@ func (p *PrefixedBadgerDB[T]) syncWithIndependentGroups() {
 		}
 		if len(jobs) > 0 {
 			delay = p.manager.config.SyncBacklogDrainDelay
+		} else if history.Removed > 0 || history.Stripped > 0 {
+			if delay > dispositionHistoryActiveInterval {
+				delay = dispositionHistoryActiveInterval
+			}
+		} else if historyDraining && !historyNext.IsZero() {
+			remaining := time.Until(historyNext)
+			if remaining <= 0 {
+				delay = 0
+			} else if remaining < delay {
+				delay = remaining
+			}
 		}
-		logx.Debugw("write_behind_group_dispatch", logx.Field("selected", len(jobs)), logx.Field("target_active", rt.groups.active.Load()), logx.Field("target_queued", len(rt.groups.jobs)), logx.Field("target_limit", cap(rt.groups.slots)), logx.Field("has_error", err != nil))
-		if delay == 0 && len(jobs) > 0 {
+		logx.Debugw("write_behind_group_dispatch", logx.Field("selected", len(jobs)), logx.Field("target_active", rt.groups.active.Load()), logx.Field("target_queued", len(rt.groups.jobs)), logx.Field("target_limit", cap(rt.groups.slots)), logx.Field("history_scanned", history.Scanned), logx.Field("history_removed", history.Removed), logx.Field("history_stripped", history.Stripped), logx.Field("has_error", err != nil))
+		if delay == 0 && (len(jobs) > 0 || historyDraining) {
 			continue
 		}
 		timer.Reset(delay)

@@ -53,12 +53,12 @@ func TestReliableConfirmationKeepsSmallBudgetBetweenRequests(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 128, r.Confirmed)
 	commits := store.db.manager.db.MaxVersion() - before
-	require.LessOrEqual(t, commits, uint64(3))
+	require.LessOrEqual(t, commits, uint64(17))
 	t.Logf("正式ReliableWriteStore：128确认，实际事务=%d", commits)
-	require.LessOrEqual(t, store.Metrics().Sync.ConfirmationLocal.MaxItems, dispositionConfirmationMaxItems, "确认块不得超过64项上限")
+	require.LessOrEqual(t, store.Metrics().Sync.ConfirmationLocal.MaxItems, 8, "瞬时没有Save不能放大facade确认块")
 }
 
-// TestConfirmationYieldsSmallQuantumToForeground 已接收前台存在时首个确认块最多64项，确认观察屏障固定真实块大小。
+// TestConfirmationYieldsSmallQuantumToForeground 已接收前台存在时首个确认块最多8项，确认观察屏障固定真实块大小。
 func TestConfirmationYieldsSmallQuantumToForeground(t *testing.T) {
 	store := openCleanupTestStore(t, t.TempDir(), false, true, &cleanupTestTarget{})
 	db := store.db
@@ -110,7 +110,7 @@ func TestConfirmationYieldsSmallQuantumToForeground(t *testing.T) {
 	first := db.GetSyncMetrics().ConfirmationLocal.Items
 	unblockObs.Do(func() { close(blockObs) })
 	require.NoError(t, <-result)
-	require.LessOrEqual(t, first, uint64(dispositionConfirmationMaxItems), "有前台请求时不能把128项整批塞入单事务")
+	require.LessOrEqual(t, first, uint64(8), "有前台请求时不能把大块等待搬到FIFO")
 }
 
 // TestConfirmationBlockRealCommitConflict 多条原件的真实Badger提交冲突必须整体回滚，不扣pending或提前执行hook。
@@ -284,12 +284,12 @@ func TestDispositionConfirmationSplitsActualTransactionSize(t *testing.T) {
 	t.Logf("实际过大=%d，拆分后提交=%d，items=%d，Badger硬限=%d", m.TooBig, m.Committed, m.Items, db.manager.db.MaxBatchSize())
 }
 
-// TestDispositionConfirmationPartialBlocks 本地后半64项块写集失败时，首半64项确认及内联删键保持，未提交块不能提前扣数或删键。
+// TestDispositionConfirmationPartialBlocks 本地后半四个8项块写集失败时，首半32项确认及内联删键保持，未提交块不能提前扣数或删键。
 func TestDispositionConfirmationPartialBlocks(t *testing.T) {
 	store := openCleanupTestStore(t, t.TempDir(), false, true, &cleanupTestTarget{})
 	db := store.db
-	db.manager.config.SyncBatchSize = 128
-	db.disposition.policy.ScanLimit = 128
+	db.manager.config.SyncBatchSize = 64
+	db.disposition.policy.ScanLimit = 64
 	var deletedMu sync.Mutex
 	deletedKeys := make(map[string]int)
 	store.SetOnSyncAfterDelete(func(items []*cleanupTestRecord) {
@@ -300,16 +300,16 @@ func TestDispositionConfirmationPartialBlocks(t *testing.T) {
 		deletedMu.Unlock()
 	})
 	probe := &cleanupTestProbe{}
-	for i := range 128 {
+	for i := range 64 {
 		require.NoError(t, store.Save(context.Background(), newCleanupTestRecord(t, fmt.Sprintf("key-%03d", i), 1, true, probe)))
 	}
-	selected, _, err := db.selectDispositionRound(128)
+	selected, _, err := db.selectDispositionRound(64)
 	require.NoError(t, err)
-	require.Len(t, selected, 128)
+	require.Len(t, selected, 64)
 	saved := map[string][]byte{}
 	require.NoError(t, db.manager.db.Update(func(txn *badger.Txn) error {
-		// 损坏第2个64项块末项，确保首块64项提交、次块64项整体回滚。
-		for _, index := range []int{127} {
+		// 损坏后四个8项块各自末项，确保前4块32项提交、后4块32项各自整体回滚。
+		for _, index := range []int{39, 47, 55, 63} {
 			key := db.dispositionPrefix() + "r:" + selected[index].ID
 			item, e := txn.Get([]byte(key))
 			if e != nil {
@@ -331,17 +331,17 @@ func TestDispositionConfirmationPartialBlocks(t *testing.T) {
 	}
 	n, notice, err := db.commitDispositionResults(selected, success, nil)
 	require.Error(t, err)
-	require.Equal(t, 64, n)
+	require.Equal(t, 32, n)
 	require.Empty(t, notice)
-	require.Equal(t, 64, db.GetCachedPendingSyncCount())
+	require.Equal(t, 32, db.GetCachedPendingSyncCount())
 	deletedMu.Lock()
-	require.Len(t, deletedKeys, 64)
+	require.Len(t, deletedKeys, 32)
 	deletedMu.Unlock()
-	for _, r := range selected[:64] {
+	for _, r := range selected[:32] {
 		_, e := store.GetLocal(context.Background(), r.Snapshot.Item.Key)
 		require.ErrorIs(t, e, badger.ErrKeyNotFound)
 	}
-	for _, r := range selected[64:] {
+	for _, r := range selected[32:] {
 		v, e := db.getWrapper(r.Snapshot.Key)
 		require.NoError(t, e)
 		require.False(t, v.IsSynced)
@@ -355,11 +355,11 @@ func TestDispositionConfirmationPartialBlocks(t *testing.T) {
 		}
 		return nil
 	}))
-	n, _, err = db.commitDispositionResults(selected[64:], success, nil)
+	n, _, err = db.commitDispositionResults(selected[32:], success, nil)
 	require.NoError(t, err)
-	require.Equal(t, 64, n)
+	require.Equal(t, 32, n)
 	deletedMu.Lock()
-	require.Len(t, deletedKeys, 128)
+	require.Len(t, deletedKeys, 64)
 	deletedMu.Unlock()
 	require.Zero(t, db.GetCachedPendingSyncCount())
 }
