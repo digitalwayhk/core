@@ -15,6 +15,12 @@ import (
 	"github.com/zeromicro/go-zero/core/logx"
 )
 
+const (
+	dispositionHistoryIdleInterval      = time.Second
+	dispositionHistoryActiveInterval    = 200 * time.Millisecond
+	dispositionHistoryFullCheckInterval = time.Minute
+)
+
 type writeBehindDispositionJob[T types.IModel] struct {
 	record WriteBehindFailureRecord[T]
 	cause  error
@@ -47,6 +53,13 @@ type writeBehindDispositionRuntime[T types.IModel] struct {
 	targetCacheValid   bool
 	targetCacheVersion uint64
 	targetCacheID      string
+	// 终态历史回收单调游标：避免每轮从 gc: 时间戳 0 重扫已删未 compact 的 tombstone。
+	gcCursorMu        sync.Mutex
+	gcResumeKey       string
+	gcPendingMinWrite string
+	gcScanActive      bool
+	gcCursorGen       uint64
+	gcLastFullCheck   time.Time
 }
 
 // UseWriteBehindWithFailureHandler 显式启用有限处置；必须在接受写入前绑定，需与持久policy指纹一致。
@@ -439,12 +452,19 @@ func (p *PrefixedBadgerDB[T]) syncWithDisposition() {
 			history, historyErr = p.CompactWriteBehindHistory(rt.ctx, historyLimit)
 			err = errors.Join(err, historyErr)
 			if historyErr != nil || (history.Removed == 0 && history.Stripped == 0) {
-				historyNextAt = time.Now().Add(time.Second)
+				historyNextAt = time.Now().Add(dispositionHistoryIdleInterval)
+			} else {
+				// 温和节流，避免历史回收紧循环抢占 BatchCommitter FIFO 饿死前台 Save。
+				historyNextAt = time.Now().Add(dispositionHistoryActiveInterval)
 			}
 		}
 		delay := rt.policy.MinRetryInterval
-		if confirmed > 0 || history.Removed > 0 || history.Stripped > 0 {
+		if confirmed > 0 {
 			delay = p.manager.config.SyncBacklogDrainDelay
+		} else if history.Removed > 0 || history.Stripped > 0 {
+			if delay <= 0 || delay > dispositionHistoryActiveInterval {
+				delay = dispositionHistoryActiveInterval
+			}
 		}
 		reason := "no_progress"
 		if confirmed > 0 {

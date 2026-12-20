@@ -131,14 +131,12 @@ func TestSyncAfterDeleteBatchSkipsConcurrentlyUpdatedKey(t *testing.T) {
 
 	res, err := store.ForceSyncBatch(ctx, total)
 	require.NoError(t, err)
-	require.Equal(t, total, res.Confirmed)
+	require.Equal(t, total-1, res.Confirmed)
 
 	for i := 1; i < total; i++ {
 		cleanupTestDeleted(t, store, records[i].Key)
 	}
-	require.Eventually(t, func() bool {
-		return firstProbe.calls.Load() == 1
-	}, 2*time.Second, time.Millisecond)
+	require.Equal(t, int32(1), firstProbe.calls.Load())
 	if errPtr := updatedErr.Load(); errPtr != nil {
 		require.NoError(t, *errPtr)
 	}

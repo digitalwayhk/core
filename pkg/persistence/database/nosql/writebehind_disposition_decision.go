@@ -59,6 +59,9 @@ func (p *PrefixedBadgerDB[T]) applyDispositionDecision(ctx context.Context, d Wr
 			if e := p.invalidateDispositionTargetRange(txn); e != nil {
 				return e
 			}
+			if e := txn.Delete([]byte(p.dispositionPrefix() + "target:" + r.ID)); e != nil {
+				return e
+			}
 		}
 		r.Scope = d.Scope
 		r.HandlerDeadline = time.Time{}

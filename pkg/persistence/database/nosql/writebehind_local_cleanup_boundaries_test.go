@@ -116,6 +116,10 @@ func TestBoundedCleanupOldTargetCannotDeleteNewVersion(t *testing.T) {
 	old := newCleanupTestRecord(t, "same", 1, true, oldProbe)
 	newValue := newCleanupTestRecord(t, "same", 2, true, newProbe)
 	store := openCleanupTestStore(t, t.TempDir(), false, true, target)
+	var deletedCalls atomic.Int32
+	store.SetOnSyncAfterDelete(func(items []*cleanupTestRecord) {
+		deletedCalls.Add(int32(len(items)))
+	})
 	var unblock sync.Once
 	t.Cleanup(func() { unblock.Do(func() { close(release) }) })
 	require.NoError(t, store.Save(context.Background(), old))
@@ -132,7 +136,7 @@ func TestBoundedCleanupOldTargetCannotDeleteNewVersion(t *testing.T) {
 	require.Equal(t, 0, (<-done).Confirmed)
 	require.NoError(t, <-errorsCh)
 	cleanupTestPending(t, store, 1)
-	require.Zero(t, oldProbe.calls.Load())
+	require.Zero(t, deletedCalls.Load(), "旧回执不得触发删键回调或删除新版本")
 	require.Zero(t, newProbe.calls.Load())
 	local, err := store.GetLocal(context.Background(), old.Key)
 	require.NoError(t, err)
@@ -140,7 +144,7 @@ func TestBoundedCleanupOldTargetCannotDeleteNewVersion(t *testing.T) {
 	_, err = store.ForceSyncBatch(context.Background(), 16)
 	require.NoError(t, err)
 	cleanupTestDeleted(t, store, old.Key)
-	require.Zero(t, oldProbe.calls.Load())
+	require.Equal(t, int32(1), deletedCalls.Load())
 	require.Equal(t, int32(1), newProbe.calls.Load())
 }
 
@@ -192,19 +196,23 @@ func TestBoundedCleanupCurrentFingerprintConflict(t *testing.T) {
 		return &WriteBehindResult{ConfirmedKeys: []string{items[0].Key}}, err
 	}}
 	store = openCleanupTestStore(t, t.TempDir(), false, true, target)
+	var deletedCalls atomic.Int32
+	store.SetOnSyncAfterDelete(func(items []*cleanupTestRecord) {
+		deletedCalls.Add(int32(len(items)))
+	})
 	require.NoError(t, store.Save(context.Background(), value))
 	result, err := store.ForceSyncBatch(context.Background(), 16)
 	require.NoError(t, err)
 	require.Zero(t, result.Confirmed)
 	cleanupTestPending(t, store, 1)
-	require.Zero(t, probe.calls.Load())
+	require.Zero(t, deletedCalls.Load(), "指纹冲突不得触发删键")
 	wrapper, err := store.db.getWrapper(store.db.generateKey(value))
 	require.NoError(t, err)
 	require.False(t, wrapper.IsSynced)
 	require.Equal(t, 2, wrapper.Item.Revision)
 }
 
-// TestBoundedCleanupNewSaveDuringHook 验证清理 hook 已进入后并发保存新版本，删除阶段仍须重新校验版本。
+// TestBoundedCleanupNewSaveDuringHook 验证清理 hook 已进入后并发保存新版本，无死锁且删除阶段 CAS 仍保护新版本。
 func TestBoundedCleanupNewSaveDuringHook(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	probe := &cleanupTestProbe{hook: func(*cleanupTestRecord) { close(entered); <-release }}
@@ -216,8 +224,11 @@ func TestBoundedCleanupNewSaveDuringHook(t *testing.T) {
 	var unblock sync.Once
 	t.Cleanup(func() { unblock.Do(func() { close(release) }) })
 	require.NoError(t, store.Save(context.Background(), old))
-	_, err := store.ForceSyncBatch(context.Background(), 16)
-	require.NoError(t, err)
+	syncDone := make(chan error, 1)
+	go func() {
+		_, err := store.ForceSyncBatch(context.Background(), 16)
+		syncDone <- err
+	}()
 	select {
 	case <-entered:
 	case <-time.After(time.Second):
@@ -225,6 +236,7 @@ func TestBoundedCleanupNewSaveDuringHook(t *testing.T) {
 	}
 	require.NoError(t, store.Save(context.Background(), newValue))
 	unblock.Do(func() { close(release) })
+	require.NoError(t, <-syncDone)
 	// 关闭等待清理线程真正退出，再重开原卷验证旧 hook 没有删除新 pending。
 	var pending *PendingSyncError
 	require.ErrorAs(t, store.Close(context.Background()), &pending)
@@ -439,8 +451,7 @@ func TestBoundedCleanupLateConfirmation(t *testing.T) {
 }
 
 // TestWriteBehindCleanupCommitCloseRestart 明确两类模式本地回收边界：
-// bounded=true 走内存清理队列（确认后、入队前关闭不重发远端或补删）；
-// bounded=false 在确认事务内同步原子物理删除，不受 sadQueueMu 阻塞且重启不重发。
+// bounded=false 与 bounded=true 均在确认事务内同步原子物理删除，不受 sadQueueMu 阻塞且重启不重发。
 func TestWriteBehindCleanupCommitCloseRestart(t *testing.T) {
 	for _, bounded := range []bool{false, true} {
 		t.Run(fmt.Sprintf("bounded=%t", bounded), func(t *testing.T) {
@@ -454,24 +465,16 @@ func TestWriteBehindCleanupCommitCloseRestart(t *testing.T) {
 			}}
 			store := openCleanupTestStore(t, base, false, bounded, target)
 			require.NoError(t, store.Save(context.Background(), value))
-			store.db.sadQueueMu.Lock() // 受控停在确认已提交、清理尚未入队的窗口，不靠毫秒竞争。
+			store.db.sadQueueMu.Lock() // 确认内联删键不再经过异步内存清理队列，持有 sadQueueMu 也不阻塞确认返回。
 			var unlock sync.Once
 			t.Cleanup(func() { unlock.Do(store.db.sadQueueMu.Unlock) })
 			done := make(chan error, 1)
 			go func() { _, e := store.ForceSyncBatch(context.Background(), 16); done <- e }()
 			require.Eventually(t, func() bool { return store.Metrics().Pending == 0 }, time.Second, time.Millisecond)
-			if !bounded {
-				// direct-delete 在确认事务内同步完成 IsSyncAfterDelete 判定与删键，不被 sadQueueMu 阻塞。
-				require.NoError(t, <-done)
-				require.Equal(t, int32(1), probe.calls.Load())
-				require.NoError(t, store.Close(context.Background()))
-				unlock.Do(store.db.sadQueueMu.Unlock)
-			} else {
-				require.NoError(t, store.Close(context.Background()))
-				unlock.Do(store.db.sadQueueMu.Unlock)
-				require.NoError(t, <-done)
-				require.Zero(t, probe.calls.Load())
-			}
+			require.NoError(t, <-done)
+			require.Equal(t, int32(1), probe.calls.Load())
+			require.NoError(t, store.Close(context.Background()))
+			unlock.Do(store.db.sadQueueMu.Unlock)
 			require.NoError(t, CloseSharedManager(store.config.BasePath))
 			reopened := openCleanupTestStore(t, base, false, bounded, target)
 			result, err := reopened.ForceSyncBatch(context.Background(), 16)
@@ -479,15 +482,8 @@ func TestWriteBehindCleanupCommitCloseRestart(t *testing.T) {
 			require.Zero(t, result.Confirmed)
 			cleanupTestPending(t, reopened, 0)
 			require.Equal(t, int32(1), calls.Load(), "已确认项不能因清理状态差异重发 target")
-			if !bounded {
-				cleanupTestDeleted(t, reopened, value.Key)
-				require.Equal(t, int32(1), probe.calls.Load())
-			} else {
-				local, err := reopened.GetLocal(context.Background(), value.Key)
-				require.NoError(t, err)
-				require.Equal(t, 1, local.Revision)
-				require.Zero(t, probe.calls.Load(), "现有内存清理队列不承诺跨重启恢复")
-			}
+			cleanupTestDeleted(t, reopened, value.Key)
+			require.Equal(t, int32(1), probe.calls.Load())
 			newProbe := &cleanupTestProbe{}
 			newValue := newCleanupTestRecord(t, value.Key, 2, true, newProbe)
 			require.NoError(t, reopened.Save(context.Background(), newValue))
@@ -495,11 +491,7 @@ func TestWriteBehindCleanupCommitCloseRestart(t *testing.T) {
 			require.NoError(t, err)
 			cleanupTestDeleted(t, reopened, value.Key)
 			require.Equal(t, int32(1), newProbe.calls.Load())
-			if bounded {
-				require.Zero(t, probe.calls.Load())
-			} else {
-				require.Equal(t, int32(1), probe.calls.Load())
-			}
+			require.Equal(t, int32(1), probe.calls.Load())
 		})
 	}
 }

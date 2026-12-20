@@ -53,23 +53,23 @@ func TestReliableConfirmationKeepsSmallBudgetBetweenRequests(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 128, r.Confirmed)
 	commits := store.db.manager.db.MaxVersion() - before
-	require.LessOrEqual(t, commits, uint64(17))
+	require.LessOrEqual(t, commits, uint64(3))
 	t.Logf("正式ReliableWriteStore：128确认，实际事务=%d", commits)
-	require.LessOrEqual(t, store.Metrics().Sync.ConfirmationLocal.MaxItems, 8, "瞬时没有Save不能放大facade确认块")
+	require.LessOrEqual(t, store.Metrics().Sync.ConfirmationLocal.MaxItems, dispositionConfirmationMaxItems, "确认块不得超过64项上限")
 }
 
-// TestConfirmationYieldsSmallQuantumToForeground 已接收前台存在时首个确认块最多8项，清理入队屏障固定真实块大小。
+// TestConfirmationYieldsSmallQuantumToForeground 已接收前台存在时首个确认块最多64项，确认观察屏障固定真实块大小。
 func TestConfirmationYieldsSmallQuantumToForeground(t *testing.T) {
 	store := openCleanupTestStore(t, t.TempDir(), false, true, &cleanupTestTarget{})
 	db := store.db
-	db.manager.config.SyncBatchSize = 32
-	db.disposition.policy.ScanLimit = 32
-	for i := range 32 {
+	db.manager.config.SyncBatchSize = 128
+	db.disposition.policy.ScanLimit = 128
+	for i := range 128 {
 		require.NoError(t, store.Save(context.Background(), newCleanupTestRecord(t, fmt.Sprint(i), 1, false, &cleanupTestProbe{})))
 	}
-	selected, _, err := db.selectDispositionRound(32)
+	selected, _, err := db.selectDispositionRound(128)
 	require.NoError(t, err)
-	require.Len(t, selected, 32)
+	require.Len(t, selected, 128)
 	success := map[string]bool{}
 	for _, r := range selected {
 		success[r.Snapshot.Key] = true
@@ -85,19 +85,32 @@ func TestConfirmationYieldsSmallQuantumToForeground(t *testing.T) {
 	pressure := newCleanupTestRecord(t, "pressure", 1, false, &cleanupTestProbe{})
 	go func() { front <- store.Save(context.Background(), pressure) }()
 	<-entered
-	db.sadQueueMu.Lock()
-	var unlocked sync.Once
-	defer unlocked.Do(db.sadQueueMu.Unlock)
+	firstCommitted := make(chan struct{}, 1)
+	blockObs := make(chan struct{})
+	var obsOnce, unblockObs sync.Once
+	defer unblockObs.Do(func() { close(blockObs) })
+	db.disposition.confirmationObserver = func(rows []*SyncQueueItem[cleanupTestRecord]) {
+		if len(rows) > 0 {
+			obsOnce.Do(func() {
+				firstCommitted <- struct{}{}
+				<-blockObs
+			})
+		}
+	}
 	result := make(chan error, 1)
 	go func() { _, _, e := db.commitDispositionResults(selected, success, nil); result <- e }()
 	require.Eventually(t, func() bool { return len(store.batcher.requests) > 0 }, time.Second, time.Millisecond)
 	close(release)
 	require.NoError(t, <-front)
-	require.Eventually(t, func() bool { return db.GetSyncMetrics().ConfirmationLocal.Committed > 0 }, time.Second, time.Millisecond)
+	select {
+	case <-firstCommitted:
+	case <-time.After(time.Second):
+		t.Fatal("首个确认块未提交")
+	}
 	first := db.GetSyncMetrics().ConfirmationLocal.Items
-	unlocked.Do(db.sadQueueMu.Unlock)
+	unblockObs.Do(func() { close(blockObs) })
 	require.NoError(t, <-result)
-	require.LessOrEqual(t, first, uint64(8), "有前台请求时不能把32项大块等待搬到FIFO")
+	require.LessOrEqual(t, first, uint64(dispositionConfirmationMaxItems), "有前台请求时不能把128项整批塞入单事务")
 }
 
 // TestConfirmationBlockRealCommitConflict 多条原件的真实Badger提交冲突必须整体回滚，不扣pending或提前执行hook。
@@ -271,23 +284,32 @@ func TestDispositionConfirmationSplitsActualTransactionSize(t *testing.T) {
 	t.Logf("实际过大=%d，拆分后提交=%d，items=%d，Badger硬限=%d", m.TooBig, m.Committed, m.Items, db.manager.db.MaxBatchSize())
 }
 
-// TestDispositionConfirmationPartialBlocks 本地后半四块写集失败时，首半确认及hook保持，未提交块不能提前扣数或回收。
+// TestDispositionConfirmationPartialBlocks 本地后半64项块写集失败时，首半64项确认及内联删键保持，未提交块不能提前扣数或删键。
 func TestDispositionConfirmationPartialBlocks(t *testing.T) {
 	store := openCleanupTestStore(t, t.TempDir(), false, true, &cleanupTestTarget{})
 	db := store.db
-	db.manager.config.SyncBatchSize = 64
-	db.disposition.policy.ScanLimit = 64
+	db.manager.config.SyncBatchSize = 128
+	db.disposition.policy.ScanLimit = 128
+	var deletedMu sync.Mutex
+	deletedKeys := make(map[string]int)
+	store.SetOnSyncAfterDelete(func(items []*cleanupTestRecord) {
+		deletedMu.Lock()
+		for _, item := range items {
+			deletedKeys[item.Key]++
+		}
+		deletedMu.Unlock()
+	})
 	probe := &cleanupTestProbe{}
-	for i := range 64 {
+	for i := range 128 {
 		require.NoError(t, store.Save(context.Background(), newCleanupTestRecord(t, fmt.Sprintf("key-%03d", i), 1, true, probe)))
 	}
-	selected, _, err := db.selectDispositionRound(64)
+	selected, _, err := db.selectDispositionRound(128)
 	require.NoError(t, err)
-	require.Len(t, selected, 64)
+	require.Len(t, selected, 128)
 	saved := map[string][]byte{}
 	require.NoError(t, db.manager.db.Update(func(txn *badger.Txn) error {
-		// 四个8项块各损坏最后一项，保持原来的32成功/32失败断言，不放宽成56。
-		for _, index := range []int{39, 47, 55, 63} {
+		// 损坏第2个64项块末项，确保首块64项提交、次块64项整体回滚。
+		for _, index := range []int{127} {
 			key := db.dispositionPrefix() + "r:" + selected[index].ID
 			item, e := txn.Get([]byte(key))
 			if e != nil {
@@ -309,11 +331,17 @@ func TestDispositionConfirmationPartialBlocks(t *testing.T) {
 	}
 	n, notice, err := db.commitDispositionResults(selected, success, nil)
 	require.Error(t, err)
-	require.Equal(t, 32, n)
+	require.Equal(t, 64, n)
 	require.Empty(t, notice)
-	require.Equal(t, 32, db.GetCachedPendingSyncCount())
-	require.Eventually(t, func() bool { return probe.calls.Load() == 32 }, time.Second, time.Millisecond)
-	for _, r := range selected[32:] {
+	require.Equal(t, 64, db.GetCachedPendingSyncCount())
+	deletedMu.Lock()
+	require.Len(t, deletedKeys, 64)
+	deletedMu.Unlock()
+	for _, r := range selected[:64] {
+		_, e := store.GetLocal(context.Background(), r.Snapshot.Item.Key)
+		require.ErrorIs(t, e, badger.ErrKeyNotFound)
+	}
+	for _, r := range selected[64:] {
 		v, e := db.getWrapper(r.Snapshot.Key)
 		require.NoError(t, e)
 		require.False(t, v.IsSynced)
@@ -327,10 +355,12 @@ func TestDispositionConfirmationPartialBlocks(t *testing.T) {
 		}
 		return nil
 	}))
-	n, _, err = db.commitDispositionResults(selected[32:], success, nil)
+	n, _, err = db.commitDispositionResults(selected[64:], success, nil)
 	require.NoError(t, err)
-	require.Equal(t, 32, n)
-	require.Eventually(t, func() bool { return probe.calls.Load() == 64 }, time.Second, time.Millisecond)
+	require.Equal(t, 64, n)
+	deletedMu.Lock()
+	require.Len(t, deletedKeys, 128)
+	deletedMu.Unlock()
 	require.Zero(t, db.GetCachedPendingSyncCount())
 }
 
@@ -384,7 +414,7 @@ func TestDispositionForegroundAndBackgroundProgress(t *testing.T) {
 	m := db.GetSyncMetrics()
 	require.Greater(t, m.ForegroundLocal.Committed+m.MetadataLocal.Committed, uint64(0))
 	require.Greater(t, m.ConfirmationLocal.Committed, uint64(0))
-	require.LessOrEqual(t, m.ConfirmationLocal.MaxItems, 32)
+	require.LessOrEqual(t, m.ConfirmationLocal.MaxItems, dispositionConfirmationMaxItems)
 }
 
 // confirmationQueueContext 以Done求值确定请求已经进入满队列select，不依赖睡眠猜测提交状态。

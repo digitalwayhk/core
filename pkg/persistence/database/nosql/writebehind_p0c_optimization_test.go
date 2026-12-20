@@ -1,0 +1,826 @@
+// 本文件验证 P0-C 四项外科修复（C1–C4）的行为等价性、零幽灵 tombstone、块大小与微基准。
+package nosql
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/dgraph-io/badger/v4"
+	"github.com/digitalwayhk/core/pkg/persistence/entity"
+	"github.com/stretchr/testify/require"
+)
+
+func TestC1_DispositionInlineSyncAfterDeleteZeroSadQueue(t *testing.T) {
+	ctx := context.Background()
+	store := openCleanupTestStore(t, t.TempDir(), false, true, &cleanupTestTarget{})
+	store.db.manager.config.SyncBatchSize = 128
+	store.db.disposition.policy.ScanLimit = 128
+
+	var callbackMu sync.Mutex
+	callbackSeen := make(map[string]int)
+	var callbackErr atomic.Pointer[error]
+	store.SetOnSyncAfterDelete(func(items []*cleanupTestRecord) {
+		for _, item := range items {
+			if _, err := store.GetLocal(ctx, item.Key); !errors.Is(err, badger.ErrKeyNotFound) {
+				e := fmt.Errorf("OnSyncAfterDelete 回调时 %s 仍可见: %v", item.Key, err)
+				callbackErr.Store(&e)
+			}
+			callbackMu.Lock()
+			callbackSeen[item.Key]++
+			callbackMu.Unlock()
+		}
+	})
+
+	var observedConfirmed atomic.Int64
+	store.db.disposition.confirmationObserver = func(rows []*SyncQueueItem[cleanupTestRecord]) {
+		observedConfirmed.Add(int64(len(rows)))
+	}
+
+	const delCount = 64
+	const keepCount = 16
+	const tombCount = 8
+
+	delProbes := make([]*cleanupTestProbe, delCount)
+	delRecords := make([]*cleanupTestRecord, delCount)
+	for i := range delCount {
+		delProbes[i] = &cleanupTestProbe{}
+		delRecords[i] = newCleanupTestRecord(t, fmt.Sprintf("c1-del-%03d", i), 1, true, delProbes[i])
+	}
+	keepProbes := make([]*cleanupTestProbe, keepCount)
+	keepRecords := make([]*cleanupTestRecord, keepCount)
+	for i := range keepCount {
+		keepProbes[i] = &cleanupTestProbe{}
+		keepRecords[i] = newCleanupTestRecord(t, fmt.Sprintf("c1-keep-%03d", i), 1, false, keepProbes[i])
+	}
+	tombProbes := make([]*cleanupTestProbe, tombCount)
+	tombRecords := make([]*cleanupTestRecord, tombCount)
+	for i := range tombCount {
+		tombProbes[i] = &cleanupTestProbe{}
+		tombRecords[i] = newCleanupTestRecord(t, fmt.Sprintf("c1-tomb-%03d", i), 1, true, tombProbes[i])
+	}
+	panicProbe := &cleanupTestProbe{
+		hook: func(*cleanupTestRecord) {
+			panic("c1 simulated IsSyncAfterDelete panic")
+		},
+	}
+	panicRecord := newCleanupTestRecord(t, "c1-panic", 1, true, panicProbe)
+
+	_, err := store.SaveBatch(ctx, delRecords)
+	require.NoError(t, err)
+	_, err = store.SaveBatch(ctx, keepRecords)
+	require.NoError(t, err)
+	_, err = store.SaveBatch(ctx, tombRecords)
+	require.NoError(t, err)
+	_, err = store.DeleteBatch(ctx, tombRecords)
+	require.NoError(t, err)
+	require.NoError(t, store.Save(ctx, panicRecord))
+
+	res, err := store.ForceSyncBatch(ctx, 128)
+	require.NoError(t, err)
+	expectedTotal := delCount + keepCount + tombCount + 1
+	require.Equal(t, expectedTotal, res.Confirmed)
+	require.Zero(t, store.Metrics().Pending)
+	require.Equal(t, int64(expectedTotal), observedConfirmed.Load())
+
+	// 立即断言（不等待异步 25ms coalesce）：sadQueue 必须为 0，且 DeleteAfter=true 当场不可见。
+	require.Zero(t, store.db.getSyncAfterDeleteQueueLength(), "disposition 正常路径应内联删键且 sadQueue 保持 0")
+
+	if errPtr := callbackErr.Load(); errPtr != nil {
+		require.NoError(t, *errPtr)
+	}
+	callbackMu.Lock()
+	require.Len(t, callbackSeen, delCount, "OnSyncAfterDelete 应恰好收到 64 条内联删键项")
+	for _, r := range delRecords {
+		require.Equal(t, 1, callbackSeen[r.Key], "key=%s", r.Key)
+	}
+	callbackMu.Unlock()
+
+	for i, r := range delRecords {
+		_, err := store.GetLocal(ctx, r.Key)
+		require.ErrorIs(t, err, badger.ErrKeyNotFound, "DeleteAfter=true 应在确认返回时立即删除: %s", r.Key)
+		require.Equal(t, int32(1), delProbes[i].calls.Load())
+	}
+	for i, r := range keepRecords {
+		got, err := store.GetLocal(ctx, r.Key)
+		require.NoError(t, err)
+		require.Equal(t, 1, got.Revision)
+		w, err := store.db.getWrapper(store.db.generateKey(r))
+		require.NoError(t, err)
+		require.True(t, w.IsSynced)
+		require.Equal(t, int32(1), keepProbes[i].calls.Load())
+	}
+	for _, r := range tombRecords {
+		w, err := store.db.getWrapper(store.db.generateKey(r))
+		require.NoError(t, err)
+		require.True(t, w.IsDeleted, "tombstone 不得被内联删键移除")
+		require.True(t, w.IsSynced)
+	}
+	gotPanic, err := store.GetLocal(ctx, panicRecord.Key)
+	require.NoError(t, err)
+	require.Equal(t, 1, gotPanic.Revision)
+	panicWrapper, err := store.db.getWrapper(store.db.generateKey(panicRecord))
+	require.NoError(t, err)
+	require.True(t, panicWrapper.IsSynced)
+	require.Equal(t, int32(1), panicProbe.calls.Load())
+
+	base := store.config.BasePath
+	require.NoError(t, store.Close(ctx))
+	require.NoError(t, CloseSharedManager(base))
+	reopened := openCleanupTestStore(t, base, false, true, &cleanupTestTarget{})
+	require.Zero(t, reopened.Metrics().Pending)
+	res2, err := reopened.ForceSyncBatch(ctx, 128)
+	require.NoError(t, err)
+	require.Zero(t, res2.Confirmed)
+}
+
+func TestC2_ConfirmationAndCompactionBlock64AndTooBigSplitAndCursorNoRescan(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("ConfirmationBlock64", func(t *testing.T) {
+		store := openCleanupTestStore(t, t.TempDir(), false, true, &cleanupTestTarget{})
+		store.db.manager.config.SyncBatchSize = 128
+		store.db.disposition.policy.ScanLimit = 128
+
+		records := make([]*cleanupTestRecord, 128)
+		for i := range records {
+			records[i] = newCleanupTestRecord(t, fmt.Sprintf("c2-cfm-%03d", i), 1, true, &cleanupTestProbe{})
+		}
+		_, err := store.SaveBatch(ctx, records)
+		require.NoError(t, err)
+
+		beforeVer := store.db.manager.db.MaxVersion()
+		res, err := store.ForceSyncBatch(ctx, 128)
+		require.NoError(t, err)
+		require.Equal(t, 128, res.Confirmed)
+		require.Zero(t, store.Metrics().Pending)
+
+		cfm := store.Metrics().Sync.ConfirmationLocal
+		require.Equal(t, uint64(2), cfm.Committed, "128 条确认应合为 2 块 × 64")
+		require.Equal(t, 64, cfm.MaxItems)
+		require.Equal(t, uint64(3), store.db.manager.db.MaxVersion()-beforeVer, "1 次选批 + 2 次确认")
+	})
+
+	t.Run("CompactionBlock64AndTooBigSplit", func(t *testing.T) {
+		store := openCleanupTestStore(t, t.TempDir(), false, true, &cleanupTestTarget{})
+		store.db.manager.config.SyncBatchSize = 128
+		store.db.disposition.policy.ScanLimit = 128
+
+		records := make([]*cleanupTestRecord, 128)
+		for i := range records {
+			records[i] = newCleanupTestRecord(t, fmt.Sprintf("c2-gc-%03d", i), 1, false, &cleanupTestProbe{})
+		}
+		_, err := store.SaveBatch(ctx, records)
+		require.NoError(t, err)
+		_, err = store.ForceSyncAll(ctx)
+		require.NoError(t, err)
+		expireTerminalTestRecords(t, store)
+
+		beforeVer := store.db.manager.db.MaxVersion()
+		res, err := store.CompactWriteBehindHistory(ctx, 128)
+		require.NoError(t, err)
+		require.Equal(t, 128, res.Removed)
+		require.Equal(t, uint64(2), store.db.manager.db.MaxVersion()-beforeVer, "128 条过期终态应按 64 块 2 事务回收")
+
+		// 构造真实 Badger ErrTxnTooBig（MemTableSize=1MiB），验证 64 块二分隔离后仍完整回收。
+		bigBase := t.TempDir()
+		cfg := DefaultProductionConfig(bigBase)
+		cfg.AutoSync = false
+		cfg.EnableLogger = false
+		cfg.MemTableSize = 1 << 20
+		cfg.SyncBatchSize = 8
+		cfg.WriteBehindFailure = &WriteBehindFailurePolicy{
+			StoreID:            "c2-toobig",
+			MaxAttempts:        3,
+			MinRetryInterval:   time.Millisecond,
+			MaxRetryInterval:   10 * time.Millisecond,
+			HandlerMaxAttempts: 2,
+			HandlerTimeout:     time.Second,
+			HandlerWorkers:     1,
+			ScanLimit:          64,
+		}
+		bigStore, _, err := NewReliableWriteStore[cleanupTestRecord](
+			ServiceIdentity{ServiceName: "c2-toobig", DataCenterID: 1, MachineID: 1},
+			ReliableWriteStoreConfig{BasePath: bigBase, Badger: cfg, CloseTimeout: time.Second},
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = bigStore.Close(ctx)
+			_ = CloseSharedManager(bigBase)
+		})
+		require.NoError(t, bigStore.UseWriteBehindWithFailureHandler(&cleanupTestTarget{}, &cleanupTestTarget{}))
+
+		const bigCount = 64
+		bigRecs := make([]*cleanupTestRecord, bigCount)
+		longGroup := strings.Repeat("g", 900)
+		for i := range bigRecs {
+			r := newCleanupTestRecord(t, fmt.Sprintf("c2-big-%03d", i), 1, false, &cleanupTestProbe{})
+			r.Group = fmt.Sprintf("%s-%03d", longGroup, i)
+			bigRecs[i] = r
+		}
+		_, err = bigStore.SaveBatch(ctx, bigRecs)
+		require.NoError(t, err)
+		_, err = bigStore.ForceSyncAll(ctx)
+		require.NoError(t, err)
+
+		// 注入较长 ErrorMessage 并过期终态，使 64 项单事务必超 Badger MaxBatchSize。
+		longMsg := strings.Repeat("e", 4000)
+		recs, _, err := bigStore.ListWriteBehindFailures("", 100)
+		require.NoError(t, err)
+		require.Len(t, recs, bigCount)
+		for _, r := range recs {
+			prevKey := bigStore.db.terminalHistoryKey(&r)
+			r.TerminalAt = time.Unix(1, 0).UTC()
+			r.HistoryAt = r.TerminalAt.Add(terminalMetadataGrace)
+			r.ErrorMessage = longMsg
+			require.NoError(t, bigStore.db.updateWriteBehindTransaction(func(txn *badger.Txn) error {
+				if e := txn.Delete([]byte(prevKey)); e != nil {
+					return e
+				}
+				if e := dispositionWrite(txn, bigStore.db.dispositionPrefix()+"r:"+r.ID, &r); e != nil {
+					return e
+				}
+				return txn.Set([]byte(bigStore.db.terminalHistoryKey(&r)), []byte(r.ID))
+			}))
+		}
+		beforeTooBig := bigStore.Metrics().Sync.MetadataLocal.TooBig
+		compactRes, err := bigStore.CompactWriteBehindHistory(ctx, bigCount)
+		require.NoError(t, err)
+		require.Equal(t, bigCount, compactRes.Removed)
+		afterTooBig := bigStore.Metrics().Sync.MetadataLocal.TooBig
+		t.Logf("ErrTxnTooBig split verified: maxBatch=%d beforeTooBig=%d afterTooBig=%d removed=%d",
+			bigStore.db.manager.db.MaxBatchSize(), beforeTooBig, afterTooBig, compactRes.Removed)
+		require.Greater(t, afterTooBig, beforeTooBig, "必须真实触发 ErrTxnTooBig 并通过二分隔离完成回收")
+		left, _, err := bigStore.ListWriteBehindFailures("", 100)
+		require.NoError(t, err)
+		require.Empty(t, left)
+	})
+
+	t.Run("CompactionCursorSkipsDeletedTombstonesAndHandlesEarlierWrite", func(t *testing.T) {
+		store := openCleanupTestStore(t, t.TempDir(), false, true, &cleanupTestTarget{})
+		store.db.manager.config.SyncBatchSize = 128
+		store.db.disposition.policy.ScanLimit = 128
+
+		for batch := range 2 {
+			records := make([]*cleanupTestRecord, 128)
+			for i := range records {
+				records[i] = newCleanupTestRecord(t, fmt.Sprintf("c2-cur-%d-%03d", batch, i), 1, false, &cleanupTestProbe{})
+			}
+			_, err := store.SaveBatch(ctx, records)
+			require.NoError(t, err)
+		}
+		_, err := store.ForceSyncAll(ctx)
+		require.NoError(t, err)
+		expireTerminalTestRecords(t, store)
+
+		r1, err := store.CompactWriteBehindHistory(ctx, 128)
+		require.NoError(t, err)
+		require.Equal(t, 128, r1.Removed)
+
+		// 在首页已推进游标后写入一条更早时间戳的到期终态记录，验证游标回退不漏扫。
+		early := newCleanupTestRecord(t, "c2-early", 1, false, &cleanupTestProbe{})
+		require.NoError(t, store.Save(ctx, early))
+		_, err = store.ForceSyncAll(ctx)
+		require.NoError(t, err)
+		earlyRec := currentCleanupRecord(t, store, "c2-early")
+		oldKey := store.db.terminalHistoryKey(&earlyRec)
+		earlyRec.TerminalAt = time.UnixMilli(500).UTC()
+		require.NoError(t, store.db.updateWriteBehindTransaction(func(txn *badger.Txn) error {
+			return store.db.deferTerminalHistory(txn, oldKey, &earlyRec, earlyRec.TerminalAt)
+		}))
+
+		compactTerminalTestCycle(t, store, 128)
+		require.NoError(t, store.db.manager.db.View(func(txn *badger.Txn) error {
+			for _, suffix := range []string{"r:", "b:", "key:", "ref:", "member:", "gc:", "q:", "g:"} {
+				opts := badger.DefaultIteratorOptions
+				opts.PrefetchValues = false
+				opts.Prefix = []byte(store.db.dispositionPrefix() + suffix)
+				it := txn.NewIterator(opts)
+				it.Seek(opts.Prefix)
+				valid := it.ValidForPrefix(opts.Prefix)
+				it.Close()
+				require.False(t, valid, "最终不应残留 %s", suffix)
+			}
+			return nil
+		}))
+	})
+}
+
+func currentCleanupRecord(t *testing.T, store *ReliableWriteStore[cleanupTestRecord], key string) WriteBehindFailureRecord[cleanupTestRecord] {
+	t.Helper()
+	var r WriteBehindFailureRecord[cleanupTestRecord]
+	require.NoError(t, store.db.manager.db.View(func(txn *badger.Txn) error {
+		var id string
+		if err := dispositionRead(txn, store.db.dispositionPrefix()+"key:"+dispositionHash(store.db.prefix+key), &id); err != nil {
+			return err
+		}
+		return dispositionRead(txn, store.db.dispositionPrefix()+"r:"+id, &r)
+	}))
+	return r
+}
+
+func TestC3_SingleIteratorEquivalenceAndNoGhostTargetTombstones(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("DeleteEmptyGroupsMultiGroupEquivalence", func(t *testing.T) {
+		store := groupOperationsStore(t, t.TempDir(), false)
+		base := store.db.dispositionPrefix()
+		groups := make(map[string]struct{}, 64)
+		evenGroups := make([]string, 0, 32)
+		oddGroups := make([]string, 0, 32)
+
+		require.NoError(t, store.db.manager.db.Update(func(txn *badger.Txn) error {
+			for i := range 64 {
+				g := dispositionHash(fmt.Sprintf("c3-group-%02d", i))
+				groups[g] = struct{}{}
+				if err := txn.Set([]byte(base+"g:"+g), nil); err != nil {
+					return err
+				}
+				if i%2 == 0 {
+					evenGroups = append(evenGroups, g)
+					tombKey := []byte(dispositionQueueKeyWithGroup(base, g, uint64(i+1), "gone"))
+					if err := txn.Set(tombKey, []byte(`"gone"`)); err != nil {
+						return err
+					}
+					if err := txn.Delete(tombKey); err != nil {
+						return err
+					}
+				} else {
+					oddGroups = append(oddGroups, g)
+					liveKey := []byte(dispositionQueueKeyWithGroup(base, g, uint64(i+1), "live"))
+					if err := txn.Set(liveKey, []byte(`"live"`)); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}))
+
+		var observed []string
+		store.db.disposition.groupCheckObserver = func(_ *badger.Txn, opts badger.IteratorOptions) {
+			require.False(t, opts.PrefetchValues)
+			observed = append(observed, string(opts.Prefix))
+		}
+		require.NoError(t, store.db.updateWriteBehindTransaction(func(txn *badger.Txn) error {
+			return store.db.deleteEmptyDispositionGroups(txn, groups)
+		}))
+		require.Len(t, observed, 64)
+
+		require.NoError(t, store.db.manager.db.View(func(txn *badger.Txn) error {
+			for _, g := range evenGroups {
+				_, err := txn.Get([]byte(base + "g:" + g))
+				require.ErrorIs(t, err, badger.ErrKeyNotFound, "空组 g: 应已删除: %s", g)
+			}
+			for _, g := range oddGroups {
+				_, err := txn.Get([]byte(base + "g:" + g))
+				require.NoError(t, err, "非空组 g: 应保留: %s", g)
+			}
+			return nil
+		}))
+	})
+
+	t.Run("DeleteEmptyGroupsWithHeavyTombstonesEquivalence", func(t *testing.T) {
+		target := &cleanupTestTarget{}
+		store := openCleanupTestStore(t, t.TempDir(), false, true, target)
+		base := store.db.dispositionPrefix()
+		groups := make(map[string]struct{}, 64)
+		var emptyGroups []string
+		var liveGroups []string
+
+		require.NoError(t, store.db.manager.db.Update(func(txn *badger.Txn) error {
+			for i := range 64 {
+				g := dispositionHash(fmt.Sprintf("c3-heavy-group-%02d", i))
+				groups[g] = struct{}{}
+				if err := txn.Set([]byte(base+"g:"+g), nil); err != nil {
+					return err
+				}
+				for j := range 50 {
+					tombKey := []byte(dispositionQueueKeyWithGroup(base, g, uint64(i*100+j+1), fmt.Sprintf("gone-%02d", j)))
+					if err := txn.Set(tombKey, []byte(`"gone"`)); err != nil {
+						return err
+					}
+					if err := txn.Delete(tombKey); err != nil {
+						return err
+					}
+				}
+				if i%2 == 0 {
+					emptyGroups = append(emptyGroups, g)
+				} else {
+					liveGroups = append(liveGroups, g)
+					liveKey := []byte(dispositionQueueKeyWithGroup(base, g, uint64(i*100+99), "live"))
+					if err := txn.Set(liveKey, []byte(`"live"`)); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}))
+
+		var observed []string
+		store.db.disposition.groupCheckObserver = func(_ *badger.Txn, opts badger.IteratorOptions) {
+			require.False(t, opts.PrefetchValues)
+			observed = append(observed, string(opts.Prefix))
+		}
+		require.NoError(t, store.db.updateWriteBehindTransaction(func(txn *badger.Txn) error {
+			return store.db.deleteEmptyDispositionGroups(txn, groups)
+		}))
+		require.Len(t, observed, 64)
+
+		require.NoError(t, store.db.manager.db.View(func(txn *badger.Txn) error {
+			for _, g := range emptyGroups {
+				_, err := txn.Get([]byte(base + "g:" + g))
+				require.ErrorIs(t, err, badger.ErrKeyNotFound, "重 tombstone 下空组 g: 应已删除: %s", g)
+			}
+			for _, g := range liveGroups {
+				_, err := txn.Get([]byte(base + "g:" + g))
+				require.NoError(t, err, "重 tombstone 下非空组 g: 应保留: %s", g)
+			}
+			return nil
+		}))
+	})
+
+	t.Run("SelectDispositionRoundMultiGroupEquivalence", func(t *testing.T) {
+		store := newSelectionStore(t, t.TempDir(), &selectionLoadTarget{})
+		db := store.db
+		base := db.dispositionPrefix()
+
+		readyGroups := make(map[string]bool)
+		unknownGroups := make(map[string]bool)
+		for i := range 56 {
+			rec := selectionRecord(fmt.Sprintf("k-%02d", i), i)
+			require.NoError(t, store.Save(ctx, rec))
+			gHash := dispositionHash(fmt.Sprintf("group:%d", i))
+			switch {
+			case i < 16:
+				readyGroups[gHash] = true
+			case i < 32:
+				// Paused
+				var r WriteBehindFailureRecord[selectionLoadRecord]
+				require.NoError(t, db.manager.db.View(func(txn *badger.Txn) error {
+					var id string
+					if e := dispositionRead(txn, base+"key:"+dispositionHash(db.prefix+rec.Key), &id); e != nil {
+						return e
+					}
+					return dispositionRead(txn, base+"r:"+id, &r)
+				}))
+				r.State = WriteBehindPaused
+				require.NoError(t, db.updateWriteBehindTransaction(func(txn *badger.Txn) error { return db.saveDisposition(txn, &r) }))
+			case i < 48:
+				// Unknown
+				unknownGroups[gHash] = true
+				var r WriteBehindFailureRecord[selectionLoadRecord]
+				require.NoError(t, db.manager.db.View(func(txn *badger.Txn) error {
+					var id string
+					if e := dispositionRead(txn, base+"key:"+dispositionHash(db.prefix+rec.Key), &id); e != nil {
+						return e
+					}
+					return dispositionRead(txn, base+"r:"+id, &r)
+				}))
+				r.State = WriteBehindUnknown
+				require.NoError(t, db.updateWriteBehindTransaction(func(txn *badger.Txn) error { return db.saveDisposition(txn, &r) }))
+			default:
+				// Active target group (skipped)
+				db.disposition.activeGroups.Store(gHash, false)
+			}
+		}
+		// 8 个空 g: 标记（无 q:）
+		require.NoError(t, db.manager.db.Update(func(txn *badger.Txn) error {
+			for i := 56; i < 64; i++ {
+				g := dispositionHash(fmt.Sprintf("group:%d", i))
+				if err := txn.Set([]byte(base+"g:"+g), nil); err != nil {
+					return err
+				}
+			}
+			return nil
+		}))
+
+		var queueObs int
+		db.disposition.selectionObserver = func(kind string, opts badger.IteratorOptions, _, _ time.Duration) {
+			require.False(t, opts.PrefetchValues)
+			if kind == "queue" {
+				queueObs++
+				require.True(t, strings.HasPrefix(string(opts.Prefix), base+"q:"))
+				require.Len(t, opts.Prefix, len(base+"q:")+65)
+			}
+		}
+
+		selected, notify, err := db.selectDispositionRound(64)
+		require.NoError(t, err)
+		require.Len(t, selected, 16)
+		require.Len(t, notify, 16)
+		require.Equal(t, 56, queueObs, "8 个 active target 组跳过，其余 48 非空 + 8 空组被检查")
+		for _, r := range selected {
+			require.True(t, readyGroups[dispositionGroup(&r)])
+			require.Equal(t, WriteBehindInFlight, r.State)
+		}
+		for _, r := range notify {
+			require.True(t, unknownGroups[dispositionGroup(&r)])
+			require.Equal(t, WriteBehindUnknown, r.State)
+		}
+	})
+
+	t.Run("NoGhostTargetTombstones", func(t *testing.T) {
+		target := &cleanupTestTarget{}
+		store := openCleanupTestStore(t, t.TempDir(), false, true, target)
+		store.db.manager.config.SyncBatchSize = 64
+		store.db.disposition.policy.ScanLimit = 64
+		base := store.db.dispositionPrefix()
+
+		records := make([]*cleanupTestRecord, 64)
+		for i := range records {
+			records[i] = newCleanupTestRecord(t, fmt.Sprintf("c3-ghost-%03d", i), 1, true, &cleanupTestProbe{})
+		}
+		_, err := store.SaveBatch(ctx, records)
+		require.NoError(t, err)
+		res, err := store.ForceSyncBatch(ctx, 64)
+		require.NoError(t, err)
+		require.Equal(t, 64, res.Confirmed)
+
+		targetVersions := 0
+		require.NoError(t, store.db.manager.db.View(func(txn *badger.Txn) error {
+			opts := badger.DefaultIteratorOptions
+			opts.AllVersions = true
+			opts.PrefetchValues = false
+			opts.Prefix = []byte(base + "target:")
+			it := txn.NewIterator(opts)
+			defer it.Close()
+			for it.Seek(opts.Prefix); it.ValidForPrefix(opts.Prefix); it.Next() {
+				targetVersions++
+			}
+			return nil
+		}))
+		require.Zero(t, targetVersions, "普通 WriteBehindScopeKey 不应写入任何幽灵 target: tombstone")
+
+		// 验证真实 WriteBehindScopeTarget 生命周期（使用独立 store 避免受前 64 条历史分页截断影响）。
+		tStore := openCleanupTestStore(t, t.TempDir(), false, true, target)
+		tStore.db.manager.config.SyncBatchSize = 64
+		tStore.db.disposition.policy.ScanLimit = 64
+		tBase := tStore.db.dispositionPrefix()
+		target.sync = func(_ context.Context, items []*SyncQueueItem[cleanupTestRecord]) (*WriteBehindResult, error) {
+			if items[0].Item.Key == "c3-tgt-fail" {
+				return nil, errors.New("simulated target failure")
+			}
+			keys := make([]string, 0, len(items))
+			for _, it := range items {
+				keys = append(keys, it.Key)
+			}
+			return &WriteBehindResult{ConfirmedKeys: keys}, nil
+		}
+		require.NoError(t, tStore.Save(ctx, newCleanupTestRecord(t, "c3-tgt-fail", 1, false, &cleanupTestProbe{})))
+		_, err = tStore.ForceSyncBatch(ctx, 64)
+		require.Error(t, err)
+		paused := cleanupTestAwaitState(t, tStore, WriteBehindPaused)
+		d := cleanupTestDecision(paused, WriteBehindPause)
+		d.Scope = WriteBehindScopeTarget
+		require.NoError(t, tStore.ApplyWriteBehindDecision(ctx, d))
+
+		require.NoError(t, tStore.db.manager.db.View(func(txn *badger.Txn) error {
+			_, e := txn.Get([]byte(tBase + "target:" + paused.ID))
+			return e
+		}))
+
+		require.NoError(t, tStore.Save(ctx, newCleanupTestRecord(t, "c3-tgt-healthy", 1, false, &cleanupTestProbe{})))
+		blockedRes, err := tStore.ForceSyncBatch(ctx, 64)
+		require.NoError(t, err)
+		require.Zero(t, blockedRes.Confirmed)
+
+		confirm := cleanupTestDecision(paused, WriteBehindConfirm)
+		confirm.Scope = WriteBehindScopeKey
+		confirm.Outcome = WriteBehindCommitted
+		require.NoError(t, tStore.ApplyWriteBehindDecision(ctx, confirm))
+
+		require.NoError(t, tStore.db.manager.db.View(func(txn *badger.Txn) error {
+			_, e := txn.Get([]byte(tBase + "target:" + paused.ID))
+			require.ErrorIs(t, e, badger.ErrKeyNotFound, "离开 ScopeTarget 后 target: 必须物理删除")
+			return nil
+		}))
+		unblockedRes, err := tStore.ForceSyncBatch(ctx, 64)
+		require.NoError(t, err)
+		require.Equal(t, 1, unblockedRes.Confirmed)
+
+		// 再测终态时仍保持 ScopeTarget：同样必须删除 target: 并放行。
+		target.sync = func(_ context.Context, items []*SyncQueueItem[cleanupTestRecord]) (*WriteBehindResult, error) {
+			if items[0].Item.Key == "c3-tgt-fail2" {
+				return nil, errors.New("simulated target failure 2")
+			}
+			keys := make([]string, 0, len(items))
+			for _, it := range items {
+				keys = append(keys, it.Key)
+			}
+			return &WriteBehindResult{ConfirmedKeys: keys}, nil
+		}
+		require.NoError(t, tStore.Save(ctx, newCleanupTestRecord(t, "c3-tgt-fail2", 1, false, &cleanupTestProbe{})))
+		_, err = tStore.ForceSyncBatch(ctx, 64)
+		require.Error(t, err)
+		paused2 := cleanupTestAwaitState(t, tStore, WriteBehindPaused)
+		d2 := cleanupTestDecision(paused2, WriteBehindPause)
+		d2.Scope = WriteBehindScopeTarget
+		require.NoError(t, tStore.ApplyWriteBehindDecision(ctx, d2))
+		confirm2 := cleanupTestDecision(paused2, WriteBehindConfirm)
+		confirm2.Scope = WriteBehindScopeTarget
+		confirm2.Outcome = WriteBehindCommitted
+		require.NoError(t, tStore.ApplyWriteBehindDecision(ctx, confirm2))
+		require.NoError(t, tStore.db.manager.db.View(func(txn *badger.Txn) error {
+			_, e := txn.Get([]byte(tBase + "target:" + paused2.ID))
+			require.ErrorIs(t, e, badger.ErrKeyNotFound, "终态 ScopeTarget 也必须删除 target:")
+			return nil
+		}))
+	})
+
+	t.Run("ExecuteDispositionBatchCloneIsolatesTargetMutations", func(t *testing.T) {
+		var origKey string
+		target := &confirmationLoadTarget{}
+		store := groupOperationsStore(t, t.TempDir(), false)
+		orig := groupOperationRecord("c3-clone", 1, 64)
+		require.NoError(t, store.Save(ctx, orig))
+		before := currentGroupRecord(t, store, "c3-clone")
+		origKey = before.Snapshot.Key
+
+		mutating := &cleanupTargetAdapter{
+			fn: func(_ context.Context, items []*SyncQueueItem[confirmationLoadRecord]) (*WriteBehindResult, error) {
+				items[0].Key = "mutated"
+				items[0].UpdatedAt = time.Unix(1, 0)
+				items[0].Item.Payload[0] = 0xFF
+				return &WriteBehindResult{ConfirmedKeys: []string{origKey}}, nil
+			},
+		}
+		_ = target
+		store.db.syncTarget = mutating
+		selected, _, err := store.db.selectDispositionRound(1)
+		require.NoError(t, err)
+		require.Len(t, selected, 1)
+		n, _, err := store.db.executeDispositionBatch(ctx, selected, false)
+		require.NoError(t, err)
+		require.Equal(t, 1, n)
+		require.Zero(t, store.Metrics().Pending)
+		after := currentGroupRecord(t, store, "c3-clone")
+		require.Equal(t, WriteBehindCompleted, after.State)
+		require.Equal(t, before.Fingerprint, after.Fingerprint)
+		require.Equal(t, origKey, after.Snapshot.Key)
+		require.Equal(t, before.Snapshot.UpdatedAt, after.Snapshot.UpdatedAt)
+	})
+}
+
+type cleanupTargetAdapter struct {
+	fn func(context.Context, []*SyncQueueItem[confirmationLoadRecord]) (*WriteBehindResult, error)
+}
+
+func (a *cleanupTargetAdapter) SyncBatch(ctx context.Context, items []*SyncQueueItem[confirmationLoadRecord]) (*WriteBehindResult, error) {
+	return a.fn(ctx, items)
+}
+
+func TestC4_SharedBadgerMaxGCRoundsBounded(t *testing.T) {
+	require.Equal(t, 4, sharedBadgerMaxGCRounds, "单 tick runGC 轮次应从 16 温和降至 4")
+	cfg := DefaultSharedConfig(t.TempDir())
+	require.Equal(t, 10*time.Minute, cfg.GCInterval, "默认 GCInterval 配置契约不得改变")
+}
+
+func TestC2_SyncWithDispositionThrottlesHistoryCompaction(t *testing.T) {
+	require.GreaterOrEqual(t, dispositionHistoryActiveInterval, 200*time.Millisecond)
+	require.LessOrEqual(t, dispositionHistoryActiveInterval, 500*time.Millisecond)
+	require.Equal(t, time.Second, dispositionHistoryIdleInterval)
+}
+
+func BenchmarkDeleteEmptyDispositionGroups_64Groups(b *testing.B) {
+	path := b.TempDir()
+	cfg := DefaultProductionConfig(path)
+	cfg.AutoSync = false
+	cfg.EnableLogger = false
+	cfg.WriteBehindFailure = &WriteBehindFailurePolicy{
+		StoreID:            "bench-empty-groups",
+		MaxAttempts:        3,
+		MinRetryInterval:   time.Second,
+		MaxRetryInterval:   10 * time.Second,
+		HandlerMaxAttempts: 2,
+		HandlerTimeout:     time.Second,
+		HandlerWorkers:     1,
+		ScanLimit:          128,
+	}
+	db, err := NewSharedBadgerDB[confirmationLoadRecord](path, cfg)
+	if err != nil {
+		b.Fatal(err)
+	}
+	t := &confirmationLoadTarget{}
+	if err := db.UseWriteBehindWithFailureHandler(t, t); err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = db.Close(); _ = CloseSharedManager(path) })
+
+	base := db.dispositionPrefix()
+	groups := make(map[string]struct{}, 64)
+	err = db.manager.db.Update(func(txn *badger.Txn) error {
+		for i := range 64 {
+			g := dispositionHash(fmt.Sprintf("bench-g-%02d", i))
+			groups[g] = struct{}{}
+			if e := txn.Set([]byte(base+"g:"+g), nil); e != nil {
+				return e
+			}
+			if i%2 == 1 {
+				if e := txn.Set([]byte(dispositionQueueKeyWithGroup(base, g, uint64(i+1), "live")), []byte(`"live"`)); e != nil {
+					return e
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	pendingKeys := make([][]byte, 64)
+	pendingDelKeys := make([][]byte, 64)
+	for i := range 64 {
+		pendingKeys[i] = []byte(fmt.Sprintf("%sset-%02d", base, i))
+		pendingDelKeys[i] = []byte(fmt.Sprintf("%sdel-%02d", base, i))
+	}
+	val := bytes.Repeat([]byte("v"), 64)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		txn := db.manager.db.NewTransaction(true)
+		for i := range 64 {
+			if e := txn.Set(pendingKeys[i], val); e != nil {
+				b.Fatal(e)
+			}
+			if e := txn.Delete(pendingDelKeys[i]); e != nil {
+				b.Fatal(e)
+			}
+		}
+		if e := db.deleteEmptyDispositionGroups(txn, groups); e != nil {
+			b.Fatal(e)
+		}
+		txn.Discard()
+	}
+}
+
+func BenchmarkCommitDispositionResults_64SyncAfterDelete(b *testing.B) {
+	path := b.TempDir()
+	cfg := DefaultProductionConfig(path)
+	cfg.AutoSync = false
+	cfg.EnableLogger = false
+	cfg.SyncBatchSize = 64
+	cfg.WriteBehindFailure = &WriteBehindFailurePolicy{
+		StoreID:            "bench-commit-sad",
+		MaxAttempts:        3,
+		MinRetryInterval:   time.Second,
+		MaxRetryInterval:   10 * time.Second,
+		HandlerMaxAttempts: 2,
+		HandlerTimeout:     time.Second,
+		HandlerWorkers:     1,
+		ScanLimit:          64,
+	}
+	store, _, err := NewReliableWriteStore[cleanupTestRecord](
+		ServiceIdentity{ServiceName: "bench-commit-sad", DataCenterID: 1, MachineID: 1},
+		ReliableWriteStoreConfig{BasePath: path, Badger: cfg, CloseTimeout: time.Second},
+	)
+	if err != nil {
+		b.Fatal(err)
+	}
+	target := &cleanupTestTarget{}
+	if err := store.UseWriteBehindWithFailureHandler(target, target); err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = store.Close(context.Background()); _ = CloseSharedManager(path) })
+
+	ctx := context.Background()
+	probe := &cleanupTestProbe{}
+	b.ReportAllocs()
+	for n := range b.N {
+		b.StopTimer()
+		records := make([]*cleanupTestRecord, 64)
+		for i := range records {
+			records[i] = &cleanupTestRecord{
+				Model:       entity.NewModel(),
+				Key:         fmt.Sprintf("bench-%d-%02d", n, i),
+				Group:       fmt.Sprintf("g-%02d", i),
+				ProbeID:     "bench",
+				Revision:    1,
+				DeleteAfter: true,
+			}
+		}
+		_ = probe
+		if _, e := store.SaveBatch(ctx, records); e != nil {
+			b.Fatal(e)
+		}
+		selected, _, e := store.db.selectDispositionRound(64)
+		if e != nil || len(selected) != 64 {
+			b.Fatalf("selected=%d err=%v", len(selected), e)
+		}
+		success := make(map[string]bool, 64)
+		for _, r := range selected {
+			success[r.Snapshot.Key] = true
+		}
+		b.StartTimer()
+		confirmed, _, e := store.db.commitDispositionResults(selected, success, nil)
+		b.StopTimer()
+		if e != nil || confirmed != 64 {
+			b.Fatalf("confirmed=%d err=%v", confirmed, e)
+		}
+	}
+}

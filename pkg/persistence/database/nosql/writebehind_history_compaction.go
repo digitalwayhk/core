@@ -2,10 +2,12 @@
 package nosql
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,9 +17,83 @@ import (
 
 const terminalDispositionFormat = "terminal-history-v1:"
 const terminalMetadataGrace = time.Minute
+const compactTerminalBlockSize = 64
 
 func (p *PrefixedBadgerDB[T]) terminalHistoryKey(r *WriteBehindFailureRecord[T]) string {
 	return fmt.Sprintf("%sgc:%020d:%020d:%s", p.dispositionPrefix(), r.HistoryAt.UnixMilli(), r.Sequence, r.ID)
+}
+
+func (p *PrefixedBadgerDB[T]) noteHistoryGCWrite(gcKey string) {
+	if gcKey == "" || p.disposition == nil {
+		return
+	}
+	rt := p.disposition
+	rt.gcCursorMu.Lock()
+	if rt.gcResumeKey != "" && gcKey < rt.gcResumeKey {
+		rt.gcResumeKey = gcKey
+	}
+	if rt.gcScanActive && (rt.gcPendingMinWrite == "" || gcKey < rt.gcPendingMinWrite) {
+		rt.gcPendingMinWrite = gcKey
+	}
+	rt.gcCursorMu.Unlock()
+}
+
+func (p *PrefixedBadgerDB[T]) resetHistoryGCCursor() {
+	if p.disposition == nil {
+		return
+	}
+	rt := p.disposition
+	rt.gcCursorMu.Lock()
+	rt.gcResumeKey = ""
+	rt.gcPendingMinWrite = ""
+	rt.gcScanActive = false
+	rt.gcCursorGen++
+	rt.gcLastFullCheck = time.Time{}
+	rt.gcCursorMu.Unlock()
+}
+
+func (p *PrefixedBadgerDB[T]) beginHistoryGCScan(prefix string) (seekKey string, gen uint64, needFullCheck bool) {
+	rt := p.disposition
+	rt.gcCursorMu.Lock()
+	rt.gcCursorGen++
+	gen = rt.gcCursorGen
+	rt.gcScanActive = true
+	rt.gcPendingMinWrite = ""
+	seekKey = rt.gcResumeKey
+	if seekKey < prefix {
+		seekKey = prefix
+	}
+	needFullCheck = seekKey > prefix && (rt.gcLastFullCheck.IsZero() || time.Since(rt.gcLastFullCheck) >= dispositionHistoryFullCheckInterval)
+	rt.gcCursorMu.Unlock()
+	return seekKey, gen, needFullCheck
+}
+
+func (p *PrefixedBadgerDB[T]) finishHistoryGCScan(gen uint64, lastProcessedKey string, completedFullCheck bool) {
+	rt := p.disposition
+	rt.gcCursorMu.Lock()
+	if rt.gcCursorGen == gen && rt.gcScanActive {
+		if lastProcessedKey != "" {
+			nextResume := lastProcessedKey + "\x00"
+			if rt.gcPendingMinWrite != "" && rt.gcPendingMinWrite < nextResume {
+				nextResume = rt.gcPendingMinWrite
+			}
+			rt.gcResumeKey = nextResume
+		}
+		if completedFullCheck {
+			rt.gcLastFullCheck = time.Now()
+		}
+		rt.gcScanActive = false
+		rt.gcPendingMinWrite = ""
+	}
+	rt.gcCursorMu.Unlock()
+}
+
+func (p *PrefixedBadgerDB[T]) setTerminalHistoryKey(txn *badger.Txn, key, id string) error {
+	if e := txn.Set([]byte(key), []byte(id)); e != nil {
+		return e
+	}
+	p.noteHistoryGCWrite(key)
+	return nil
 }
 
 // terminalDispositionForStorage只瘦身持久副本；提交后的hook仍持有完整原确认快照。
@@ -60,7 +136,7 @@ func (p *PrefixedBadgerDB[T]) terminalDispositionForStorage(txn *badger.Txn, r *
 		if out.HistoryAt.IsZero() {
 			out.HistoryAt = out.TerminalAt.Add(terminalMetadataGrace)
 		}
-		if e := txn.Set([]byte(p.terminalHistoryKey(&out)), []byte(r.ID)); e != nil {
+		if e := p.setTerminalHistoryKey(txn, p.terminalHistoryKey(&out), r.ID); e != nil {
 			return nil, e
 		}
 		return &out, nil
@@ -103,7 +179,7 @@ func (p *PrefixedBadgerDB[T]) terminalDispositionForStorage(txn *badger.Txn, r *
 			out.HistoryAt = out.TerminalAt.Add(policy.MaxAge)
 		}
 	}
-	if e := txn.Set([]byte(p.terminalHistoryKey(&out)), []byte(r.ID)); e != nil {
+	if e := p.setTerminalHistoryKey(txn, p.terminalHistoryKey(&out), r.ID); e != nil {
 		return nil, e
 	}
 	return &out, nil
@@ -111,6 +187,7 @@ func (p *PrefixedBadgerDB[T]) terminalDispositionForStorage(txn *badger.Txn, r *
 
 // initializeTerminalHistory启动分页建立旧卷引用与回收索引；检查点同批提交，未完成不接收业务写。
 func (p *PrefixedBadgerDB[T]) initializeTerminalHistory() error {
+	p.resetHistoryGCCursor()
 	base := p.dispositionPrefix()
 	prefix := base + "r:"
 	for {
@@ -174,14 +251,19 @@ func (p *PrefixedBadgerDB[T]) CompactWriteBehindHistory(ctx context.Context, lim
 	prefix := p.dispositionPrefix() + "gc:"
 	var keys []string
 	now := time.Now().UnixMilli()
-	if e := p.manager.db.View(func(txn *badger.Txn) error {
+	seekKey, gen, needFullCheck := p.beginHistoryGCScan(prefix)
+	wrapped := false
+	scanRange := func(txn *badger.Txn, startKey, upperBound string) error {
 		opts := badger.DefaultIteratorOptions
 		opts.PrefetchValues = false
 		opts.Prefix = []byte(prefix)
 		it := txn.NewIterator(opts)
 		defer it.Close()
-		for it.Seek(opts.Prefix); it.ValidForPrefix(opts.Prefix) && len(keys) < limit; it.Next() {
+		for it.Seek([]byte(startKey)); it.ValidForPrefix(opts.Prefix) && len(keys) < limit; it.Next() {
 			key := string(it.Item().Key())
+			if upperBound != "" && key >= upperBound {
+				break
+			}
 			parts := strings.SplitN(strings.TrimPrefix(key, prefix), ":", 2)
 			if len(parts) != 2 {
 				return ErrWriteBehindDisposition
@@ -196,15 +278,28 @@ func (p *PrefixedBadgerDB[T]) CompactWriteBehindHistory(ctx context.Context, lim
 			keys = append(keys, key)
 		}
 		return nil
+	}
+	if e := p.manager.db.View(func(txn *badger.Txn) error {
+		if e := scanRange(txn, seekKey, ""); e != nil {
+			return e
+		}
+		if len(keys) == 0 && needFullCheck {
+			wrapped = true
+			return scanRange(txn, prefix, seekKey)
+		}
+		return nil
 	}); e != nil {
+		p.finishHistoryGCScan(gen, "", false)
 		return out, e
 	}
 	if len(keys) == 0 {
+		p.finishHistoryGCScan(gen, "", seekKey == prefix || needFullCheck)
 		out.CycleComplete = true
 		return out, nil
 	}
+	lastSucceededKey := ""
 	for start := 0; start < len(keys); {
-		end := start + 8
+		end := start + compactTerminalBlockSize
 		if end > len(keys) {
 			end = len(keys)
 		}
@@ -214,10 +309,14 @@ func (p *PrefixedBadgerDB[T]) CompactWriteBehindHistory(ctx context.Context, lim
 		out.Removed += n.Removed
 		out.Deferred += n.Deferred
 		if e != nil {
+			p.finishHistoryGCScan(gen, lastSucceededKey, false)
 			return out, e
 		}
+		lastSucceededKey = keys[end-1]
 		start = end
 	}
+	completedFullCheck := wrapped && len(keys) < limit
+	p.finishHistoryGCScan(gen, lastSucceededKey, completedFullCheck)
 	return out, nil
 }
 
@@ -230,16 +329,97 @@ func (p *PrefixedBadgerDB[T]) deferTerminalHistory(txn *badger.Txn, key string, 
 	if e := dispositionWrite(txn, p.dispositionPrefix()+"r:"+r.ID, r); e != nil {
 		return e
 	}
-	return txn.Set([]byte(p.terminalHistoryKey(r)), []byte(r.ID))
+	return p.setTerminalHistoryKey(txn, p.terminalHistoryKey(r), r.ID)
 }
 
 func (p *PrefixedBadgerDB[T]) compactTerminalBlock(ctx context.Context, keys []string) (WriteBehindHistoryCompaction, error) {
 	var out WriteBehindHistoryCompaction
 	base := p.dispositionPrefix()
+	gcPrefix := base + "gc:"
+	memberBase := base + "member:"
+	refBase := base + "ref:"
+	sortedIDs := make([]string, 0, len(keys))
+	seenIDs := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		parts := strings.SplitN(strings.TrimPrefix(key, gcPrefix), ":", 3)
+		if len(parts) != 3 || parts[2] == "" {
+			continue
+		}
+		if _, ok := seenIDs[parts[2]]; ok {
+			continue
+		}
+		seenIDs[parts[2]] = struct{}{}
+		sortedIDs = append(sortedIDs, parts[2])
+	}
+	slices.Sort(sortedIDs)
+	prescanPrefix := func(txn *badger.Txn, scanBase string, ids []string) (map[string][]string, bool) {
+		if len(ids) == 0 {
+			return nil, true
+		}
+		opts := badger.DefaultIteratorOptions
+		opts.PrefetchValues = false
+		opts.Prefix = []byte(scanBase)
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		it.Seek(opts.Prefix)
+		if !it.Valid() {
+			return nil, true
+		}
+		outMap := make(map[string][]string, len(ids))
+		curKey := append([]byte(nil), it.Item().Key()...)
+		hasCur := true
+		exhausted := false
+		var prefixBuf []byte
+		for _, id := range ids {
+			prefixBuf = append(prefixBuf[:0], scanBase...)
+			prefixBuf = append(prefixBuf, id...)
+			prefixBuf = append(prefixBuf, ':')
+			if !exhausted && (!hasCur || bytes.Compare(curKey, prefixBuf) < 0) {
+				it.Seek(prefixBuf)
+				if it.Valid() {
+					curKey = append(curKey[:0], it.Item().Key()...)
+					hasCur = true
+				} else {
+					exhausted = true
+					hasCur = false
+				}
+			}
+			var found []string
+			for !exhausted && hasCur && bytes.HasPrefix(curKey, prefixBuf) && len(found) < 128 {
+				found = append(found, string(curKey))
+				it.Next()
+				if it.Valid() {
+					curKey = append(curKey[:0], it.Item().Key()...)
+				} else {
+					exhausted = true
+					hasCur = false
+				}
+			}
+			outMap[id] = found
+		}
+		return outMap, false
+	}
+	scanSinglePrefix := func(txn *badger.Txn, scanPrefix string) []string {
+		opts := badger.DefaultIteratorOptions
+		opts.PrefetchValues = false
+		opts.Prefix = []byte(scanPrefix)
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		var found []string
+		for it.Seek(opts.Prefix); it.ValidForPrefix(opts.Prefix) && len(found) < 128; it.Next() {
+			found = append(found, string(it.Item().Key()))
+		}
+		return found
+	}
 	e := p.updateWriteBehindTransaction(func(txn *badger.Txn) error {
+		out = WriteBehindHistoryCompaction{}
 		if e := ctx.Err(); e != nil {
 			return e
 		}
+		// 事务写集为空时按有序 ID 预扫 member:/ref:，避免宽前缀迭代器反复跨越已删 tombstone。
+		membersByID, noLiveMembers := prescanPrefix(txn, memberBase, sortedIDs)
+		refsByID, noLiveRefs := prescanPrefix(txn, refBase, sortedIDs)
+		refDirty := false
 		for _, key := range keys {
 			out.Scanned++
 			item, e := txn.Get([]byte(key))
@@ -301,18 +481,19 @@ func (p *PrefixedBadgerDB[T]) compactTerminalBlock(ctx context.Context, keys []s
 			}
 			r = *stored
 			// 一个原版本可以参与多次有界尝试，必须保留所有仍被失败批次引用的状态。
-			memberOpts := badger.DefaultIteratorOptions
-			memberOpts.PrefetchValues = false
-			memberOpts.Prefix = []byte(base + "member:" + r.ID + ":")
-			memberIt := txn.NewIterator(memberOpts)
+			memberPrefix := memberBase + r.ID + ":"
 			var members []string
-			for memberIt.Seek(memberOpts.Prefix); memberIt.ValidForPrefix(memberOpts.Prefix) && len(members) < 128; memberIt.Next() {
-				members = append(members, string(memberIt.Item().Key()))
+			if noLiveMembers {
+				members = nil
+			} else if cached, ok := membersByID[r.ID]; ok {
+				members = cached
+				delete(membersByID, r.ID)
+			} else {
+				members = scanSinglePrefix(txn, memberPrefix)
 			}
-			memberIt.Close()
 			ready := true
 			for _, member := range members {
-				id := member[len(memberOpts.Prefix):]
+				id := member[len(memberPrefix):]
 				done, e := p.retireDispositionBatch(txn, id)
 				if e != nil {
 					return e
@@ -352,21 +533,23 @@ func (p *PrefixedBadgerDB[T]) compactTerminalBlock(ctx context.Context, keys []s
 				continue
 			}
 			// 将所有后继原子接回更老前序，绝不把superseded当作跳过未解决责任的凭证。
-			opts := badger.DefaultIteratorOptions
-			opts.PrefetchValues = false
-			opts.Prefix = []byte(base + "ref:" + r.ID + ":")
-			it := txn.NewIterator(opts)
+			refPrefix := refBase + r.ID + ":"
 			var successors []string
-			for it.Seek(opts.Prefix); it.ValidForPrefix(opts.Prefix); it.Next() {
-				successors = append(successors, string(it.Item().Key()))
-				if len(successors) == 128 {
-					break
+			if !refDirty && noLiveRefs {
+				successors = nil
+			} else if !refDirty {
+				if cached, ok := refsByID[r.ID]; ok {
+					successors = cached
+					delete(refsByID, r.ID)
+				} else {
+					successors = scanSinglePrefix(txn, refPrefix)
 				}
+			} else {
+				successors = scanSinglePrefix(txn, refPrefix)
 			}
-			it.Close()
 			for _, ref := range successors {
 				var next WriteBehindFailureRecord[T]
-				if e := dispositionRead(txn, base+"r:"+ref[len(string(opts.Prefix)):], &next); e != nil {
+				if e := dispositionRead(txn, base+"r:"+ref[len(refPrefix):], &next); e != nil {
 					return e
 				}
 				if next.PreviousID != r.ID || next.Sequence <= r.Sequence || next.Snapshot == nil || next.Snapshot.Key != r.Snapshot.Key {
@@ -380,10 +563,12 @@ func (p *PrefixedBadgerDB[T]) compactTerminalBlock(ctx context.Context, keys []s
 					if e := txn.Set([]byte(base+"ref:"+next.PreviousID+":"+next.ID), nil); e != nil {
 						return e
 					}
+					refDirty = true
 				}
 				if e := txn.Delete([]byte(ref)); e != nil {
 					return e
 				}
+				refDirty = true
 			}
 			if len(successors) == 128 {
 				if e := p.deferTerminalHistory(txn, key, &r, time.Now().Add(time.Second)); e != nil {
@@ -396,6 +581,7 @@ func (p *PrefixedBadgerDB[T]) compactTerminalBlock(ctx context.Context, keys []s
 				if e := txn.Delete([]byte(base + "ref:" + r.PreviousID + ":" + r.ID)); e != nil {
 					return e
 				}
+				refDirty = true
 			}
 			mapKey := base + "key:" + dispositionHash(r.Snapshot.Key)
 			var currentID string

@@ -2,6 +2,7 @@
 package nosql
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -56,6 +57,18 @@ func (p *PrefixedBadgerDB[T]) selectDispositionRound(limit int) (selected, notif
 		if cursor != "" && groups.Valid() && string(groups.Item().Key()) == prefix+cursor {
 			groups.Next()
 		}
+		qBase := base + "q:"
+		var queue *badger.Iterator
+		defer func() {
+			if queue != nil {
+				queue.Close()
+			}
+		}()
+		var qprefixBuf []byte
+		var queueCurKey []byte
+		queueHasCur := false
+		queueExhausted := false
+		observer := p.disposition.selectionObserver
 		last := ""
 		scanned := 0
 		for ; groups.ValidForPrefix([]byte(prefix)) && scanned < p.disposition.policy.ScanLimit && len(selected) < limit; groups.Next() {
@@ -67,17 +80,49 @@ func (p *PrefixedBadgerDB[T]) selectDispositionRound(limit int) (selected, notif
 			if handler, active := p.disposition.activeGroups.Load(group); active && handler == false {
 				continue
 			}
-			qprefix := base + "q:" + group + ":"
-			queueOpts := opts
-			queueOpts.Prefix = []byte(qprefix)
-			queue := p.seekDispositionIterator(txn, "queue", queueOpts, queueOpts.Prefix)
-			if !queue.ValidForPrefix([]byte(qprefix)) {
-				queue.Close()
+			qprefixBuf = append(qprefixBuf[:0], qBase...)
+			qprefixBuf = append(qprefixBuf, group...)
+			qprefixBuf = append(qprefixBuf, ':')
+			var createDur time.Duration
+			if !queueExhausted && (!queueHasCur || bytes.Compare(queueCurKey, qprefixBuf) < 0) {
+				if queue == nil {
+					queueOpts := opts
+					queueOpts.Prefix = []byte(qBase)
+					if observer != nil {
+						startCreate := time.Now()
+						queue = txn.NewIterator(queueOpts)
+						createDur = time.Since(startCreate)
+					} else {
+						queue = txn.NewIterator(queueOpts)
+					}
+				}
+				if observer != nil {
+					startSeek := time.Now()
+					queue.Seek(qprefixBuf)
+					seekDur := time.Since(startSeek)
+					obsOpts := opts
+					obsOpts.Prefix = append([]byte(nil), qprefixBuf...)
+					observer("queue", obsOpts, createDur, seekDur)
+				} else {
+					queue.Seek(qprefixBuf)
+				}
+				if queue.Valid() {
+					queueCurKey = append(queueCurKey[:0], queue.Item().Key()...)
+					queueHasCur = true
+				} else {
+					queueExhausted = true
+					queueHasCur = false
+				}
+			} else if observer != nil {
+				obsOpts := opts
+				obsOpts.Prefix = append([]byte(nil), qprefixBuf...)
+				observer("queue", obsOpts, 0, 0)
+			}
+			if queueExhausted || !queueHasCur || !bytes.HasPrefix(queueCurKey, qprefixBuf) {
 				continue
 			}
 			var id string
 			e := queue.Item().Value(func(b []byte) error { return json.Unmarshal(b, &id) })
-			queue.Close()
 			if e != nil {
 				return e
 			}
@@ -239,15 +284,11 @@ func (p *PrefixedBadgerDB[T]) executeDispositionBatch(ctx context.Context, selec
 	items := make([]*SyncQueueItem[T], 0, len(selected))
 	allowed := map[string]bool{}
 	for _, r := range selected {
-		b, e := json.Marshal(r.Snapshot)
+		item, e := p.cloneDispositionSnapshot(r.Snapshot)
 		if e != nil {
 			return 0, nil, e
 		}
-		var item SyncQueueItem[T]
-		if e = json.Unmarshal(b, &item); e != nil {
-			return 0, nil, e
-		}
-		items = append(items, &item)
+		items = append(items, item)
 		allowed[item.Key] = true
 	}
 	keys := make([]string, 0, len(items))

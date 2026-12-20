@@ -17,8 +17,13 @@ type writeBehindConfirmation[T types.IModel] struct {
 	selected                     []WriteBehindFailureRecord[T]
 	success                      map[string]bool
 	cause                        error
+	directDelete                 map[string]bool
+	directDeleteEvaluated        map[string]bool
 	snapshots                    []*SyncQueueItem[T]
 	keys                         []string
+	inlineDeletedItems           []*T
+	fallbackSnapshots            []*SyncQueueItem[T]
+	fallbackKeys                 []string
 	notify                       []WriteBehindFailureRecord[T]
 	invalid, canceled, commitErr error
 	finished                     bool
@@ -30,6 +35,9 @@ func (work *writeBehindConfirmation[T]) apply(txn *badger.Txn, groups map[string
 	p := work.store
 	work.snapshots = nil
 	work.keys = nil
+	work.inlineDeletedItems = nil
+	work.fallbackSnapshots = nil
+	work.fallbackKeys = nil
 	work.notify = nil
 	work.invalid = nil
 	work.canceled = nil
@@ -58,13 +66,19 @@ func (work *writeBehindConfirmation[T]) apply(txn *badger.Txn, groups map[string
 			continue // 语义失效不是存储失败，不回滚无关的有效原版本。
 		}
 		if success[r.Snapshot.Key] {
-			removed, e := p.completeDisposition(txn, &r, WriteBehindCompleted, groups)
+			removed, inlineDeleted, e := p.completeDispositionWithDelete(txn, &r, WriteBehindCompleted, work.directDelete[r.ID], groups)
 			if e != nil {
 				return e
 			}
 			if removed {
 				work.snapshots = append(work.snapshots, r.Snapshot)
 				work.keys = append(work.keys, r.Snapshot.Key)
+				if inlineDeleted && r.Snapshot != nil && r.Snapshot.Item != nil {
+					work.inlineDeletedItems = append(work.inlineDeletedItems, r.Snapshot.Item)
+				} else if !work.directDeleteEvaluated[r.ID] && r.Snapshot != nil && r.Snapshot.Item != nil && !r.Snapshot.IsDeleted && !r.Snapshot.HandedOff {
+					work.fallbackSnapshots = append(work.fallbackSnapshots, r.Snapshot)
+					work.fallbackKeys = append(work.fallbackKeys, r.Snapshot.Key)
+				}
 			}
 			continue
 		}

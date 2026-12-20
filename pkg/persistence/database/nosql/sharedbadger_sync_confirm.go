@@ -5,6 +5,7 @@ import (
 	"errors"
 	"github.com/dgraph-io/badger/v4"
 	"github.com/digitalwayhk/core/pkg/json"
+	"github.com/digitalwayhk/core/pkg/persistence/types"
 	"github.com/zeromicro/go-zero/core/logx"
 	"time"
 )
@@ -45,21 +46,35 @@ func (p *PrefixedBadgerDB[T]) confirmSyncSuccessWithCursor(successKeys []string,
 			p.syncMetrics.MetadataLocal.MaxItems = len(deletedItems)
 		}
 		p.syncMetricsMu.Unlock()
-		p.onSyncAfterDeleteMu.RLock()
-		fn := p.onSyncAfterDeleteFn
-		p.onSyncAfterDeleteMu.RUnlock()
-		if fn != nil {
-			func() {
-				defer func() {
-					if recovered := recover(); recovered != nil {
-						logx.Errorf("执行 OnSyncAfterDelete 回调发生恐慌 [model=%T]: %v", *new(T), recovered)
-					}
-				}()
-				fn(deletedItems)
-			}()
-		}
+		p.invokeOnSyncAfterDelete(deletedItems)
 	}
 	return confirmedKeys, nil
+}
+
+func supportsSyncAfterDelete[T types.IModel]() bool {
+	var zeroPtr *T
+	_, ok := any(zeroPtr).(ISyncAfterDelete[T])
+	return ok
+}
+
+func (p *PrefixedBadgerDB[T]) invokeOnSyncAfterDelete(deletedItems []*T) {
+	if len(deletedItems) == 0 {
+		return
+	}
+	p.onSyncAfterDeleteMu.RLock()
+	fn := p.onSyncAfterDeleteFn
+	p.onSyncAfterDeleteMu.RUnlock()
+	if fn == nil {
+		return
+	}
+	func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				logx.Errorf("执行 OnSyncAfterDelete 回调发生恐慌 [model=%T]: %v", *new(T), recovered)
+			}
+		}()
+		fn(deletedItems)
+	}()
 }
 
 func (p *PrefixedBadgerDB[T]) collectSyncAfterDeleteCandidates(items []*SyncQueueItem[T], successKeys []string) []syncAfterDeleteCandidate[T] {
@@ -67,8 +82,7 @@ func (p *PrefixedBadgerDB[T]) collectSyncAfterDeleteCandidates(items []*SyncQueu
 		return nil
 	}
 	// Item 固定为 *T 指针类型；先通过零值指针判定是否实现 ISyncAfterDelete[T]，未实现则直接跳过 map/slice 分配。
-	var zeroPtr *T
-	if _, ok := any(zeroPtr).(ISyncAfterDelete[T]); !ok {
+	if !supportsSyncAfterDelete[T]() {
 		return nil
 	}
 	var successSet map[string]struct{}
@@ -352,21 +366,7 @@ func (p *PrefixedBadgerDB[T]) deleteSyncedKeysBatch(candidates []syncAfterDelete
 		logx.Errorf("异步删除本地同步缓存失败 [%s]: %v", candidates[0].Key, err)
 		return 0
 	}
-	if len(deletedItems) > 0 {
-		p.onSyncAfterDeleteMu.RLock()
-		fn := p.onSyncAfterDeleteFn
-		p.onSyncAfterDeleteMu.RUnlock()
-		if fn != nil {
-			func() {
-				defer func() {
-					if recovered := recover(); recovered != nil {
-						logx.Errorf("执行 OnSyncAfterDelete 回调发生恐慌 [model=%T]: %v", *new(T), recovered)
-					}
-				}()
-				fn(deletedItems)
-			}()
-		}
-	}
+	p.invokeOnSyncAfterDelete(deletedItems)
 	return deleted
 }
 

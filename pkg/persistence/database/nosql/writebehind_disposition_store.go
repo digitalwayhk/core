@@ -2,11 +2,13 @@
 package nosql
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -246,9 +248,9 @@ func (p *PrefixedBadgerDB[T]) saveDispositionWithGroup(txn *badger.Txn, r *Write
 		if !dispositionTerminal(r.State) {
 			return dispositionWrite(txn, base+"target:"+r.ID, r.ID)
 		}
+		return txn.Delete([]byte(base + "target:" + r.ID))
 	}
-	// 普通ScopeKey不增加target存在性点查；保留原删除写集与历史。
-	return txn.Delete([]byte(base + "target:" + r.ID))
+	return nil
 }
 
 // ListWriteBehindFailures 分页返回含原件的生命周期记录，limit上限1000；不应直接暴露为匿名管理API。
@@ -350,17 +352,29 @@ func (p *PrefixedBadgerDB[T]) GetWriteBehindDispositionMetrics() (WriteBehindDis
 }
 
 func (p *PrefixedBadgerDB[T]) completeDisposition(txn *badger.Txn, r *WriteBehindFailureRecord[T], state WriteBehindFailureState, deferredGroups ...map[string]struct{}) (bool, error) {
+	removed, _, err := p.completeDispositionWithDelete(txn, r, state, false, deferredGroups...)
+	return removed, err
+}
+
+func (p *PrefixedBadgerDB[T]) completeDispositionWithDelete(txn *badger.Txn, r *WriteBehindFailureRecord[T], state WriteBehindFailureState, inlineDelete bool, deferredGroups ...map[string]struct{}) (bool, bool, error) {
 	removed := false
+	inlineDeleted := false
 	item, err := txn.Get([]byte(r.Snapshot.Key))
 	if err != nil && !errors.Is(err, badger.ErrKeyNotFound) {
-		return false, err
+		return false, false, err
 	}
 	if err == nil {
 		matched := false
+		deleteInline := false
 		var updatedBytes []byte
 		if valErr := item.Value(func(val []byte) error {
-			// 若持久字节与规范快照指纹完全一致，直接原地改写封套，省去完整业务对象编解码。
+			// 若持久字节与规范快照指纹完全一致，直接原地改写封套或内联删键，省去完整业务对象编解码。
 			if state == WriteBehindCompleted && dispositionHashBytes(val) == r.Fingerprint {
+				if inlineDelete && !r.Snapshot.IsSynced && !r.Snapshot.IsDeleted && !r.Snapshot.HandedOff {
+					deleteInline = true
+					matched = true
+					return nil
+				}
 				if envelopeBytes, ok := markPlainSyncEnvelope(val, time.Now().UTC()); ok {
 					updatedBytes = envelopeBytes
 					matched = true
@@ -381,6 +395,11 @@ func (p *PrefixedBadgerDB[T]) completeDisposition(txn *badger.Txn, r *WriteBehin
 			if dispositionHashBytes(b) != r.Fingerprint {
 				return nil
 			}
+			if state == WriteBehindCompleted && inlineDelete && !current.IsDeleted && !current.HandedOff {
+				deleteInline = true
+				matched = true
+				return nil
+			}
 			current.IsSynced = state == WriteBehindCompleted
 			current.HandedOff = state == WriteBehindHandedOff
 			if current.IsSynced {
@@ -394,20 +413,27 @@ func (p *PrefixedBadgerDB[T]) completeDisposition(txn *badger.Txn, r *WriteBehin
 			matched = true
 			return nil
 		}); valErr != nil {
-			return false, valErr
+			return false, false, valErr
 		}
 		if matched {
-			if e := txn.Set([]byte(r.Snapshot.Key), updatedBytes); e != nil {
-				return false, e
+			if deleteInline {
+				if e := txn.Delete([]byte(r.Snapshot.Key)); e != nil {
+					return false, false, e
+				}
+				inlineDeleted = true
+			} else {
+				if e := txn.Set([]byte(r.Snapshot.Key), updatedBytes); e != nil {
+					return false, false, e
+				}
 			}
 			sqKeyBytes := []byte(p.syncQueueKey(r.Snapshot.Key))
 			_, e := txn.Get(sqKeyBytes)
 			removed = e == nil
 			if e != nil && !errors.Is(e, badger.ErrKeyNotFound) {
-				return false, e
+				return false, false, e
 			}
 			if e = txn.Delete(sqKeyBytes); e != nil {
-				return false, e
+				return false, false, e
 			}
 		}
 	}
@@ -415,7 +441,7 @@ func (p *PrefixedBadgerDB[T]) completeDisposition(txn *badger.Txn, r *WriteBehin
 	r.LocalConfirmed = removed && state == WriteBehindCompleted
 	r.HandlerDeadline = time.Time{}
 	r.NextAttemptAt = time.Time{}
-	return removed, p.saveDisposition(txn, r, deferredGroups...)
+	return removed, inlineDeleted, p.saveDisposition(txn, r, deferredGroups...)
 }
 
 // ApplyWriteBehindDecision 由受信任应用恢复/处置原生命周期，不重置任何预算；Release仅解除已交接的顺序屏障。
@@ -504,12 +530,14 @@ func (p *PrefixedBadgerDB[T]) rebuildDispositionSyncQueue() (int, error) {
 	}
 }
 
-// deleteEmptyDispositionGroups 在最终写集上逐组限定底层查找范围，组首索引与原件仍原子提交。
+// deleteEmptyDispositionGroups 在最终写集上按组序使用单迭代器 leapfrog 核验，组首索引与原件仍原子提交。
 func (p *PrefixedBadgerDB[T]) deleteEmptyDispositionGroups(txn *badger.Txn, groups map[string]struct{}) error {
 	if len(groups) == 0 {
 		return nil
 	}
 	base := p.dispositionPrefix()
+	qBase := base + "q:"
+	live := make([]string, 0, len(groups))
 	for group := range groups {
 		// 已不存在的组标记无需再扫历史队列；点读属于当前事务最终写集，不能跨事务缓存。
 		if _, err := txn.Get([]byte(base + "g:" + group)); errors.Is(err, badger.ErrKeyNotFound) {
@@ -517,19 +545,64 @@ func (p *PrefixedBadgerDB[T]) deleteEmptyDispositionGroups(txn *badger.Txn, grou
 		} else if err != nil {
 			return err
 		}
-		prefix := []byte(base + "q:" + group + ":")
+		live = append(live, group)
+	}
+	if len(live) == 0 {
+		return nil
+	}
+	var observer func(*badger.Txn, badger.IteratorOptions)
+	if p.disposition != nil {
+		observer = p.disposition.groupCheckObserver
+	}
+	if len(live) == 1 {
+		group := live[0]
 		opts := badger.DefaultIteratorOptions
 		opts.PrefetchValues = false
-		opts.Prefix = prefix
-		if p.disposition != nil && p.disposition.groupCheckObserver != nil {
-			p.disposition.groupCheckObserver(txn, opts)
+		opts.Prefix = []byte(qBase + group + ":")
+		if observer != nil {
+			observer(txn, opts)
 		}
-		// Badger只捕获创建时已有的pendingWrites，不能缓存到后续写集复用。
 		it := txn.NewIterator(opts)
-		it.Seek(prefix)
-		empty := !it.ValidForPrefix(prefix)
-		it.Close()
-		if empty {
+		defer it.Close()
+		it.Seek(opts.Prefix)
+		if !it.ValidForPrefix(opts.Prefix) {
+			if e := txn.Delete([]byte(base + "g:" + group)); e != nil {
+				return e
+			}
+		}
+		return nil
+	}
+	slices.Sort(live)
+	opts := badger.DefaultIteratorOptions
+	opts.PrefetchValues = false
+	opts.Prefix = []byte(qBase)
+	// Badger 只捕获创建时已有的 pendingWrites；本函数仅删 g: 不改 q:，事务内按升序 leapfrog 单趟复用安全。
+	it := txn.NewIterator(opts)
+	defer it.Close()
+	var prefixBuf []byte
+	var curKey []byte
+	hasCur := false
+	exhausted := false
+	for _, group := range live {
+		prefixBuf = append(prefixBuf[:0], qBase...)
+		prefixBuf = append(prefixBuf, group...)
+		prefixBuf = append(prefixBuf, ':')
+		if observer != nil {
+			obsOpts := opts
+			obsOpts.Prefix = append([]byte(nil), prefixBuf...)
+			observer(txn, obsOpts)
+		}
+		if !exhausted && (!hasCur || bytes.Compare(curKey, prefixBuf) < 0) {
+			it.Seek(prefixBuf)
+			if it.Valid() {
+				curKey = append(curKey[:0], it.Item().Key()...)
+				hasCur = true
+			} else {
+				exhausted = true
+				hasCur = false
+			}
+		}
+		if exhausted || !hasCur || !bytes.HasPrefix(curKey, prefixBuf) {
 			if e := txn.Delete([]byte(base + "g:" + group)); e != nil {
 				return e
 			}

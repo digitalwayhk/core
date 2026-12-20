@@ -67,7 +67,11 @@ func TestConfirmationCrashProcess(t *testing.T) {
 	if mode == "crash" {
 		probe := &cleanupTestProbe{}
 		if stage == "after_confirmation" {
-			probe.hook = func(*cleanupTestRecord) { ready() }
+			store.db.disposition.confirmationObserver = func(rows []*SyncQueueItem[cleanupTestRecord]) {
+				if len(rows) > 0 {
+					ready()
+				}
+			}
 		}
 		if stage == "unknown_result" {
 			original := store.batcher.commit
@@ -86,9 +90,8 @@ func TestConfirmationCrashProcess(t *testing.T) {
 	}
 	if stage == "after_confirmation" {
 		require.Zero(t, store.Metrics().Pending)
-		v, e := store.GetLocal(context.Background(), "original")
-		require.NoError(t, e)
-		require.True(t, v.DeleteAfter, "确认后尚未完成物理清理，重启不伪造自动补删")
+		_, e := store.GetLocal(context.Background(), "original")
+		require.ErrorIs(t, e, badger.ErrKeyNotFound, "内联删键须随确认事务原子落盘")
 	} else {
 		require.Eventually(t, func() bool { return store.Metrics().Pending == 0 }, 5*time.Second, time.Millisecond)
 	}

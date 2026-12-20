@@ -2,6 +2,7 @@ package nosql
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
 	"time"
 
@@ -267,6 +268,8 @@ func (m *SharedBadgerManager) periodicSync() {
 	}
 }
 
+const sharedBadgerMaxGCRounds = 4
+
 // runGC 垃圾回收
 func (m *SharedBadgerManager) runGC() {
 	defer m.wg.Done()
@@ -280,10 +283,9 @@ func (m *SharedBadgerManager) runGC() {
 			// 🆕 记录 GC 前的数据库大小
 			lsmBefore, vlogBefore := m.db.Size()
 
-			const maxGCRounds = 16
 			var reclaimed int
 
-			for i := 0; i < maxGCRounds; i++ {
+			for i := 0; i < sharedBadgerMaxGCRounds; i++ {
 				err := m.db.RunValueLogGC(m.config.GCDiscardRatio)
 				if err != nil {
 					if err == badger.ErrNoRewrite {
@@ -293,6 +295,15 @@ func (m *SharedBadgerManager) runGC() {
 					break
 				}
 				reclaimed++
+				if i+1 < sharedBadgerMaxGCRounds {
+					runtime.Gosched()
+					select {
+					case <-m.closeCh:
+						logx.Info("共享DB runGC 退出")
+						return
+					default:
+					}
+				}
 			}
 
 			// 🆕 记录 GC 后的数据库大小

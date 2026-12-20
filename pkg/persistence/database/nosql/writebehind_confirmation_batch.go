@@ -10,7 +10,7 @@ import (
 	"github.com/dgraph-io/badger/v4"
 )
 
-const dispositionConfirmationMaxItems = 32
+const dispositionConfirmationMaxItems = 64
 const dispositionConfirmationMaxBytes = 1 << 20
 
 type jsonSizeCounter int
@@ -71,9 +71,49 @@ func (p *PrefixedBadgerDB[T]) commitDispositionResultBlock(selected []WriteBehin
 
 // commitDispositionResultBlockBudget复用上游已编码的同一快照预算，避免确认准备再次完整编码业务T。
 func (p *PrefixedBadgerDB[T]) commitDispositionResultBlockBudget(selected []WriteBehindFailureRecord[T], success map[string]bool, cause error, budget int, contexts ...context.Context) (int, []WriteBehindFailureRecord[T], error) {
-	work := &writeBehindConfirmation[T]{store: p, selected: selected, success: success, cause: cause, bytesBudget: budget}
+	return p.commitDispositionResultBlockWithDelete(selected, success, cause, budget, nil, nil, contexts...)
+}
+
+func (p *PrefixedBadgerDB[T]) commitDispositionResultBlockWithDelete(selected []WriteBehindFailureRecord[T], success map[string]bool, cause error, budget int, directDelete, directDeleteEvaluated map[string]bool, contexts ...context.Context) (int, []WriteBehindFailureRecord[T], error) {
+	var ctx context.Context
 	if len(contexts) > 0 {
-		work.ctx = contexts[0]
+		ctx = contexts[0]
+	}
+	// 在进入 FIFO 与持有 storageMu 之前完成 ISyncAfterDelete 预判定，防止业务钩子重入 store 导致死锁。
+	if directDeleteEvaluated == nil && supportsSyncAfterDelete[T]() && !p.IsClosed() && !p.manager.db.IsClosed() && (ctx == nil || ctx.Err() == nil) {
+		for i := range selected {
+			r := &selected[i]
+			if r.Snapshot == nil || r.Snapshot.Item == nil || !success[r.Snapshot.Key] || r.Snapshot.IsDeleted || r.Snapshot.HandedOff {
+				continue
+			}
+			if directDeleteEvaluated == nil {
+				directDeleteEvaluated = make(map[string]bool, len(selected))
+			}
+			needDelete, handled := p.shouldSyncAfterDeleteCandidate(syncAfterDeleteCandidate[T]{
+				Key:       r.Snapshot.Key,
+				Item:      r.Snapshot.Item,
+				UpdatedAt: r.Snapshot.UpdatedAt,
+			})
+			if handled {
+				directDeleteEvaluated[r.ID] = true
+				if needDelete {
+					if directDelete == nil {
+						directDelete = make(map[string]bool, len(selected))
+					}
+					directDelete[r.ID] = true
+				}
+			}
+		}
+	}
+	work := &writeBehindConfirmation[T]{
+		store:                 p,
+		ctx:                   ctx,
+		selected:              selected,
+		success:               success,
+		cause:                 cause,
+		directDelete:          directDelete,
+		directDeleteEvaluated: directDeleteEvaluated,
+		bytesBudget:           budget,
 	}
 	var err error
 	if work.ctx != nil && p.localConfirmationSubmit != nil {
@@ -96,9 +136,9 @@ func (p *PrefixedBadgerDB[T]) commitDispositionResultBlockBudget(selected []Writ
 	}
 	if errors.Is(err, badger.ErrTxnTooBig) && len(selected) > 1 {
 		middle := len(selected) / 2
-		n, left, e1 := p.commitDispositionResultBlock(selected[:middle], success, cause, contexts...)
+		n, left, e1 := p.commitDispositionResultBlockWithDelete(selected[:middle], success, cause, 0, directDelete, directDeleteEvaluated, contexts...)
 		runtime.Gosched()
-		m, right, e2 := p.commitDispositionResultBlock(selected[middle:], success, cause, contexts...)
+		m, right, e2 := p.commitDispositionResultBlockWithDelete(selected[middle:], success, cause, 0, directDelete, directDeleteEvaluated, contexts...)
 		return n + m, append(left, right...), errors.Join(e1, e2)
 	}
 	if err != nil {
@@ -108,6 +148,19 @@ func (p *PrefixedBadgerDB[T]) commitDispositionResultBlockBudget(selected []Writ
 	if observer := p.disposition.confirmationObserver; observer != nil {
 		observer(work.snapshots)
 	}
-	p.scheduleSyncAfterDelete(p.collectSyncAfterDeleteCandidates(work.snapshots, work.keys))
+	if len(work.inlineDeletedItems) > 0 {
+		p.syncMetricsMu.Lock()
+		p.syncMetrics.MetadataLocal.Attempts++
+		p.syncMetrics.MetadataLocal.Committed++
+		p.syncMetrics.MetadataLocal.Items += uint64(len(work.inlineDeletedItems))
+		if len(work.inlineDeletedItems) > p.syncMetrics.MetadataLocal.MaxItems {
+			p.syncMetrics.MetadataLocal.MaxItems = len(work.inlineDeletedItems)
+		}
+		p.syncMetricsMu.Unlock()
+		p.invokeOnSyncAfterDelete(work.inlineDeletedItems)
+	}
+	if len(work.fallbackSnapshots) > 0 {
+		p.scheduleSyncAfterDelete(p.collectSyncAfterDeleteCandidates(work.fallbackSnapshots, work.fallbackKeys))
+	}
 	return len(work.snapshots), work.notify, errors.Join(work.invalid, work.canceled)
 }

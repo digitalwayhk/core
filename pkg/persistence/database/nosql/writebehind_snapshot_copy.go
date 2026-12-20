@@ -262,3 +262,34 @@ func (p *PrefixedBadgerDB[T]) copyNewDispositionSnapshot(wrapper *SyncQueueItem[
 	}
 	return &dispositionPreparedSnapshot[T]{snapshot: &snapshot, canonical: canonical}
 }
+
+// cloneDispositionSnapshot 复用绑定期构造的深拷贝计划隔离 target 原地修改；不支持的类型回退标准 JSON 往返。
+func (p *PrefixedBadgerDB[T]) cloneDispositionSnapshot(src *SyncQueueItem[T]) (*SyncQueueItem[T], error) {
+	if src == nil {
+		return nil, nil
+	}
+	if p.disposition != nil && p.disposition.snapshotCopy != nil {
+		cloned := *src
+		cloned.fromSyncQueue = false
+		cloned.readProof = nil
+		if src.Item == nil {
+			return &cloned, nil
+		}
+		val, err := p.disposition.snapshotCopy(reflect.ValueOf(src.Item).Elem())
+		if err == nil {
+			item := new(T)
+			reflect.ValueOf(item).Elem().Set(val)
+			cloned.Item = item
+			return &cloned, nil
+		}
+	}
+	b, err := json.Marshal(src)
+	if err != nil {
+		return nil, err
+	}
+	var item SyncQueueItem[T]
+	if err = json.Unmarshal(b, &item); err != nil {
+		return nil, err
+	}
+	return &item, nil
+}

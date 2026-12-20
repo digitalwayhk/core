@@ -51,7 +51,7 @@ func NewReliableWriteStore[T types.IModel](
 	store.batcher = newBatchCommitter(normalized.Batch, db.ApplyWriteOperations)
 	if normalized.Badger.WriteBehindFailure != nil {
 		db.localSubmit = store.batcher.submitLocalCommit
-		db.localConfirmationLimit = 8
+		db.localConfirmationLimit = 64
 		db.localConfirmationSubmit = store.batcher.submitLocalConfirmation
 	}
 	return store, &ReliableWriteStoreAdmin[T]{db: db}, nil

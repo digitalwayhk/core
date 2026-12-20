@@ -179,6 +179,10 @@ func TestIndependentGroupsConfirmationFailure(t *testing.T) {
 		return &WriteBehindResult{ConfirmedKeys: []string{items[0].Key}}, nil
 	}}
 	s := openIndependentStore(t, t.TempDir(), false, 2, target)
+	var deletedCalls atomic.Int32
+	s.SetOnSyncAfterDelete(func(items []*cleanupTestRecord) {
+		deletedCalls.Add(int32(len(items)))
+	})
 	// 确认现为同FIFO的私有命令，仍在实际提交入口注入故障，不改失败断言。
 	original := s.db.localConfirmationSubmit
 	s.db.localConfirmationSubmit = func(f *writeBehindConfirmation[cleanupTestRecord]) error {
@@ -192,7 +196,9 @@ func TestIndependentGroupsConfirmationFailure(t *testing.T) {
 	require.ErrorIs(t, e, badger.ErrConflict)
 	require.Zero(t, r.Confirmed)
 	require.Equal(t, 1, s.Metrics().Pending)
-	require.Zero(t, probe.calls.Load())
+	require.Zero(t, deletedCalls.Load(), "确认失败不得触发删键回调")
+	_, errGet := s.GetLocal(context.Background(), "original")
+	require.NoError(t, errGet)
 	_, e = s.ForceSyncBatch(context.Background(), 16)
 	require.NoError(t, e)
 	record := cleanupTestAwaitState(t, s, WriteBehindPaused)
@@ -202,7 +208,8 @@ func TestIndependentGroupsConfirmationFailure(t *testing.T) {
 	cleanupTestConfirm(t, s, record)
 	cleanupTestDeleted(t, s, "original")
 	require.EqualValues(t, 1, s.Metrics().Sync.SyncedItems)
-	require.Equal(t, int32(1), probe.calls.Load())
+	require.Eventually(t, func() bool { return deletedCalls.Load() == 1 }, time.Second, time.Millisecond)
+	require.Equal(t, int32(1), deletedCalls.Load())
 }
 
 // TestIndependentGroupsBudgetAndClose 验证固定worker占满后的背压和关闭超时，不能以取消替代实际退出。
