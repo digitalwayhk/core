@@ -3,16 +3,24 @@ package types
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"strconv"
 
 	"github.com/digitalwayhk/core/pkg/server/event"
 	"github.com/zeromicro/go-zero/core/logx"
 )
 
+type crossNodePeerHashChecker interface {
+	HasPeerSubscribedHash(routePath string, hash uint64) bool
+}
+
 type routeWebSocketPendingNotice struct {
-	info    *RouterInfo
-	message interface{}
-	forward bool
+	info         *RouterInfo
+	hash         uint64
+	hasHash      bool
+	message      interface{}
+	deliverLocal bool
+	forwardPeer  bool
 }
 
 type routeWebSocketDelivery struct {
@@ -21,25 +29,112 @@ type routeWebSocketDelivery struct {
 	message interface{}
 }
 
-func (h *RouteWebSocketHub) Notice(info *RouterInfo, message interface{}) {
-	hashes := h.SubscribedHashes(info)
-	seen := make(map[uint64]struct{}, len(hashes))
-	for _, hash := range hashes {
-		seen[hash] = struct{}{}
+func targetedNoticeHash(info *RouterInfo, message interface{}) (uint64, bool) {
+	if info == nil || message == nil {
+		return 0, false
 	}
-	if forwarder := GetCrossNodeForwarderForService(h.service); forwarder != nil {
-		if index, ok := forwarder.(ICrossNodeSubscriptionIndex); ok {
-			for _, hash := range index.PeerSubscribedHashes(info.GetPath()) {
-				if _, exists := seen[hash]; exists {
-					continue
-				}
-				seen[hash] = struct{}{}
-				hashes = append(hashes, hash)
+	if _, ok := info.GetInstance().(IRouterHashKey); !ok {
+		return 0, false
+	}
+	hk, ok := message.(IRouterHashKey)
+	if !ok {
+		return 0, false
+	}
+	if v := reflect.ValueOf(message); v.Kind() == reflect.Ptr && v.IsNil() {
+		return 0, false
+	}
+	return hk.GetHashKey(), true
+}
+
+func checkPeerSubscribedHash(forwarder ICrossNodeForwarder, routePath string, hash uint64) (hasPeer bool, indexed bool) {
+	if forwarder == nil {
+		return false, false
+	}
+	if checker, ok := forwarder.(crossNodePeerHashChecker); ok {
+		return checker.HasPeerSubscribedHash(routePath, hash), true
+	}
+	if index, ok := forwarder.(ICrossNodeSubscriptionIndex); ok {
+		for _, peerHash := range index.PeerSubscribedHashes(routePath) {
+			if peerHash == hash {
+				return true, true
 			}
 		}
+		return false, true
 	}
-	for _, hash := range hashes {
-		h.publishNotice(info, hash, message, true)
+	return false, false
+}
+
+func (h *RouteWebSocketHub) Notice(info *RouterInfo, message interface{}) {
+	if h == nil || info == nil || h.closed.Load() {
+		return
+	}
+	forwarder := GetCrossNodeForwarderForService(h.service)
+	path := info.GetPath()
+
+	if targetHash, ok := targetedNoticeHash(info, message); ok {
+		hasLocal := h.hasSubscribedHash(info, targetHash)
+		hasPeer, indexed := checkPeerSubscribedHash(forwarder, path, targetHash)
+		if forwarder != nil && !indexed && hasLocal {
+			hasPeer = true
+		}
+		if !hasLocal && !hasPeer {
+			return
+		}
+		h.publishNotice(info, targetHash, message, hasLocal, hasPeer)
+		return
+	}
+
+	type noticeTarget struct {
+		hash         uint64
+		deliverLocal bool
+		forwardPeer  bool
+	}
+	localHashes := h.SubscribedHashes(info)
+	targets := make([]noticeTarget, 0, len(localHashes))
+	if index, ok := forwarder.(ICrossNodeSubscriptionIndex); ok {
+		peerHashes := index.PeerSubscribedHashes(path)
+		pos := make(map[uint64]int, len(localHashes)+len(peerHashes))
+		for _, hash := range localHashes {
+			pos[hash] = len(targets)
+			targets = append(targets, noticeTarget{
+				hash:         hash,
+				deliverLocal: true,
+				forwardPeer:  false,
+			})
+		}
+		for _, hash := range peerHashes {
+			if idx, exists := pos[hash]; exists {
+				targets[idx].forwardPeer = true
+				continue
+			}
+			pos[hash] = len(targets)
+			targets = append(targets, noticeTarget{
+				hash:         hash,
+				deliverLocal: false,
+				forwardPeer:  true,
+			})
+		}
+	} else if checker, ok := forwarder.(crossNodePeerHashChecker); ok {
+		for _, hash := range localHashes {
+			targets = append(targets, noticeTarget{
+				hash:         hash,
+				deliverLocal: true,
+				forwardPeer:  checker.HasPeerSubscribedHash(path, hash),
+			})
+		}
+	} else {
+		forward := forwarder != nil
+		for _, hash := range localHashes {
+			targets = append(targets, noticeTarget{
+				hash:         hash,
+				deliverLocal: true,
+				forwardPeer:  forward,
+			})
+		}
+	}
+
+	for _, target := range targets {
+		h.publishNotice(info, target.hash, message, target.deliverLocal, target.forwardPeer)
 	}
 }
 
@@ -47,12 +142,22 @@ func (h *RouteWebSocketHub) ExecuteLocalNotice(info *RouterInfo, hash uint64, me
 	if h == nil || info == nil || h.closed.Load() {
 		return
 	}
-	h.publishNotice(info, hash, message, false)
+	h.publishNotice(info, hash, message, true, false)
 }
 
-func (h *RouteWebSocketHub) publishNotice(info *RouterInfo, hash uint64, message interface{}, forward bool) {
+func (h *RouteWebSocketHub) publishNotice(info *RouterInfo, hash uint64, message interface{}, deliverLocal, forwardPeer bool) {
+	if !deliverLocal && !forwardPeer {
+		return
+	}
 	if h.events == nil {
-		h.enqueueDelivery(routeWebSocketDelivery{info: info, hash: hash, message: message})
+		if deliverLocal {
+			h.enqueueDelivery(routeWebSocketDelivery{info: info, hash: hash, message: message})
+		}
+		if forwardPeer {
+			if forwarder := GetCrossNodeForwarderForService(h.service); forwarder != nil {
+				forwarder.ForwardNotice(context.Background(), info.GetPath(), hash, message)
+			}
+		}
 		return
 	}
 	path := info.GetPath()
@@ -60,12 +165,19 @@ func (h *RouteWebSocketHub) publishNotice(info *RouterInfo, hash uint64, message
 		Service: h.service,
 		Route:   path,
 		Hash:    hash,
-		Forward: forward,
+		Forward: forwardPeer,
 	}
 	env := event.NewEnvelope(h.service, routeWebSocketNoticeEventType(h.service), nil)
 	env.Subject = path
 	env.ShardKey = h.service + ":" + path + ":" + strconv.FormatUint(hash, 10)
-	h.pendingNotices.Store(env.ID, routeWebSocketPendingNotice{info: info, message: message, forward: forward})
+	h.pendingNotices.Store(env.ID, routeWebSocketPendingNotice{
+		info:         info,
+		hash:         hash,
+		hasHash:      true,
+		message:      message,
+		deliverLocal: deliverLocal,
+		forwardPeer:  forwardPeer,
+	})
 	err := h.events.Publish(context.Background(), event.PublishRequest{
 		Class:    event.ControlDelivery,
 		Envelope: env,
@@ -93,14 +205,20 @@ func (h *RouteWebSocketHub) handleNoticeEvent(env *event.Envelope) {
 		return
 	}
 	pending := value.(routeWebSocketPendingNotice)
-	h.enqueueDelivery(routeWebSocketDelivery{
-		info:    pending.info,
-		hash:    routeWebSocketHashFromEnvelope(env),
-		message: pending.message,
-	})
-	if pending.forward {
+	hash := pending.hash
+	if !pending.hasHash {
+		hash = routeWebSocketHashFromEnvelope(env)
+	}
+	if pending.deliverLocal {
+		h.enqueueDelivery(routeWebSocketDelivery{
+			info:    pending.info,
+			hash:    hash,
+			message: pending.message,
+		})
+	}
+	if pending.forwardPeer {
 		if forwarder := GetCrossNodeForwarderForService(h.service); forwarder != nil {
-			forwarder.ForwardNotice(context.Background(), pending.info.GetPath(), routeWebSocketHashFromEnvelope(env), pending.message)
+			forwarder.ForwardNotice(context.Background(), pending.info.GetPath(), hash, pending.message)
 		}
 	}
 }

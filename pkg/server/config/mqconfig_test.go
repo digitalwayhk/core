@@ -21,6 +21,9 @@ func TestMQConfigApplyDefaults_EmptyStruct(t *testing.T) {
 	assert.Equal(t, 5*time.Second, m.Retry.MaxDelay)
 	assert.Equal(t, "digitalway.core.deadletter", m.DeadLetter.Topic)
 	assert.Equal(t, "digitalway-core", m.RedisStream.Prefix)
+	assert.Equal(t, int32(16<<20), m.Kafka.FetchMaxBytes)
+	assert.Equal(t, int32(1<<20), m.Kafka.FetchMaxPartitionBytes)
+	assert.Equal(t, 2, m.Kafka.MaxConcurrentFetches)
 	assert.Equal(t, 8192, m.Kafka.OwnedMaxBufferedMessages)
 	assert.Equal(t, int64(64<<20), m.Kafka.OwnedMaxBufferedBytes)
 	assert.Equal(t, "digitalway-core", m.NATSJetStream.StreamPrefix)
@@ -421,5 +424,47 @@ func TestMQConfigValidate_KafkaOwnedBackpressure(t *testing.T) {
 		err := m.Validate()
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "ownedMaxBufferedBytes")
+	})
+
+	t.Run("negative fetch bounds rejected for kafka and redpanda", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			provider string
+			mutate   func(*MQConfig)
+			want     string
+		}{
+			{
+				name:     "fetchMaxBytes",
+				provider: "kafka",
+				mutate:   func(m *MQConfig) { m.Kafka.FetchMaxBytes = -1 },
+				want:     "fetchMaxBytes",
+			},
+			{
+				name:     "fetchMaxPartitionBytes",
+				provider: "redpanda",
+				mutate:   func(m *MQConfig) { m.Kafka.FetchMaxPartitionBytes = -1 },
+				want:     "fetchMaxPartitionBytes",
+			},
+			{
+				name:     "maxConcurrentFetches",
+				provider: "kafka",
+				mutate:   func(m *MQConfig) { m.Kafka.MaxConcurrentFetches = -1 },
+				want:     "maxConcurrentFetches",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var m MQConfig
+				m.ApplyDefaults()
+				m.Mode = "on"
+				m.Provider = tc.provider
+				m.Usage = []string{"event-stream"}
+				m.Kafka.Brokers = []string{"127.0.0.1:9092"}
+				tc.mutate(&m)
+				err := m.Validate()
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.want)
+			})
+		}
 	})
 }

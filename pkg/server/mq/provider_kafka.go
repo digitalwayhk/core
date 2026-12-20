@@ -141,6 +141,12 @@ func NewKafkaProviderWithConfig(providerName string, cfg config.KafkaMQConfig) (
 	if cfg.FetchMaxBytes <= 0 {
 		cfg.FetchMaxBytes = 16 << 20
 	}
+	if cfg.FetchMaxPartitionBytes <= 0 {
+		cfg.FetchMaxPartitionBytes = 1 << 20
+	}
+	if cfg.MaxConcurrentFetches <= 0 {
+		cfg.MaxConcurrentFetches = 2
+	}
 	if cfg.OwnedMaxBufferedMessages <= 0 {
 		cfg.OwnedMaxBufferedMessages = 8192
 	}

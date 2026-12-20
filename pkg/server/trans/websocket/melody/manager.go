@@ -77,6 +77,11 @@ type MelodyManager struct {
 	connCounter    *ConnectionCounter //
 	maxConnections int64              // 最大连接数限制
 
+	// 缓冲满去重与关闭调度（测试可覆写延迟与关闭钩子）
+	bufferFullMu           sync.Mutex
+	bufferFullCloseDelay   time.Duration
+	closeBufferFullSession func(*melody.Session) error
+
 	// 统计信息
 	stats struct {
 		totalConnections   int64
@@ -269,7 +274,6 @@ func (mm *MelodyManager) setupHandlers() {
 
 		// 检查缓冲区满的问题
 		if strings.Contains(errMsg, "message buffer is full") {
-			logx.Errorf("WebSocket缓冲区满，强制断开连接: %s", sessionRemoteAddr(s))
 			mm.handleBufferFullError(s)
 			return
 		}
@@ -287,28 +291,46 @@ func (mm *MelodyManager) setupHandlers() {
 
 // 🔧 新增：处理缓冲区满的错误
 func (mm *MelodyManager) handleBufferFullError(s *melody.Session) {
-	// 防止重复处理
-	if s.IsClosed() {
+	if mm == nil || s == nil || s.IsClosed() {
 		return
 	}
 
-	// 标记为问题连接
+	// 同一 session 原子去重，确保只打 1 条错误日志、只派发 1 个强制关闭协程。
+	mm.bufferFullMu.Lock()
+	if v, ok := s.Get("buffer_full"); ok {
+		if flagged, _ := v.(bool); flagged {
+			mm.bufferFullMu.Unlock()
+			return
+		}
+	}
 	s.Set("buffer_full", true)
+	delay := mm.bufferFullCloseDelay
+	closeFn := mm.closeBufferFullSession
+	mm.bufferFullMu.Unlock()
 
-	// 先清理订阅状态
-	//mm.cleanupSession(s)
+	if delay <= 0 {
+		delay = 50 * time.Millisecond
+	}
+	if closeFn == nil {
+		closeFn = func(session *melody.Session) error { return session.Close() }
+	}
+	remoteAddr := sessionRemoteAddr(s)
+	logx.Errorf("WebSocket缓冲区满，强制断开连接: %s", remoteAddr)
 
 	// 强制关闭连接
 	go func() {
 		// 给一点时间让清理完成
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(delay)
 
+		if s.IsClosed() {
+			return
+		}
 		// 真正关闭WebSocket连接
-		err := s.Close()
+		err := closeFn(s)
 		if err != nil {
-			logx.Errorf("强制关闭WebSocket连接失败: %v, RemoteAddr: %s", err, s.Request.RemoteAddr)
+			logx.Errorf("强制关闭WebSocket连接失败: %v, RemoteAddr: %s", err, remoteAddr)
 		} else {
-			logx.Infof("WebSocket连接已强制关闭: %s", s.Request.RemoteAddr)
+			logx.Infof("WebSocket连接已强制关闭: %s", remoteAddr)
 		}
 	}()
 }

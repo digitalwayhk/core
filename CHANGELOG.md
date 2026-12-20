@@ -22,7 +22,10 @@
 
 ### Fixed
 
-- 无。
+- `RouteWebSocketHub.Notice`：当路由实例与消息同时实现 `IRouterHashKey` 时按 `targetHash` 定向投递，未订阅 hash 零发布/零分配返回；优先调用可选 O(1) `HasPeerSubscribedHash`；非定向路由广播精确区分 `deliverLocal` 与 `forwardPeer`；在 `routeWebSocketPendingNotice` 缓存 `hash` 免除 `handleNoticeEvent` 两次重复 `json.Unmarshal`。
+- `CrossNodeNoticeBroker`：将无界 `go sendNoticeToPeer` 改为懒启动有界 worker 池（默认 `16` workers / `4096` 队列，队满非阻塞丢弃+原子计数+5s 限频日志）；新增 `NodeInfo` 短 TTL（`2s`）内存缓存与死节点订阅驱逐；对连续传输失败施加 per-peer 短周期退避与限频日志；新增 O(1) `HasPeerSubscribedHash` 并确保 `DrainAndStop` 并发幂等安全。
+- `MelodyManager.handleBufferFullError`：对同一 session 原子去重 `"buffer_full"`，确保缓冲满错误日志与 `50ms` 强制关闭协程最多各执行 1 次。
+- `kafkaConsumerRunner`：仅命中 `highMsgs` 常规背压时改为在 `drainCh`/50ms ticker 上等待至 `lowMsgs`，不再调用 `PauseFetchTopics`（避免触发 `franz-go` 丢弃已拉取解压的 `bufferedFetches` 重拉放大），保留 `highBytes` 与单分区毒丸隔离暂停；新增 `FetchMaxPartitionBytes`（默认 `1MiB`）与 `MaxConcurrentFetches`（默认 `2`）配置及 `CORE_MQ_KAFKA_FETCH_MAX_BYTES`、`CORE_MQ_KAFKA_FETCH_MAX_PARTITION_BYTES`、`CORE_MQ_KAFKA_MAX_CONCURRENT_FETCHES` 环境变量覆盖。
 
 ### Security
 

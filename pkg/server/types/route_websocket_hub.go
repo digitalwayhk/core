@@ -317,6 +317,19 @@ func (h *RouteWebSocketHub) getRouteState(info *RouterInfo) *routeWebSocketState
 	return state
 }
 
+// hasSubscribedHash 以 O(1) 读锁检查本节点是否持有指定路由与完整 hash 的活跃订阅。
+func (h *RouteWebSocketHub) hasSubscribedHash(info *RouterInfo, hash uint64) bool {
+	state := h.getRouteState(info)
+	if state == nil {
+		return false
+	}
+	shard := state.shard(hash)
+	shard.mu.RLock()
+	_, exists := shard.subscriptions[hash]
+	shard.mu.RUnlock()
+	return exists
+}
+
 func callWebSocketRegister(router IRouter, client IWebSocket, req IRequest) {
 	callback, ok := router.(IWebSocketRouter)
 	if !ok {

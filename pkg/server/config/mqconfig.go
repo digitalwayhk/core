@@ -292,6 +292,8 @@ type KafkaMQConfig struct {
 	ProducerLinger           time.Duration `json:",optional"`
 	MaxMessageBytes          int32         `json:",optional"`
 	FetchMaxBytes            int32         `json:",optional"`
+	FetchMaxPartitionBytes   int32         `json:",optional"`
+	MaxConcurrentFetches     int           `json:",optional"`
 	OwnedMaxBufferedMessages int           `json:",optional"`
 	OwnedMaxBufferedBytes    int64         `json:",optional"`
 	OwnershipRedisAddr       string        `json:",optional"`
@@ -377,6 +379,12 @@ func (m *MQConfig) ApplyDefaults() {
 	if m.Kafka.FetchMaxBytes == 0 {
 		m.Kafka.FetchMaxBytes = 16 << 20
 	}
+	if m.Kafka.FetchMaxPartitionBytes == 0 {
+		m.Kafka.FetchMaxPartitionBytes = 1 << 20
+	}
+	if m.Kafka.MaxConcurrentFetches == 0 {
+		m.Kafka.MaxConcurrentFetches = 2
+	}
 	if m.Kafka.OwnedMaxBufferedMessages == 0 {
 		m.Kafka.OwnedMaxBufferedMessages = 8192
 	}
@@ -422,6 +430,15 @@ func (m *MQConfig) Validate() error {
 	}
 	if (m.Provider == "kafka" || m.Provider == "redpanda") && m.Kafka.DefaultPartitions < 0 {
 		return fmt.Errorf("mq.kafka.defaultPartitions=%d cannot be negative", m.Kafka.DefaultPartitions)
+	}
+	if (m.Provider == "kafka" || m.Provider == "redpanda") && m.Kafka.FetchMaxBytes < 0 {
+		return fmt.Errorf("mq.kafka.fetchMaxBytes=%d cannot be negative", m.Kafka.FetchMaxBytes)
+	}
+	if (m.Provider == "kafka" || m.Provider == "redpanda") && m.Kafka.FetchMaxPartitionBytes < 0 {
+		return fmt.Errorf("mq.kafka.fetchMaxPartitionBytes=%d cannot be negative", m.Kafka.FetchMaxPartitionBytes)
+	}
+	if (m.Provider == "kafka" || m.Provider == "redpanda") && m.Kafka.MaxConcurrentFetches < 0 {
+		return fmt.Errorf("mq.kafka.maxConcurrentFetches=%d cannot be negative", m.Kafka.MaxConcurrentFetches)
 	}
 	if (m.Provider == "kafka" || m.Provider == "redpanda") && m.Kafka.OwnedMaxBufferedMessages < 0 {
 		return fmt.Errorf("mq.kafka.ownedMaxBufferedMessages=%d cannot be negative", m.Kafka.OwnedMaxBufferedMessages)

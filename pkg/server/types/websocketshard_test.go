@@ -220,8 +220,8 @@ func TestUnRegisterWebSocketHash_UnknownClientDoesNotChangeCount(t *testing.T) {
 func TestWebSocketForwardersAreIsolatedByService(t *testing.T) {
 	serviceA := "ws-service-a"
 	serviceB := "ws-service-b"
-	forwarderA := &shardCapture{}
-	forwarderB := &shardCapture{}
+	forwarderA := &shardCapture{peerHashes: map[string][]uint64{"/ws/service-a": {101}}}
+	forwarderB := &shardCapture{peerHashes: map[string][]uint64{"/ws/service-b": {202}}}
 	SetCrossNodeForwarderForService(serviceA, forwarderA)
 	SetCrossNodeForwarderForService(serviceB, forwarderB)
 	t.Cleanup(func() {

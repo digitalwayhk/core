@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitalwayhk/core/pkg/server/config"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
@@ -305,22 +306,23 @@ func TestKafkaConsumerRunner_PrefetchLimitsPollAndBackpressurePauseResume(t *tes
 	}()
 
 	require.Eventually(t, func() bool {
-		fc.mu.Lock()
-		pauses := fc.topicPauses
-		fc.mu.Unlock()
 		snap := p.RuntimeMetricSnapshot(context.Background())
-		return pauses >= 1 &&
-			snap.Gauges["prefetched_messages"] == 4 &&
-			snap.Gauges["prefetch_capacity"] == 4 &&
-			snap.Counters["consumer_backpressure_pauses_total"] >= 1
+		return snap.Gauges["prefetched_messages"] == 4 &&
+			snap.Gauges["prefetch_capacity"] == 4
 	}, 3*time.Second, 10*time.Millisecond)
 
-	// 高水位暂停期间必须保留其余 6 条在 Broker 未被拉取，且 MaxPollRecords 严格限制为 4。
+	// 仅命中 highMsgs 常规背压时停止拉取并保留其余 6 条在 Broker，绝不得调用 PauseFetchTopics。
 	time.Sleep(100 * time.Millisecond)
 	require.Equal(t, 6, fc.pendingCount(0))
 	fc.mu.Lock()
-	require.Equal(t, []int{4}, fc.maxPollHistory)
+	pausesNow := fc.topicPauses
+	resumesNow := fc.topicResumes
+	pollHist := append([]int(nil), fc.maxPollHistory...)
 	fc.mu.Unlock()
+	require.Equal(t, 0, pausesNow)
+	require.Equal(t, 0, resumesNow)
+	require.Zero(t, p.RuntimeMetricSnapshot(context.Background()).Counters["consumer_backpressure_pauses_total"])
+	require.Equal(t, []int{4}, pollHist)
 
 	releaseOnce.Do(func() { close(gate) })
 
@@ -328,11 +330,15 @@ func TestKafkaConsumerRunner_PrefetchLimitsPollAndBackpressurePauseResume(t *tes
 		mu.Lock()
 		n := len(got)
 		mu.Unlock()
-		fc.mu.Lock()
-		resumes := fc.topicResumes
-		fc.mu.Unlock()
-		return n == 10 && resumes >= 1 && committed.Load() == 10
+		return n == 10 && committed.Load() == 10
 	}, 5*time.Second, 10*time.Millisecond)
+
+	fc.mu.Lock()
+	pausesAfter := fc.topicPauses
+	resumesAfter := fc.topicResumes
+	fc.mu.Unlock()
+	require.Equal(t, 0, pausesAfter)
+	require.Equal(t, 0, resumesAfter)
 
 	cancel()
 	<-runner.done
@@ -841,4 +847,184 @@ func TestKafkaConsumerRunner_OnRevokedCleansPauseAndAccounting(t *testing.T) {
 	require.Zero(t, snap.Gauges["consumer_queued_bytes"])
 	require.Zero(t, snap.Gauges["blocked_keys"])
 	require.Zero(t, snap.Gauges["consumer_paused_partitions"])
+}
+
+// TestKafkaConsumerRunner_HighMsgsBackpressureDoesNotPauseTopic 验证仅命中 highMsgs 常规背压时
+// 停止调用 PollRecords（保持滞回），但绝不调用 PauseFetchTopics，避免触发 franz-go 丢弃 bufferedFetches。
+func TestKafkaConsumerRunner_HighMsgsBackpressureDoesNotPauseTopic(t *testing.T) {
+	const topic = "test.highmsgs.nopause"
+	p := &KafkaProvider{
+		providerName: "redpanda",
+		connected:    true,
+		subs:         map[string]context.CancelFunc{},
+		policies:     map[string]LifecyclePolicy{},
+	}
+	fc := newFakeKafkaConsumerFetchClient(topic)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	gateK0 := make(chan struct{})
+	gateRest := make(chan struct{})
+	var r0Once, restOnce sync.Once
+	var processed atomic.Int32
+
+	runner := &kafkaConsumerRunner{
+		provider: p,
+		subject:  "highmsgs",
+		topic:    topic,
+		options: ReliableSubscribeOptions{
+			Group:          "g-highmsgs",
+			SharedKeys:     true,
+			KeyConcurrency: 4,
+			Count:          4,
+		},
+		maxBatch:    1,
+		highBytes:   64 << 20,
+		lowBytes:    32 << 20,
+		sem:         make(chan struct{}, 4),
+		fetch:       fc,
+		ctx:         ctx,
+		cancel:      cancel,
+		commitCh:    make(chan struct{}, 1),
+		drainCh:     make(chan struct{}, 1),
+		done:        make(chan struct{}),
+		parts:       make(map[int32]*kafkaPartitionRuntime),
+		pausedParts: make(map[int32]bool),
+		commitOffsetsSync: func(_ context.Context, offsets map[string]map[int32]kgo.EpochOffset, onDone func(*kgo.Client, *kmsg.OffsetCommitRequest, *kmsg.OffsetCommitResponse, error)) {
+			onDone(nil, nil, okCommitResponse(topic, offsets), nil)
+		},
+	}
+	runner.batchHandle = func(hctx context.Context, key string, msgs []*Message) error {
+		switch msgs[0].ID {
+		case "0-0":
+			select {
+			case <-gateK0:
+			case <-hctx.Done():
+				return hctx.Err()
+			}
+		case "0-1", "0-2", "0-3":
+			select {
+			case <-gateRest:
+			case <-hctx.Done():
+				return hctx.Err()
+			}
+		}
+		processed.Add(int32(len(msgs)))
+		return nil
+	}
+	runner.configureBackpressureLimits(4)
+	require.Equal(t, int64(4), runner.highMsgs)
+	require.Equal(t, int64(2), runner.lowMsgs)
+
+	runner.onAssigned(ctx, nil, map[string][]int32{topic: {0}})
+	for i := 0; i < 10; i++ {
+		key := fmt.Sprintf("k%d", i)
+		fc.enqueue(0, makeConsumerTestRecord(topic, 0, int64(i), key, fmt.Sprintf("%s-%d", key, i)))
+	}
+
+	go runner.run()
+	defer func() {
+		r0Once.Do(func() { close(gateK0) })
+		restOnce.Do(func() { close(gateRest) })
+		cancel()
+		<-runner.done
+	}()
+
+	require.Eventually(t, func() bool {
+		snap := p.RuntimeMetricSnapshot(context.Background())
+		return snap.Gauges["prefetched_messages"] == 4
+	}, 3*time.Second, 10*time.Millisecond)
+
+	// 命中 highMsgs 后停止拉取（其余 6 条滞留），且绝不得调用 PauseFetchTopics。
+	time.Sleep(100 * time.Millisecond)
+	require.Equal(t, 6, fc.pendingCount(0))
+	fc.mu.Lock()
+	pausesNow := fc.topicPauses
+	resumesNow := fc.topicResumes
+	fc.mu.Unlock()
+	require.Equal(t, 0, pausesNow, "highMsgs 常规背压不得调用 PauseFetchTopics")
+	require.Equal(t, 0, resumesNow, "highMsgs 常规背压不得调用 ResumeFetchTopics")
+	require.Zero(t, p.RuntimeMetricSnapshot(context.Background()).Counters["consumer_backpressure_pauses_total"])
+
+	// 仅放行 k0（4->3，仍高于 lowMsgs=2）时必须维持等待，不提前拉取。
+	r0Once.Do(func() { close(gateK0) })
+	require.Eventually(t, func() bool {
+		return p.RuntimeMetricSnapshot(context.Background()).Gauges["prefetched_messages"] == 3
+	}, 3*time.Second, 10*time.Millisecond)
+	time.Sleep(80 * time.Millisecond)
+	require.Equal(t, 6, fc.pendingCount(0), "尚未降至 lowMsgs 以下前不应恢复拉取")
+
+	// 放行其余消息后降至 <= lowMsgs，恢复拉取并消费全部 10 条，全程零次 PauseFetchTopics。
+	restOnce.Do(func() { close(gateRest) })
+	require.Eventually(t, func() bool { return processed.Load() == 10 }, 5*time.Second, 10*time.Millisecond)
+	fc.mu.Lock()
+	pausesAfter := fc.topicPauses
+	resumesAfter := fc.topicResumes
+	fc.mu.Unlock()
+	require.Equal(t, 0, pausesAfter)
+	require.Equal(t, 0, resumesAfter)
+}
+
+// TestKafkaConsumerFetchSettings_ConfigAndEnvOverrides 验证 consumer fetch 默认值、配置覆盖、环境变量覆盖与非法值忽略。
+func TestKafkaConsumerFetchSettings_ConfigAndEnvOverrides(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		t.Setenv(envKafkaFetchMaxBytes, "")
+		t.Setenv(envKafkaFetchMaxPartitionBytes, "")
+		t.Setenv(envKafkaMaxConcurrentFetches, "")
+		got := resolveKafkaConsumerFetchSettings(config.KafkaMQConfig{})
+		require.Equal(t, int32(16<<20), got.fetchMaxBytes)
+		require.Equal(t, int32(1<<20), got.fetchMaxPartitionBytes)
+		require.Equal(t, 2, got.maxConcurrentFetches)
+	})
+
+	t.Run("config overrides defaults", func(t *testing.T) {
+		t.Setenv(envKafkaFetchMaxBytes, "")
+		t.Setenv(envKafkaFetchMaxPartitionBytes, "")
+		t.Setenv(envKafkaMaxConcurrentFetches, "")
+		got := resolveKafkaConsumerFetchSettings(config.KafkaMQConfig{
+			FetchMaxBytes:          8 << 20,
+			FetchMaxPartitionBytes: 512 << 10,
+			MaxConcurrentFetches:   3,
+		})
+		require.Equal(t, int32(8<<20), got.fetchMaxBytes)
+		require.Equal(t, int32(512<<10), got.fetchMaxPartitionBytes)
+		require.Equal(t, 3, got.maxConcurrentFetches)
+	})
+
+	t.Run("env overrides config and ignores invalid values", func(t *testing.T) {
+		t.Setenv(envKafkaFetchMaxBytes, "4194304")
+		t.Setenv(envKafkaFetchMaxPartitionBytes, "262144")
+		t.Setenv(envKafkaMaxConcurrentFetches, "4")
+		got := resolveKafkaConsumerFetchSettings(config.KafkaMQConfig{
+			FetchMaxBytes:          8 << 20,
+			FetchMaxPartitionBytes: 512 << 10,
+			MaxConcurrentFetches:   1,
+		})
+		require.Equal(t, int32(4194304), got.fetchMaxBytes)
+		require.Equal(t, int32(262144), got.fetchMaxPartitionBytes)
+		require.Equal(t, 4, got.maxConcurrentFetches)
+
+		opts := buildKafkaConsumerClientOpts(
+			[]string{"127.0.0.1:19092"},
+			"test.topic",
+			"test-group",
+			kgo.NewOffset().AtStart(),
+			config.KafkaMQConfig{},
+			nil,
+		)
+		cl, err := kgo.NewClient(opts...)
+		require.NoError(t, err)
+		cl.Close()
+
+		t.Setenv(envKafkaFetchMaxBytes, "not-a-number")
+		t.Setenv(envKafkaFetchMaxPartitionBytes, "-10")
+		t.Setenv(envKafkaMaxConcurrentFetches, "0")
+		fallback := resolveKafkaConsumerFetchSettings(config.KafkaMQConfig{
+			FetchMaxBytes:          8 << 20,
+			FetchMaxPartitionBytes: 512 << 10,
+			MaxConcurrentFetches:   3,
+		})
+		require.Equal(t, int32(8<<20), fallback.fetchMaxBytes)
+		require.Equal(t, int32(512<<10), fallback.fetchMaxPartitionBytes)
+		require.Equal(t, 3, fallback.maxConcurrentFetches)
+	})
 }

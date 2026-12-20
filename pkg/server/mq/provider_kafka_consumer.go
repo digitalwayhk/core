@@ -10,12 +10,15 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/digitalwayhk/core/pkg/server/config"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 	"github.com/zeromicro/go-zero/core/logx"
@@ -24,11 +27,107 @@ import (
 const (
 	defaultConsumerMaxBufferedMessages int64 = 8192
 	defaultConsumerMaxBufferedBytes    int64 = 64 << 20
+	defaultKafkaFetchMaxBytes          int32 = 16 << 20
+	defaultKafkaFetchMaxPartitionBytes int32 = 1 << 20
+	defaultKafkaMaxConcurrentFetches         = 2
 	kafkaRecordFixedOverhead           int64 = 256
 	defaultKafkaPoisonKeyThreshold           = 3
 	defaultKafkaMaxRetryBackoff              = 30 * time.Second
 	defaultKafkaFailureLogInterval           = 30 * time.Second
 )
+
+const (
+	envKafkaFetchMaxBytes          = "CORE_MQ_KAFKA_FETCH_MAX_BYTES"
+	envKafkaFetchMaxPartitionBytes = "CORE_MQ_KAFKA_FETCH_MAX_PARTITION_BYTES"
+	envKafkaMaxConcurrentFetches   = "CORE_MQ_KAFKA_MAX_CONCURRENT_FETCHES"
+)
+
+type kafkaConsumerFetchSettings struct {
+	fetchMaxBytes          int32
+	fetchMaxPartitionBytes int32
+	maxConcurrentFetches   int
+}
+
+func parsePositiveEnvInt32(key string) (int32, bool) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v <= 0 || v > math.MaxInt32 {
+		return 0, false
+	}
+	return int32(v), true
+}
+
+func parsePositiveEnvInt(key string) (int, bool) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v <= 0 || v > math.MaxInt {
+		return 0, false
+	}
+	return int(v), true
+}
+
+func resolveKafkaConsumerFetchSettings(cfg config.KafkaMQConfig) kafkaConsumerFetchSettings {
+	settings := kafkaConsumerFetchSettings{
+		fetchMaxBytes:          defaultKafkaFetchMaxBytes,
+		fetchMaxPartitionBytes: defaultKafkaFetchMaxPartitionBytes,
+		maxConcurrentFetches:   defaultKafkaMaxConcurrentFetches,
+	}
+	if cfg.FetchMaxBytes > 0 {
+		settings.fetchMaxBytes = cfg.FetchMaxBytes
+	}
+	if cfg.FetchMaxPartitionBytes > 0 {
+		settings.fetchMaxPartitionBytes = cfg.FetchMaxPartitionBytes
+	}
+	if cfg.MaxConcurrentFetches > 0 {
+		settings.maxConcurrentFetches = cfg.MaxConcurrentFetches
+	}
+	if v, ok := parsePositiveEnvInt32(envKafkaFetchMaxBytes); ok {
+		settings.fetchMaxBytes = v
+	}
+	if v, ok := parsePositiveEnvInt32(envKafkaFetchMaxPartitionBytes); ok {
+		settings.fetchMaxPartitionBytes = v
+	}
+	if v, ok := parsePositiveEnvInt(envKafkaMaxConcurrentFetches); ok {
+		settings.maxConcurrentFetches = v
+	}
+	return settings
+}
+
+func buildKafkaConsumerClientOpts(
+	brokers []string,
+	topic string,
+	group string,
+	resetOffset kgo.Offset,
+	cfg config.KafkaMQConfig,
+	runner *kafkaConsumerRunner,
+) []kgo.Opt {
+	settings := resolveKafkaConsumerFetchSettings(cfg)
+	opts := []kgo.Opt{
+		kgo.SeedBrokers(brokers...),
+		kgo.ConsumerGroup(group),
+		kgo.ConsumeTopics(topic),
+		kgo.DisableAutoCommit(),
+		kgo.FetchMaxBytes(settings.fetchMaxBytes),
+		kgo.FetchMaxPartitionBytes(settings.fetchMaxPartitionBytes),
+		kgo.MaxConcurrentFetches(settings.maxConcurrentFetches),
+		kgo.ConsumeResetOffset(resetOffset),
+		kgo.Balancers(kgo.CooperativeStickyBalancer()),
+	}
+	if runner != nil {
+		opts = append(opts,
+			kgo.OnPartitionsAssigned(runner.onAssigned),
+			kgo.OnPartitionsRevoked(runner.onRevoked),
+			kgo.OnPartitionsLost(runner.onLost),
+		)
+	}
+	return opts
+}
 
 var defaultKafkaRetryBackoffSteps = []time.Duration{
 	25 * time.Millisecond,
@@ -449,18 +548,14 @@ func (p *KafkaProvider) SubscribeReliable(
 	}
 	runner.configureBackpressureLimits(concurrency)
 
-	cl, err := kgo.NewClient(
-		kgo.SeedBrokers(p.brokers...),
-		kgo.ConsumerGroup(options.Group),
-		kgo.ConsumeTopics(topic),
-		kgo.DisableAutoCommit(),
-		kgo.FetchMaxBytes(p.cfg.FetchMaxBytes),
-		kgo.ConsumeResetOffset(resetOffset),
-		kgo.Balancers(kgo.CooperativeStickyBalancer()),
-		kgo.OnPartitionsAssigned(runner.onAssigned),
-		kgo.OnPartitionsRevoked(runner.onRevoked),
-		kgo.OnPartitionsLost(runner.onLost),
-	)
+	cl, err := kgo.NewClient(buildKafkaConsumerClientOpts(
+		p.brokers,
+		topic,
+		options.Group,
+		resetOffset,
+		p.cfg,
+		runner,
+	)...)
 	if err != nil {
 		cancel()
 		return nil, err
@@ -747,8 +842,9 @@ func (r *kafkaConsumerRunner) configureBackpressureLimits(concurrency int) {
 			if r.provider.cfg.OwnedMaxBufferedBytes > 0 {
 				highBytes = r.provider.cfg.OwnedMaxBufferedBytes
 			}
-			if r.provider.cfg.FetchMaxBytes > 0 {
-				fetchMax = int64(r.provider.cfg.FetchMaxBytes)
+			fetchSettings := resolveKafkaConsumerFetchSettings(r.provider.cfg)
+			if fetchSettings.fetchMaxBytes > 0 {
+				fetchMax = int64(fetchSettings.fetchMaxBytes)
 			}
 		}
 		if fetchMax > 0 && highBytes < 2*fetchMax {
@@ -1027,6 +1123,17 @@ func (r *kafkaConsumerRunner) resumeTopic(fc kafkaConsumerFetchClient) {
 	r.fetchCtrlMu.Unlock()
 }
 
+func (r *kafkaConsumerRunner) computePollLimit(activeQueuedMsgs int64) int {
+	if r.highMsgs <= 0 {
+		return 0
+	}
+	avail := r.highMsgs - activeQueuedMsgs
+	if avail < 1 {
+		avail = 1
+	}
+	return int(avail)
+}
+
 func (r *kafkaConsumerRunner) waitBackpressureAndComputePollLimit(fc kafkaConsumerFetchClient) (int, bool) {
 	var ticker *time.Ticker
 	defer func() {
@@ -1035,6 +1142,7 @@ func (r *kafkaConsumerRunner) waitBackpressureAndComputePollLimit(fc kafkaConsum
 		}
 	}()
 	pausedTopicHere := false
+	waitingMsgs := false
 	defer func() {
 		if pausedTopicHere {
 			r.resumeTopic(fc)
@@ -1106,35 +1214,35 @@ func (r *kafkaConsumerRunner) waitBackpressureAndComputePollLimit(fc kafkaConsum
 			continue
 		}
 
-		overHigh := (r.highMsgs > 0 && activeQueuedMsgs >= r.highMsgs) || (r.highBytes > 0 && totalBytes >= r.highBytes)
-		if !pausedTopicHere {
-			if overHigh {
-				r.pauseTopic(fc)
-				pausedTopicHere = true
-			} else {
-				avail := int64(0)
-				if r.highMsgs > 0 {
-					avail = r.highMsgs - activeQueuedMsgs
-					if avail < 1 {
-						avail = 1
-					}
-				}
-				return int(avail), true
-			}
-		} else {
-			belowLow := (r.highMsgs <= 0 || activeQueuedMsgs <= r.lowMsgs) && (r.highBytes <= 0 || totalBytes <= r.lowBytes)
-			if belowLow {
+		overHighMsgs := r.highMsgs > 0 && activeQueuedMsgs >= r.highMsgs
+		overHighBytes := r.highBytes > 0 && totalBytes >= r.highBytes
+		belowLowMsgs := r.highMsgs <= 0 || activeQueuedMsgs <= r.lowMsgs
+		belowLowBytes := r.highBytes <= 0 || totalBytes <= r.lowBytes
+
+		// 仅超字节硬上限时暂停整个主题 fetch；常规 highMsgs 背压仅停止 PollRecords，
+		// 保留 franz-go 已拉取解压的 bufferedFetches，避免丢缓冲重拉放大。
+		if overHighBytes && !pausedTopicHere {
+			r.pauseTopic(fc)
+			pausedTopicHere = true
+		}
+		if overHighMsgs {
+			waitingMsgs = true
+		}
+
+		if pausedTopicHere {
+			if belowLowBytes && (!waitingMsgs || belowLowMsgs) {
 				r.resumeTopic(fc)
 				pausedTopicHere = false
-				avail := int64(0)
-				if r.highMsgs > 0 {
-					avail = r.highMsgs - activeQueuedMsgs
-					if avail < 1 {
-						avail = 1
-					}
-				}
-				return int(avail), true
+				waitingMsgs = false
+				return r.computePollLimit(activeQueuedMsgs), true
 			}
+		} else if waitingMsgs {
+			if belowLowMsgs {
+				waitingMsgs = false
+				return r.computePollLimit(activeQueuedMsgs), true
+			}
+		} else {
+			return r.computePollLimit(activeQueuedMsgs), true
 		}
 
 		if ticker == nil {
