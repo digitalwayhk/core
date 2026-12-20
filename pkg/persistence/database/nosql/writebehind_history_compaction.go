@@ -18,7 +18,7 @@ import (
 
 const terminalDispositionFormat = "terminal-history-v1:"
 const terminalMetadataGrace = time.Minute
-const compactTerminalBlockSize = 8
+const compactTerminalBlockSize = 32
 
 func (p *PrefixedBadgerDB[T]) terminalHistoryKey(r *WriteBehindFailureRecord[T]) string {
 	return fmt.Sprintf("%sgc:%020d:%020d:%s", p.dispositionPrefix(), r.HistoryAt.UnixMilli(), r.Sequence, r.ID)
@@ -99,6 +99,10 @@ func (p *PrefixedBadgerDB[T]) setTerminalHistoryKey(txn *badger.Txn, key, id str
 
 // terminalDispositionForStorage只瘦身持久副本；提交后的hook仍持有完整原确认快照。
 func (p *PrefixedBadgerDB[T]) terminalDispositionForStorage(txn *badger.Txn, r *WriteBehindFailureRecord[T]) (*WriteBehindFailureRecord[T], error) {
+	return p.terminalDispositionForStorageWithGC(txn, r, true)
+}
+
+func (p *PrefixedBadgerDB[T]) terminalDispositionForStorageWithGC(txn *badger.Txn, r *WriteBehindFailureRecord[T], registerGCKey bool) (*WriteBehindFailureRecord[T], error) {
 	if !dispositionTerminal(r.State) {
 		return r, nil
 	}
@@ -124,7 +128,7 @@ func (p *PrefixedBadgerDB[T]) terminalDispositionForStorage(txn *badger.Txn, r *
 	if !old.TerminalAt.IsZero() && r.TerminalAt.IsZero() {
 		out.TerminalAt = old.TerminalAt
 	}
-	if !old.HistoryAt.IsZero() {
+	if registerGCKey && !old.HistoryAt.IsZero() {
 		oldKey := p.terminalHistoryKey(&WriteBehindFailureRecord[T]{ID: r.ID, Sequence: r.Sequence, HistoryAt: old.HistoryAt})
 		if e := txn.Delete([]byte(oldKey)); e != nil {
 			return nil, e
@@ -137,8 +141,10 @@ func (p *PrefixedBadgerDB[T]) terminalDispositionForStorage(txn *badger.Txn, r *
 		if out.HistoryAt.IsZero() {
 			out.HistoryAt = out.TerminalAt.Add(terminalMetadataGrace)
 		}
-		if e := p.setTerminalHistoryKey(txn, p.terminalHistoryKey(&out), r.ID); e != nil {
-			return nil, e
+		if registerGCKey {
+			if e := p.setTerminalHistoryKey(txn, p.terminalHistoryKey(&out), r.ID); e != nil {
+				return nil, e
+			}
 		}
 		return &out, nil
 	}
@@ -180,8 +186,10 @@ func (p *PrefixedBadgerDB[T]) terminalDispositionForStorage(txn *badger.Txn, r *
 			out.HistoryAt = out.TerminalAt.Add(policy.MaxAge)
 		}
 	}
-	if e := p.setTerminalHistoryKey(txn, p.terminalHistoryKey(&out), r.ID); e != nil {
-		return nil, e
+	if registerGCKey {
+		if e := p.setTerminalHistoryKey(txn, p.terminalHistoryKey(&out), r.ID); e != nil {
+			return nil, e
+		}
 	}
 	return &out, nil
 }
@@ -334,6 +342,11 @@ func (p *PrefixedBadgerDB[T]) deferTerminalHistory(txn *badger.Txn, key string, 
 	return p.setTerminalHistoryKey(txn, p.terminalHistoryKey(r), r.ID)
 }
 
+type compactBatchState struct {
+	batch writeBehindFailureBatch
+	dirty bool
+}
+
 func (p *PrefixedBadgerDB[T]) compactTerminalBlock(ctx context.Context, keys []string) (WriteBehindHistoryCompaction, error) {
 	var out WriteBehindHistoryCompaction
 	base := p.dispositionPrefix()
@@ -422,6 +435,8 @@ func (p *PrefixedBadgerDB[T]) compactTerminalBlock(ctx context.Context, keys []s
 		membersByID, noLiveMembers := prescanPrefix(txn, memberBase, sortedIDs)
 		refsByID, noLiveRefs := prescanPrefix(txn, refBase, sortedIDs)
 		refDirty := false
+		// 批次缓存严格限定于单次事务闭包内；回滚或 ErrTxnTooBig 二分重试时自动丢弃，无跨事务脏态。
+		batchCache := make(map[string]*compactBatchState)
 		for _, key := range keys {
 			out.Scanned++
 			item, e := txn.Get([]byte(key))
@@ -442,46 +457,47 @@ func (p *PrefixedBadgerDB[T]) compactTerminalBlock(ctx context.Context, keys []s
 			if !dispositionTerminal(r.State) || r.Snapshot == nil || r.ID != string(value) || r.HistoryAt.IsZero() || key != p.terminalHistoryKey(&r) {
 				return ErrWriteBehindDisposition
 			}
+			now := time.Now()
 			if _, active := p.disposition.activeIDs.Load(r.ID); active {
-				if e := p.deferTerminalHistory(txn, key, &r, time.Now().Add(time.Second)); e != nil {
+				if e := p.deferTerminalHistory(txn, key, &r, now.Add(time.Second)); e != nil {
 					return e
 				}
 				out.Deferred++
 				continue
 			}
 			policy := p.manager.config.WriteBehindTerminalRetention
-			if time.Now().Before(r.TerminalAt.Add(terminalMetadataGrace)) && r.Snapshot.Item == nil {
+			if now.Before(r.TerminalAt.Add(terminalMetadataGrace)) && r.Snapshot.Item == nil {
 				if e := p.deferTerminalHistory(txn, key, &r, r.TerminalAt.Add(terminalMetadataGrace)); e != nil {
 					return e
 				}
 				out.Deferred++
 				continue
 			}
-			if r.AuditBytes > 0 && policy != nil && time.Now().Before(r.TerminalAt.Add(policy.MaxAge)) {
+			if r.AuditBytes > 0 && policy != nil && now.Before(r.TerminalAt.Add(policy.MaxAge)) {
 				if e := p.deferTerminalHistory(txn, key, &r, r.TerminalAt.Add(policy.MaxAge)); e != nil {
 					return e
 				}
 				out.Deferred++
 				continue
 			}
-			stored, e := p.terminalDispositionForStorage(txn, &r)
-			if e != nil {
-				return e
-			}
-			if r.Snapshot.Item != nil && stored.Snapshot.Item == nil {
-				out.Stripped++
-			}
-			if e := dispositionWrite(txn, base+"r:"+r.ID, stored); e != nil {
-				return e
-			}
-			if stored.AuditBytes > 0 || time.Now().Before(stored.TerminalAt.Add(terminalMetadataGrace)) {
-				if e := p.deferTerminalHistory(txn, key, stored, time.Now().Add(time.Second)); e != nil {
+			// 已瘦身且过宽限期、可直接进入依赖清理与删除的记录跳过冗余写，避免触发 gcResumeKey 回退。
+			if r.Snapshot.Item != nil || r.AuditBytes > 0 || r.TerminalAt.IsZero() || now.Before(r.TerminalAt.Add(terminalMetadataGrace)) {
+				stored, e := p.terminalDispositionForStorageWithGC(txn, &r, false)
+				if e != nil {
 					return e
 				}
-				out.Deferred++
-				continue
+				if r.Snapshot.Item != nil && stored.Snapshot.Item == nil {
+					out.Stripped++
+				}
+				if stored.AuditBytes > 0 || now.Before(stored.TerminalAt.Add(terminalMetadataGrace)) {
+					if e := p.deferTerminalHistory(txn, key, stored, now.Add(time.Second)); e != nil {
+						return e
+					}
+					out.Deferred++
+					continue
+				}
+				r = *stored
 			}
-			r = *stored
 			// 一个原版本可以参与多次有界尝试，必须保留所有仍被失败批次引用的状态。
 			memberPrefix := memberBase + r.ID + ":"
 			var members []string
@@ -496,30 +512,40 @@ func (p *PrefixedBadgerDB[T]) compactTerminalBlock(ctx context.Context, keys []s
 			ready := true
 			for _, member := range members {
 				id := member[len(memberPrefix):]
-				done, e := p.retireDispositionBatch(txn, id)
+				if id == "" {
+					return ErrWriteBehindDisposition
+				}
+				st, ok := batchCache[id]
+				if !ok {
+					if p.disposition.historyBatchIOObserver != nil {
+						p.disposition.historyBatchIOObserver("read", id)
+					}
+					var batch writeBehindFailureBatch
+					if e := dispositionRead(txn, base+"b:"+id, &batch); e != nil {
+						return e
+					}
+					if batch.ID != id {
+						return ErrWriteBehindDisposition
+					}
+					st = &compactBatchState{batch: batch}
+					batchCache[id] = st
+				}
+				done, changed, e := p.retireDispositionBatchState(txn, &st.batch)
 				if e != nil {
 					return e
+				}
+				if changed {
+					st.dirty = true
 				}
 				if !done {
 					ready = false
 					continue
 				}
-				var batch writeBehindFailureBatch
-				if e := dispositionRead(txn, base+"b:"+id, &batch); e != nil {
-					return e
-				}
-				if batch.Remaining <= 0 {
+				if st.batch.Remaining <= 0 {
 					return ErrWriteBehindDisposition
 				}
-				batch.Remaining--
-				if batch.Remaining == 0 {
-					e = txn.Delete([]byte(base + "b:" + id))
-				} else {
-					e = dispositionWrite(txn, base+"b:"+id, &batch)
-				}
-				if e != nil {
-					return e
-				}
+				st.batch.Remaining--
+				st.dirty = true
 				if e := txn.Delete([]byte(member)); e != nil {
 					return e
 				}
@@ -603,6 +629,33 @@ func (p *PrefixedBadgerDB[T]) compactTerminalBlock(ctx context.Context, keys []s
 			}
 			out.Removed++
 		}
+		if len(batchCache) > 0 {
+			dirtyIDs := make([]string, 0, len(batchCache))
+			for id, st := range batchCache {
+				if st.dirty {
+					dirtyIDs = append(dirtyIDs, id)
+				}
+			}
+			slices.Sort(dirtyIDs)
+			for _, id := range dirtyIDs {
+				st := batchCache[id]
+				var err error
+				if st.batch.Retired && st.batch.Remaining == 0 {
+					if p.disposition.historyBatchIOObserver != nil {
+						p.disposition.historyBatchIOObserver("delete", id)
+					}
+					err = txn.Delete([]byte(base + "b:" + id))
+				} else {
+					if p.disposition.historyBatchIOObserver != nil {
+						p.disposition.historyBatchIOObserver("write", id)
+					}
+					err = dispositionWrite(txn, base+"b:"+id, &st.batch)
+				}
+				if err != nil {
+					return err
+				}
+			}
+		}
 		if observer := p.disposition.historyCommitObserver; observer != nil {
 			return observer(txn)
 		}
@@ -631,36 +684,57 @@ func (p *PrefixedBadgerDB[T]) retireDispositionBatch(txn *badger.Txn, id string)
 	}
 	base := p.dispositionPrefix()
 	var batch writeBehindFailureBatch
+	if p.disposition.historyBatchIOObserver != nil {
+		p.disposition.historyBatchIOObserver("read", id)
+	}
 	if e := dispositionRead(txn, base+"b:"+id, &batch); e != nil {
 		return false, e
 	}
 	if batch.ID != id {
 		return false, ErrWriteBehindDisposition
 	}
+	done, changed, e := p.retireDispositionBatchState(txn, &batch)
+	if e != nil {
+		return false, e
+	}
+	if changed {
+		if p.disposition.historyBatchIOObserver != nil {
+			p.disposition.historyBatchIOObserver("write", id)
+		}
+		if e := dispositionWrite(txn, base+"b:"+id, &batch); e != nil {
+			return false, e
+		}
+	}
+	return done, nil
+}
+
+func (p *PrefixedBadgerDB[T]) retireDispositionBatchState(txn *badger.Txn, batch *writeBehindFailureBatch) (bool, bool, error) {
 	if batch.Retired {
 		if batch.Remaining <= 0 || len(batch.Selected) != 0 {
-			return false, ErrWriteBehindDisposition
+			return false, false, ErrWriteBehindDisposition
 		}
-		return true, nil
+		return true, false, nil
 	}
 	if batch.RetireCursor < 0 || batch.RetireCursor > len(batch.Selected) {
-		return false, ErrWriteBehindDisposition
+		return false, false, ErrWriteBehindDisposition
 	}
+	base := p.dispositionPrefix()
 	end := batch.RetireCursor + 128
 	if end > len(batch.Selected) {
 		end = len(batch.Selected)
 	}
 	for _, ref := range batch.Selected[batch.RetireCursor:end] {
 		if _, active := p.disposition.activeIDs.Load(ref.ID); active {
-			return false, nil
+			return false, false, nil
 		}
 		var r WriteBehindFailureRecord[T]
 		if e := dispositionRead(txn, base+"r:"+ref.ID, &r); e != nil {
-			return false, e
+			return false, false, e
 		}
 		if !dispositionTerminal(r.State) {
+			changed := batch.RetireCursor != 0
 			batch.RetireCursor = 0
-			return false, dispositionWrite(txn, base+"b:"+id, &batch)
+			return false, changed, nil
 		}
 	}
 	batch.RetireCursor = end
@@ -669,7 +743,7 @@ func (p *PrefixedBadgerDB[T]) retireDispositionBatch(txn *badger.Txn, id string)
 		batch.Remaining = len(batch.Selected)
 		batch.Selected = nil
 	}
-	return batch.Retired, dispositionWrite(txn, base+"b:"+id, &batch)
+	return batch.Retired, true, nil
 }
 
 // initializeTerminalBatches为旧卷每次尝试建立成员引用，完成前不允许历史删除；检查点可恢复。

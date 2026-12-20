@@ -389,8 +389,6 @@ func checkConnectionHealthWithContext(ctx context.Context) {
 	}
 }
 
-var lastMemStats runtime.MemStats
-
 // 新增：清理过期表缓存
 func cleanExpiredTableCache() {
 	count := 0
@@ -488,57 +486,10 @@ func checkConnectionHealth() {
 		logx.Alert("连接健康检查整体超时")
 	}
 }
-func performSmartGC() {
-	//  使用超时防止阻塞
-	done := make(chan struct{}, 1)
-	go func() {
-		defer func() {
-			if err := recover(); err != nil {
-				logx.Errorf("智能GC执行时panic: %v", err)
-			}
-			done <- struct{}{}
-		}()
-
-		var current runtime.MemStats
-		runtime.ReadMemStats(&current)
-
-		goroutineCount := runtime.NumGoroutine()
-		shouldGC := false
-
-		if lastMemStats.Alloc > 0 {
-			growthRate := float64(current.Alloc) / float64(lastMemStats.Alloc)
-			if growthRate > 1.3 || current.Alloc > 150*1024*1024 {
-				shouldGC = true
-			}
-		}
-
-		if goroutineCount > 1000 {
-			shouldGC = true
-		}
-
-		if shouldGC {
-			logx.Infof("执行智能GC - 内存增长率: %.2f, 当前内存: %dMB, Goroutines: %d",
-				float64(current.Alloc)/float64(lastMemStats.Alloc),
-				current.Alloc/1024/1024,
-				goroutineCount)
-			runtime.GC()
-		}
-
-		lastMemStats = current
-	}()
-
-	//  如果GC执行超时，直接返回
-	select {
-	case <-done:
-		// GC完成
-	case <-time.After(10 * time.Second):
-		logx.Alert("智能GC执行超时")
-	}
-}
+// GC 回收交由 Go 运行时与 GOMEMLIMIT/GOGC 自主调度，后台清理不再触发同步强制 STW runtime.GC()。
+func performSmartGC() {}
 
 func logCleanupStats() {
-	// GC 前后分别采样，只有 GC 后仍占用的内存才是真正的内存压力
-	runtime.GC()
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
 
@@ -554,22 +505,21 @@ func logCleanupStats() {
 
 	goroutineCount := runtime.NumGoroutine()
 
-	// HeapInuse: GC 后仍在使用的堆内存（排除待回收对象）
+	// HeapInuse: 当前堆 span 占用内存
 	// HeapSys:   OS 为堆分配的总虚拟内存
-	// Sys:       进程向 OS 申请的总运行时内存（最接近 RSS）
+	// Sys:       进程向 OS 申请的总运行时内存
 	heapMB := m.HeapInuse / 1024 / 1024
 	sysMB := m.Sys / 1024 / 1024
 
-	logx.Infof(" 系统统计 - 堆内存(GC后): %dMB, 进程内存(Sys): %dMB, Goroutines: %d, 表缓存: %d, DB连接: %d",
+	logx.Infof(" 系统统计 - 堆内存: %dMB, 进程内存(Sys): %dMB, Goroutines: %d, 表缓存: %d, DB连接: %d",
 		heapMB, sysMB, goroutineCount, tableCount, connCount)
 
 	if goroutineCount > 10000 {
 		logx.Errorf("  Goroutine数量过多: %d", goroutineCount)
 	}
-	// 用 HeapInuse （GC后实际占用）判断内存压力，阈值 800MB
-	// （原来用 Alloc 含待回收对象，500MB 阈值导致大量误报）
+	// 用 HeapInuse 判断堆内存压力，阈值 800MB，避免触发同步强制 GC。
 	if heapMB > 800 {
-		logx.Errorf("  堆内存过高(GC后仍): HeapInuse=%dMB, Sys=%dMB, NumGC=%d, NextGC=%dMB",
+		logx.Errorf("  堆内存过高: HeapInuse=%dMB, Sys=%dMB, NumGC=%d, NextGC=%dMB",
 			heapMB, sysMB, m.NumGC, m.NextGC/1024/1024)
 	}
 	if connCount > 50 {

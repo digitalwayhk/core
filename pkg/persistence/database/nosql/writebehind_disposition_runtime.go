@@ -19,24 +19,36 @@ const (
 	dispositionHistoryIdleInterval      = time.Second
 	dispositionHistoryActiveInterval    = 25 * time.Millisecond
 	dispositionHistoryFullCheckInterval = time.Minute
-	dispositionHistorySyncPageMin       = 32
-	dispositionHistorySyncPageMax       = 128
-	dispositionHistoryIdlePageLimit     = 64
+	dispositionHistorySyncPageMin       = 64
+	dispositionHistorySyncPageMax       = 256
+	dispositionHistoryIdlePageLimit     = 128
 )
 
 func dispositionHistoryPageLimit(scanLimit, activeWork int) int {
 	limit := dispositionHistoryIdlePageLimit
 	if activeWork > 0 {
 		limit = dispositionHistorySyncPageMin
-		if scaled := activeWork * 2; scaled > limit {
+		if scaled := activeWork * 4; scaled > limit {
 			limit = scaled
 		}
 		if limit > dispositionHistorySyncPageMax {
 			limit = dispositionHistorySyncPageMax
 		}
 	}
-	if scanLimit > 0 && scanLimit < limit {
-		limit = scanLimit
+	if scanLimit > 0 {
+		capLimit := scanLimit
+		if scanLimit >= dispositionHistorySyncPageMin {
+			capLimit = scanLimit * 2
+			if capLimit < dispositionHistorySyncPageMax {
+				capLimit = dispositionHistorySyncPageMax
+			}
+			if capLimit > 256 {
+				capLimit = 256
+			}
+		}
+		if capLimit < limit {
+			limit = capLimit
+		}
 	}
 	if limit < 1 {
 		return 1
@@ -68,6 +80,8 @@ type writeBehindDispositionRuntime[T types.IModel] struct {
 	snapshotCopy         dispositionValueCopy
 	// historyCommitObserver仅包内故障验收在事务提交前返回错误，不改变生产默认行为。
 	historyCommitObserver func(*badger.Txn) error
+	// historyBatchIOObserver仅包内测试计数单块对 b:id 的读/写/删次数；生产 nil 无开销。
+	historyBatchIOObserver func(op, batchID string)
 	// selectionObserver仅在准备期绑定，观察实际NewIterator/Seek；nil时不采集时钟。
 	// target_cached只计命中，两个零耗时表示没有创建/Seek，不表示已计量版本点读耗时。
 	selectionObserver      func(string, badger.IteratorOptions, time.Duration, time.Duration)

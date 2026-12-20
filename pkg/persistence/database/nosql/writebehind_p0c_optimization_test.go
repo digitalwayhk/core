@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -150,7 +151,7 @@ func TestC2_ConfirmationAndCompactionAntiConvoyBlock8AndTooBigSplitAndCursorNoRe
 
 		require.Equal(t, 8, store.db.localConfirmationLimit, "facade 确认量子须保持 8 项反护航")
 		require.Equal(t, 32, dispositionConfirmationMaxItems, "非 facade 路径确认上限须保持 32 项")
-		require.Equal(t, 8, compactTerminalBlockSize, "终态历史回收量子须保持 8 项反护航")
+		require.Equal(t, 32, compactTerminalBlockSize, "终态历史回收量子须提升至 32 项")
 
 		records := make([]*cleanupTestRecord, 128)
 		for i := range records {
@@ -190,15 +191,16 @@ func TestC2_ConfirmationAndCompactionAntiConvoyBlock8AndTooBigSplitAndCursorNoRe
 		res, err := store.CompactWriteBehindHistory(ctx, 128)
 		require.NoError(t, err)
 		require.Equal(t, 128, res.Removed)
-		require.Equal(t, uint64(16), store.db.manager.db.MaxVersion()-beforeVer, "128 条过期终态应按 8 项小块 16 事务回收")
+		require.Equal(t, uint64(4), store.db.manager.db.MaxVersion()-beforeVer, "128 条过期终态应按 32 项块 4 事务回收")
 
-		// 构造真实 Badger ErrTxnTooBig（MemTableSize=1MiB），验证 8 项块二分隔离后仍完整回收。
+		// 构造真实 Badger ErrTxnTooBig（MemTableSize=1MiB），验证 32 项块通过后继重写触发二分隔离后仍完整回收。
 		bigBase := t.TempDir()
 		cfg := DefaultProductionConfig(bigBase)
 		cfg.AutoSync = false
 		cfg.EnableLogger = false
 		cfg.MemTableSize = 1 << 20
-		cfg.SyncBatchSize = 8
+		cfg.SyncBatchSize = 32
+		const bigCount = 32
 		cfg.WriteBehindFailure = &WriteBehindFailurePolicy{
 			StoreID:            "c2-toobig",
 			MaxAttempts:        3,
@@ -206,8 +208,13 @@ func TestC2_ConfirmationAndCompactionAntiConvoyBlock8AndTooBigSplitAndCursorNoRe
 			MaxRetryInterval:   10 * time.Millisecond,
 			HandlerMaxAttempts: 2,
 			HandlerTimeout:     time.Second,
-			HandlerWorkers:     1,
+			HandlerWorkers:     bigCount,
 			ScanLimit:          64,
+		}
+		bigTarget := &cleanupTestTarget{
+			sync: func(_ context.Context, _ []*SyncQueueItem[cleanupTestRecord]) (*WriteBehindResult, error) {
+				return nil, errors.New("simulated pause for successor ref")
+			},
 		}
 		bigStore, _, err := NewReliableWriteStore[cleanupTestRecord](
 			ServiceIdentity{ServiceName: "c2-toobig", DataCenterID: 1, MachineID: 1},
@@ -218,31 +225,59 @@ func TestC2_ConfirmationAndCompactionAntiConvoyBlock8AndTooBigSplitAndCursorNoRe
 			_ = bigStore.Close(ctx)
 			_ = CloseSharedManager(bigBase)
 		})
-		require.NoError(t, bigStore.UseWriteBehindWithFailureHandler(&cleanupTestTarget{}, &cleanupTestTarget{}))
+		require.NoError(t, bigStore.UseWriteBehindWithFailureHandler(bigTarget, bigTarget))
 
-		const bigCount = 16
-		bigRecs := make([]*cleanupTestRecord, bigCount)
-		longGroup := strings.Repeat("g", 900)
-		for i := range bigRecs {
-			r := newCleanupTestRecord(t, fmt.Sprintf("c2-big-%03d", i), 1, false, &cleanupTestProbe{})
-			r.Group = fmt.Sprintf("%s-%03d", longGroup, i)
-			bigRecs[i] = r
+		bigRecsV1 := make([]*cleanupTestRecord, bigCount)
+		for i := range bigRecsV1 {
+			bigRecsV1[i] = newCleanupTestRecord(t, fmt.Sprintf("c2-big-%03d", i), 1, false, &cleanupTestProbe{})
 		}
-		_, err = bigStore.SaveBatch(ctx, bigRecs)
+		_, err = bigStore.SaveBatch(ctx, bigRecsV1)
 		require.NoError(t, err)
-		_, err = bigStore.ForceSyncAll(ctx)
+		_, err = bigStore.ForceSyncBatch(ctx, bigCount)
+		require.ErrorContains(t, err, "simulated pause for successor ref")
+		require.Eventually(t, func() bool {
+			m, e := bigStore.WriteBehindDispositionMetrics()
+			return e == nil && m.Paused == bigCount
+		}, 5*time.Second, 5*time.Millisecond)
+
+		// 写入同 key rev=2，真实建立 r2.PreviousID == r1.ID 与 ref:r1.ID:r2.ID。
+		bigRecsV2 := make([]*cleanupTestRecord, bigCount)
+		for i := range bigRecsV2 {
+			bigRecsV2[i] = newCleanupTestRecord(t, fmt.Sprintf("c2-big-%03d", i), 2, false, &cleanupTestProbe{})
+		}
+		_, err = bigStore.SaveBatch(ctx, bigRecsV2)
 		require.NoError(t, err)
 
-		// 注入较长 ErrorMessage（~32KB/条）并过期终态，使 8 项单事务（~264KB）必超 1MiB MemTable 的 MaxBatchSize（~157KB）。
-		longMsg := strings.Repeat("e", 32000)
-		recs, _, err := bigStore.ListWriteBehindFailures("", 100)
+		allRecs, _, err := bigStore.ListWriteBehindFailures("", 100)
 		require.NoError(t, err)
-		require.Len(t, recs, bigCount)
-		for _, r := range recs {
+		require.Len(t, allRecs, bigCount*2)
+
+		var rev1IDs []string
+		for _, r := range allRecs {
+			if r.State == WriteBehindPaused {
+				d := cleanupTestDecision(r, WriteBehindConfirm)
+				d.Outcome = WriteBehindCommitted
+				require.NoError(t, bigStore.ApplyWriteBehindDecision(ctx, d))
+				rev1IDs = append(rev1IDs, r.ID)
+			}
+		}
+		require.Len(t, rev1IDs, bigCount)
+
+		// 给 rev=2 注入 ~32KB ErrorMessage，并过期 rev=1 终态；单块 32 项重写 32 条后继 rev=2（~1MB）必超 1MiB MemTable 的 MaxBatchSize（~157KB）。
+		longMsg := strings.Repeat("e", 32000)
+		allRecs, _, err = bigStore.ListWriteBehindFailures("", 100)
+		require.NoError(t, err)
+		for _, r := range allRecs {
+			if r.PreviousID != "" {
+				r.ErrorMessage = longMsg
+				require.NoError(t, bigStore.db.updateWriteBehindTransaction(func(txn *badger.Txn) error {
+					return dispositionWrite(txn, bigStore.db.dispositionPrefix()+"r:"+r.ID, &r)
+				}))
+				continue
+			}
 			prevKey := bigStore.db.terminalHistoryKey(&r)
 			r.TerminalAt = time.Unix(1, 0).UTC()
 			r.HistoryAt = r.TerminalAt.Add(terminalMetadataGrace)
-			r.ErrorMessage = longMsg
 			require.NoError(t, bigStore.db.updateWriteBehindTransaction(func(txn *badger.Txn) error {
 				if e := txn.Delete([]byte(prevKey)); e != nil {
 					return e
@@ -263,7 +298,10 @@ func TestC2_ConfirmationAndCompactionAntiConvoyBlock8AndTooBigSplitAndCursorNoRe
 		require.Greater(t, afterTooBig, beforeTooBig, "必须真实触发 ErrTxnTooBig 并通过二分隔离完成回收")
 		left, _, err := bigStore.ListWriteBehindFailures("", 100)
 		require.NoError(t, err)
-		require.Empty(t, left)
+		require.Len(t, left, bigCount)
+		for _, r := range left {
+			require.Empty(t, r.PreviousID, "后继 rev=2 的 PreviousID 应被原子断开")
+		}
 	})
 
 	t.Run("CompactionCursorSkipsDeletedTombstonesAndHandlesEarlierWrite", func(t *testing.T) {
@@ -695,12 +733,14 @@ func TestC2_SyncWithDispositionAntiStarvationHistoryCompaction(t *testing.T) {
 		activeWork int
 		want       int
 	}{
-		{128, 1, 32},
-		{128, 16, 32},
-		{128, 32, 64},
-		{128, 52, 104},
-		{128, 128, 128},
-		{128, 0, 64},
+		{128, 1, 64},
+		{128, 16, 64},
+		{128, 32, 128},
+		{128, 52, 208},
+		{128, 64, 256},
+		{128, 128, 256},
+		{128, 0, 128},
+		{64, 64, 256},
 		{16, 64, 16},
 	} {
 		require.Equal(t, tc.want, dispositionHistoryPageLimit(tc.scanLimit, tc.activeWork), "scanLimit=%d activeWork=%d", tc.scanLimit, tc.activeWork)
@@ -857,9 +897,9 @@ func TestC2_SyncWithDispositionAntiStarvationHistoryCompaction(t *testing.T) {
 		mu.Unlock()
 		require.GreaterOrEqual(t, len(rounds), 13, "104 条新记录按 batch=8 应至少触发 13 轮同步，实际=%v", rounds)
 		require.Equal(t, 384, rounds[0], "第 1 轮前应有 384 条过期终态")
-		require.Equal(t, 352, rounds[1], "第 2 轮前应已推进 32 条，证明未受 200ms 节流阻塞")
-		require.Equal(t, 320, rounds[2], "第 3 轮前应再推进 32 条，证明连续有界推进")
-		require.Equal(t, 0, rounds[12], "第 13 轮前 12×32=384 条应已全部回收完成")
+		require.Equal(t, 320, rounds[1], "第 2 轮前应已推进 64 条（activeWork=8 夹在 min=64），证明未受节流阻塞")
+		require.Equal(t, 256, rounds[2], "第 3 轮前应再推进 64 条，证明连续有界推进")
+		require.Equal(t, 0, rounds[6], "第 7 轮前 6×64=384 条应已全部回收完成")
 		require.Equal(t, 8, reopened.Metrics().Sync.ConfirmationLocal.MaxItems, "确认事务单块不得超过 8 项")
 	})
 
@@ -1027,5 +1067,472 @@ func BenchmarkCommitDispositionResults_64SyncAfterDelete(b *testing.B) {
 		if e != nil || confirmed != 64 {
 			b.Fatalf("confirmed=%d err=%v", confirmed, e)
 		}
+	}
+}
+
+func collectSortedGCKeys(t *testing.T, db *PrefixedBadgerDB[cleanupTestRecord]) []string {
+	t.Helper()
+	var keys []string
+	prefix := []byte(db.dispositionPrefix() + "gc:")
+	require.NoError(t, db.manager.db.View(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		opts.PrefetchValues = false
+		opts.Prefix = prefix
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+			keys = append(keys, string(it.Item().Key()))
+		}
+		return nil
+	}))
+	return keys
+}
+
+func TestWave8H_CompactionDeletedRecordDoesNotRollbackGCResumeKey(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("SlimmedTerminalDeleteAdvancesCursorWithoutRollback", func(t *testing.T) {
+		store := openCleanupTestStore(t, t.TempDir(), false, true, &cleanupTestTarget{})
+		store.db.manager.config.SyncBatchSize = 128
+		store.db.disposition.policy.ScanLimit = 128
+
+		for batch := range 2 {
+			records := make([]*cleanupTestRecord, 128)
+			for i := range records {
+				records[i] = newCleanupTestRecord(t, fmt.Sprintf("w8h-cur-%d-%03d", batch, i), 1, false, &cleanupTestProbe{})
+			}
+			_, err := store.SaveBatch(ctx, records)
+			require.NoError(t, err)
+		}
+		_, err := store.ForceSyncAll(ctx)
+		require.NoError(t, err)
+		expireTerminalTestRecords(t, store)
+
+		recs, _, err := store.ListWriteBehindFailures("", 500)
+		require.NoError(t, err)
+		require.Len(t, recs, 256)
+		for _, r := range recs {
+			require.Nil(t, r.Snapshot.Item)
+			require.Zero(t, r.AuditBytes)
+		}
+
+		gcKeys := collectSortedGCKeys(t, store.db)
+		require.Len(t, gcKeys, 256)
+
+		r1, err := store.CompactWriteBehindHistory(ctx, 128)
+		require.NoError(t, err)
+		require.Equal(t, 128, r1.Removed)
+		store.db.disposition.gcCursorMu.Lock()
+		resume1 := store.db.disposition.gcResumeKey
+		store.db.disposition.gcCursorMu.Unlock()
+		require.Equal(t, gcKeys[127]+"\x00", resume1, "删除已瘦身终态记录不得将 gcResumeKey 回退到 gcKeys[0]")
+
+		r2, err := store.CompactWriteBehindHistory(ctx, 128)
+		require.NoError(t, err)
+		require.Equal(t, 128, r2.Removed)
+		store.db.disposition.gcCursorMu.Lock()
+		resume2 := store.db.disposition.gcResumeKey
+		store.db.disposition.gcCursorMu.Unlock()
+		require.Equal(t, gcKeys[255]+"\x00", resume2, "第 2 页应严格推进游标")
+		require.Greater(t, resume2, resume1)
+
+		require.NoError(t, store.db.manager.db.View(func(txn *badger.Txn) error {
+			for _, suffix := range []string{"gc:", "r:", "b:", "member:", "key:"} {
+				opts := badger.DefaultIteratorOptions
+				opts.PrefetchValues = false
+				opts.Prefix = []byte(store.db.dispositionPrefix() + suffix)
+				it := txn.NewIterator(opts)
+				it.Seek(opts.Prefix)
+				valid := it.ValidForPrefix(opts.Prefix)
+				it.Close()
+				require.False(t, valid, "最终不应残留 %s", suffix)
+			}
+			return nil
+		}))
+	})
+
+	t.Run("AuditStripAndDeleteInSamePassDoesNotRollbackCursor", func(t *testing.T) {
+		base := t.TempDir()
+		cfg := DefaultProductionConfig(base)
+		cfg.AutoSync = false
+		cfg.EnableLogger = false
+		cfg.SyncBatchSize = 64
+		cfg.WriteBehindFailure = failureTestPolicy()
+		cfg.WriteBehindFailure.ScanLimit = 128
+		cfg.WriteBehindTerminalRetention = &WriteBehindTerminalRetention{MaxAge: time.Hour, MaxRecords: 100, MaxBytes: 1 << 20}
+		store, _, err := NewReliableWriteStore[cleanupTestRecord](
+			ServiceIdentity{ServiceName: "w8h-audit-strip", DataCenterID: 1, MachineID: 1},
+			ReliableWriteStoreConfig{BasePath: base, Badger: cfg, CloseTimeout: time.Second},
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = store.Close(ctx)
+			_ = CloseSharedManager(store.config.BasePath)
+		})
+		require.NoError(t, store.UseWriteBehindWithFailureHandler(&cleanupTestTarget{}, &cleanupTestTarget{}))
+
+		records := make([]*cleanupTestRecord, 64)
+		for i := range records {
+			records[i] = newCleanupTestRecord(t, fmt.Sprintf("w8h-aud-%03d", i), 1, false, &cleanupTestProbe{})
+		}
+		_, err = store.SaveBatch(ctx, records)
+		require.NoError(t, err)
+		_, err = store.ForceSyncAll(ctx)
+		require.NoError(t, err)
+
+		recs, _, err := store.ListWriteBehindFailures("", 100)
+		require.NoError(t, err)
+		require.Len(t, recs, 64)
+		for _, r := range recs {
+			require.Greater(t, r.AuditBytes, int64(0))
+			require.NotNil(t, r.Snapshot.Item)
+		}
+		expireTerminalTestRecords(t, store)
+
+		gcKeys := collectSortedGCKeys(t, store.db)
+		require.Len(t, gcKeys, 64)
+
+		r1, err := store.CompactWriteBehindHistory(ctx, 32)
+		require.NoError(t, err)
+		require.Equal(t, 32, r1.Stripped)
+		require.Equal(t, 32, r1.Removed)
+		store.db.disposition.gcCursorMu.Lock()
+		resume1 := store.db.disposition.gcResumeKey
+		store.db.disposition.gcCursorMu.Unlock()
+		require.Equal(t, gcKeys[31]+"\x00", resume1, "剥离审计载荷并同轮删除不得回退 gcResumeKey")
+
+		r2, err := store.CompactWriteBehindHistory(ctx, 32)
+		require.NoError(t, err)
+		require.Equal(t, 32, r2.Stripped)
+		require.Equal(t, 32, r2.Removed)
+		store.db.disposition.gcCursorMu.Lock()
+		resume2 := store.db.disposition.gcResumeKey
+		store.db.disposition.gcCursorMu.Unlock()
+		require.Equal(t, gcKeys[63]+"\x00", resume2)
+		require.Greater(t, resume2, resume1)
+
+		require.NoError(t, store.db.manager.db.View(func(txn *badger.Txn) error {
+			var usage [2]int64
+			e := dispositionRead(txn, store.db.dispositionPrefix()+"audit-budget", &usage)
+			require.NoError(t, e)
+			require.Equal(t, [2]int64{0, 0}, usage)
+			for _, suffix := range []string{"gc:", "r:", "b:", "member:", "key:"} {
+				opts := badger.DefaultIteratorOptions
+				opts.PrefetchValues = false
+				opts.Prefix = []byte(store.db.dispositionPrefix() + suffix)
+				it := txn.NewIterator(opts)
+				it.Seek(opts.Prefix)
+				valid := it.ValidForPrefix(opts.Prefix)
+				it.Close()
+				require.False(t, valid, "最终不应残留 %s", suffix)
+			}
+			return nil
+		}))
+	})
+
+	t.Run("SafetyInvariantsStillDefer", func(t *testing.T) {
+		base := t.TempDir()
+		cfg := DefaultProductionConfig(base)
+		cfg.AutoSync = false
+		cfg.EnableLogger = false
+		cfg.SyncBatchSize = 16
+		cfg.WriteBehindFailure = failureTestPolicy()
+		cfg.WriteBehindFailure.ScanLimit = 128
+		cfg.WriteBehindTerminalRetention = &WriteBehindTerminalRetention{MaxAge: time.Hour, MaxRecords: 10, MaxBytes: 1 << 20}
+		store, _, err := NewReliableWriteStore[cleanupTestRecord](
+			ServiceIdentity{ServiceName: "w8h-safety", DataCenterID: 1, MachineID: 1},
+			ReliableWriteStoreConfig{BasePath: base, Badger: cfg, CloseTimeout: time.Second},
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = store.Close(ctx)
+			_ = CloseSharedManager(store.config.BasePath)
+		})
+		require.NoError(t, store.UseWriteBehindWithFailureHandler(&cleanupTestTarget{}, &cleanupTestTarget{}))
+
+		for _, k := range []string{"active", "grace", "audit"} {
+			require.NoError(t, store.Save(ctx, newCleanupTestRecord(t, k, 1, false, &cleanupTestProbe{})))
+		}
+		_, err = store.ForceSyncAll(ctx)
+		require.NoError(t, err)
+
+		activeRec := currentCleanupRecord(t, store, "active")
+		graceRec := currentCleanupRecord(t, store, "grace")
+		auditRec := currentCleanupRecord(t, store, "audit")
+
+		// 将三条记录的 gc: 到期时间均推到过去以便扫描到，但保持各自的保护条件。
+		pastDue := time.Unix(1, 0).UTC()
+		forceDue := func(r WriteBehindFailureRecord[cleanupTestRecord], termAt time.Time, clearAudit bool) {
+			oldKey := store.db.terminalHistoryKey(&r)
+			r.TerminalAt = termAt
+			r.HistoryAt = pastDue
+			if clearAudit {
+				r.AuditBytes = 0
+				r.Snapshot.Item = nil
+			}
+			require.NoError(t, store.db.updateWriteBehindTransaction(func(txn *badger.Txn) error {
+				if e := txn.Delete([]byte(oldKey)); e != nil {
+					return e
+				}
+				if e := dispositionWrite(txn, store.db.dispositionPrefix()+"r:"+r.ID, &r); e != nil {
+					return e
+				}
+				return txn.Set([]byte(store.db.terminalHistoryKey(&r)), []byte(r.ID))
+			}))
+		}
+		forceDue(activeRec, time.Unix(1, 0).UTC(), true)
+		forceDue(graceRec, time.Now().UTC(), true)
+		forceDue(auditRec, time.Now().UTC(), false)
+
+		store.db.disposition.activeIDs.Store(activeRec.ID, true)
+		defer store.db.disposition.activeIDs.Delete(activeRec.ID)
+
+		res, err := store.CompactWriteBehindHistory(ctx, 16)
+		require.NoError(t, err)
+		require.Equal(t, 3, res.Deferred)
+		require.Zero(t, res.Removed)
+
+		for _, id := range []string{activeRec.ID, graceRec.ID, auditRec.ID} {
+			require.NoError(t, store.db.manager.db.View(func(txn *badger.Txn) error {
+				_, e := txn.Get([]byte(store.db.dispositionPrefix() + "r:" + id))
+				return e
+			}))
+		}
+	})
+}
+
+func TestWave8H_BatchRetireCacheSingleReadWritePerBlock(t *testing.T) {
+	ctx := context.Background()
+
+	attachCounter := func(db *PrefixedBadgerDB[cleanupTestRecord]) (reads, writes, deletes map[string]int, mu *sync.Mutex) {
+		reads = make(map[string]int)
+		writes = make(map[string]int)
+		deletes = make(map[string]int)
+		mu = &sync.Mutex{}
+		db.disposition.historyBatchIOObserver = func(op, batchID string) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch op {
+			case "read":
+				reads[batchID]++
+			case "write":
+				writes[batchID]++
+			case "delete":
+				deletes[batchID]++
+			}
+		}
+		return reads, writes, deletes, mu
+	}
+
+	seedSingleBatch := func(t *testing.T, count int) (*ReliableWriteStore[cleanupTestRecord], string) {
+		t.Helper()
+		store := openCleanupTestStore(t, t.TempDir(), false, true, &cleanupTestTarget{})
+		store.db.manager.config.SyncBatchSize = count
+		store.db.disposition.policy.ScanLimit = 128
+
+		records := make([]*cleanupTestRecord, count)
+		for i := range records {
+			records[i] = newCleanupTestRecord(t, fmt.Sprintf("w8h-b-%03d", i), 1, false, &cleanupTestProbe{})
+		}
+		_, err := store.SaveBatch(ctx, records)
+		require.NoError(t, err)
+		res, err := store.ForceSyncBatch(ctx, count)
+		require.NoError(t, err)
+		require.Equal(t, count, res.Confirmed)
+		expireTerminalTestRecords(t, store)
+
+		recs, _, err := store.ListWriteBehindFailures("", 200)
+		require.NoError(t, err)
+		require.Len(t, recs, count)
+		batchID := recs[0].BatchID
+		require.NotEmpty(t, batchID)
+		for _, r := range recs {
+			require.Equal(t, batchID, r.BatchID)
+		}
+		return store, batchID
+	}
+
+	t.Run("SingleBlock32MembersFullRetire", func(t *testing.T) {
+		store, batchID := seedSingleBatch(t, 32)
+		reads, writes, deletes, mu := attachCounter(store.db)
+
+		res, err := store.CompactWriteBehindHistory(ctx, 32)
+		require.NoError(t, err)
+		require.Equal(t, 32, res.Removed)
+
+		mu.Lock()
+		rCnt, wCnt, dCnt := reads[batchID], writes[batchID], deletes[batchID]
+		mu.Unlock()
+		require.Equal(t, 1, rCnt, "单块 32 成员共享 b:id 仅应读 1 次")
+		require.Equal(t, 0, wCnt, "单块内 Remaining 归零直接删 b:id，不应中间写回")
+		require.Equal(t, 1, dCnt, "单块内仅应删除 b:id 1 次")
+
+		require.NoError(t, store.db.manager.db.View(func(txn *badger.Txn) error {
+			_, e := txn.Get([]byte(store.db.dispositionPrefix() + "b:" + batchID))
+			require.ErrorIs(t, e, badger.ErrKeyNotFound)
+			return nil
+		}))
+	})
+
+	t.Run("CrossBlock48MembersPartialThenFinalRetire", func(t *testing.T) {
+		store, batchID := seedSingleBatch(t, 48)
+		reads, writes, deletes, mu := attachCounter(store.db)
+
+		res, err := store.CompactWriteBehindHistory(ctx, 48)
+		require.NoError(t, err)
+		require.Equal(t, 48, res.Removed)
+
+		mu.Lock()
+		rCnt, wCnt, dCnt := reads[batchID], writes[batchID], deletes[batchID]
+		mu.Unlock()
+		require.Equal(t, 2, rCnt, "48 成员跨 2 块（32+16）每块各读 b:id 1 次")
+		require.Equal(t, 1, wCnt, "第 1 块末尾应统一写回剩余计数 1 次")
+		require.Equal(t, 1, dCnt, "第 2 块末尾应直接删除 b:id 1 次")
+
+		require.NoError(t, store.db.manager.db.View(func(txn *badger.Txn) error {
+			_, e := txn.Get([]byte(store.db.dispositionPrefix() + "b:" + batchID))
+			require.ErrorIs(t, e, badger.ErrKeyNotFound)
+			return nil
+		}))
+	})
+
+	t.Run("RollbackOnTxnErrorDiscardsBatchCache", func(t *testing.T) {
+		store, batchID := seedSingleBatch(t, 32)
+		rollbackErr := errors.New("simulated batch cache rollback")
+		store.db.disposition.historyCommitObserver = func(*badger.Txn) error { return rollbackErr }
+
+		_, err := store.CompactWriteBehindHistory(ctx, 32)
+		require.ErrorIs(t, err, rollbackErr)
+
+		// 事务回滚后，Badger 中的 b:id 必须保持未退休状态。
+		require.NoError(t, store.db.manager.db.View(func(txn *badger.Txn) error {
+			var b writeBehindFailureBatch
+			e := dispositionRead(txn, store.db.dispositionPrefix()+"b:"+batchID, &b)
+			require.NoError(t, e)
+			require.False(t, b.Retired)
+			return nil
+		}))
+
+		store.db.disposition.historyCommitObserver = nil
+		reads, writes, deletes, mu := attachCounter(store.db)
+		res, err := store.CompactWriteBehindHistory(ctx, 32)
+		require.NoError(t, err)
+		require.Equal(t, 32, res.Removed)
+
+		mu.Lock()
+		rCnt, wCnt, dCnt := reads[batchID], writes[batchID], deletes[batchID]
+		mu.Unlock()
+		require.Equal(t, 1, rCnt)
+		require.Equal(t, 0, wCnt)
+		require.Equal(t, 1, dCnt)
+	})
+}
+
+func testRaceDetectorEnabled() bool {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, s := range info.Settings {
+		if s.Key == "-race" && s.Value == "true" {
+			return true
+		}
+	}
+	return false
+}
+
+func TestWave8H_Sustained1280RecordsPerSecCompactionNoBacklog(t *testing.T) {
+	ctx := context.Background()
+	require.Equal(t, 32, compactTerminalBlockSize)
+	pageLimit := dispositionHistoryPageLimit(128, 64)
+	require.Equal(t, 256, pageLimit)
+
+	base := t.TempDir()
+	cfg := DefaultProductionConfig(base)
+	cfg.AutoSync = false
+	cfg.EnableLogger = false
+	cfg.SyncBatchSize = 128
+	cfg.WriteBehindFailure = failureTestPolicy()
+	cfg.WriteBehindFailure.ScanLimit = 128
+
+	store, _, err := NewReliableWriteStore[cleanupTestRecord](
+		ServiceIdentity{ServiceName: "w8h-1280rps", DataCenterID: 1, MachineID: 1},
+		ReliableWriteStoreConfig{BasePath: base, Badger: cfg, CloseTimeout: time.Second},
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = store.Close(ctx)
+		_ = CloseSharedManager(store.config.BasePath)
+	})
+	require.NoError(t, store.UseWriteBehindWithFailureHandler(&cleanupTestTarget{}, &cleanupTestTarget{}))
+
+	const waves = 5
+	const perWave = 256
+	var totalRemoved int
+	var compactElapsed time.Duration
+	var prevResume string
+
+	for w := range waves {
+		for sub := range 2 {
+			records := make([]*cleanupTestRecord, 128)
+			for i := range records {
+				records[i] = newCleanupTestRecord(t, fmt.Sprintf("w8h-rate-%d-%d-%03d", w, sub, i), 1, false, &cleanupTestProbe{})
+			}
+			_, err := store.SaveBatch(ctx, records)
+			require.NoError(t, err)
+		}
+		_, err := store.ForceSyncAll(ctx)
+		require.NoError(t, err)
+
+		// 在单事务中将本波 256 条终态记录拨至递增过期时间戳（模拟真实 1:4 终态入流）。
+		recs, _, err := store.ListWriteBehindFailures("", 500)
+		require.NoError(t, err)
+		require.Len(t, recs, perWave)
+		expBase := time.Unix(int64(1000+w*10), 0).UTC()
+		require.NoError(t, store.db.updateWriteBehindTransaction(func(txn *badger.Txn) error {
+			for _, r := range recs {
+				oldKey := store.db.terminalHistoryKey(&r)
+				r.TerminalAt = expBase
+				r.HistoryAt = expBase.Add(terminalMetadataGrace)
+				if e := txn.Delete([]byte(oldKey)); e != nil {
+					return e
+				}
+				if e := dispositionWrite(txn, store.db.dispositionPrefix()+"r:"+r.ID, &r); e != nil {
+					return e
+				}
+				if e := txn.Set([]byte(store.db.terminalHistoryKey(&r)), []byte(r.ID)); e != nil {
+					return e
+				}
+			}
+			return nil
+		}))
+
+		start := time.Now()
+		res, err := store.CompactWriteBehindHistory(ctx, pageLimit)
+		compactElapsed += time.Since(start)
+		require.NoError(t, err)
+		require.Equal(t, perWave, res.Removed, "wave=%d 应单页清空 256 条无积压", w)
+		totalRemoved += res.Removed
+
+		left := collectSortedGCKeys(t, store.db)
+		require.Empty(t, left, "wave=%d 回收后不应残留 gc:", w)
+
+		store.db.disposition.gcCursorMu.Lock()
+		curResume := store.db.disposition.gcResumeKey
+		store.db.disposition.gcCursorMu.Unlock()
+		if prevResume != "" {
+			require.Greater(t, curResume, prevResume, "wave=%d gcResumeKey 应严格单调递增", w)
+		}
+		prevResume = curResume
+	}
+
+	raceEnabled := testRaceDetectorEnabled()
+	throughput := float64(totalRemoved) / compactElapsed.Seconds()
+	t.Logf("Wave8H compaction throughput (race=%t): removed=%d elapsed=%v throughput=%.1f records/s", raceEnabled, totalRemoved, compactElapsed, throughput)
+	require.Equal(t, waves*perWave, totalRemoved)
+	if raceEnabled {
+		require.Greater(t, throughput, 300.0, "-race 插桩模式下终态历史回收吞吐仍须远高于 300 records/s")
+	} else {
+		require.Greater(t, throughput, 1280.0, "终态历史回收吞吐必须严格高于 1280 records/s")
 	}
 }
