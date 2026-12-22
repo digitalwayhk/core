@@ -1,8 +1,14 @@
 package rest
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"net"
+	"net/http"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,6 +57,150 @@ func TestServerStopClosesListener(t *testing.T) {
 	proc.Shutdown()
 	waitForDone(t, startDone, "REST Start")
 	require.False(t, ctx.IsRun())
+}
+
+type restDrainResource struct {
+	state        string
+	closeEntered chan struct{}
+	closeOnce    sync.Once
+	closed       atomic.Bool
+}
+
+func (r *restDrainResource) Close(context.Context) error {
+	r.closeOnce.Do(func() { close(r.closeEntered) })
+	r.state = "closed"
+	r.closed.Store(true)
+	return nil
+}
+
+type restDrainRoute struct {
+	info    *types.RouterInfo
+	res     *restDrainResource
+	entered chan struct{}
+	release chan struct{}
+	once    *sync.Once
+}
+
+func (r *restDrainRoute) New(interface{}) types.IRouter {
+	return &restDrainRoute{info: r.info, res: r.res, entered: r.entered, release: r.release, once: r.once}
+}
+func (r *restDrainRoute) Reset()                          {}
+func (r *restDrainRoute) Parse(types.IRequest) error      { return nil }
+func (r *restDrainRoute) Validation(types.IRequest) error { return nil }
+func (r *restDrainRoute) Do(types.IRequest) (interface{}, error) {
+	r.once.Do(func() { close(r.entered) })
+	<-r.release
+	return map[string]string{"state": r.res.state}, nil
+}
+func (r *restDrainRoute) RouterInfo() *types.RouterInfo { return r.info }
+
+type restDrainService struct {
+	name   string
+	routes []types.IRouter
+}
+
+func (s *restDrainService) ServiceName() string      { return s.name }
+func (s *restDrainService) Routers() []types.IRouter { return s.routes }
+
+func TestServerStopDrainsInFlightHTTPBeforeClosingManagedResources(t *testing.T) {
+	for _, bound := range []bool{true, false} {
+		name := "unbound"
+		if bound {
+			name = "bound"
+		}
+		t.Run(name, func(t *testing.T) {
+			port := reserveTCPPort(t)
+			svcName := fmt.Sprintf("rest-drain-%s-%d", name, time.Now().UnixNano())
+			res := &restDrainResource{state: "alive", closeEntered: make(chan struct{})}
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var once sync.Once
+			route := &restDrainRoute{res: res, entered: entered, release: release, once: &once}
+			route.info = &types.RouterInfo{
+				Path:         "/api/rest/drain",
+				Method:       http.MethodGet,
+				PathType:     types.PublicType,
+				ServiceName:  svcName,
+				StructName:   "restDrainRoute",
+				InstanceName: "RestDrainRoute",
+			}
+			route.info.SetInstance(route)
+
+			service := &restDrainService{name: svcName, routes: []types.IRouter{route}}
+			cfg := config.NewServiceDefaultConfig(svcName, port)
+			cfg.Host = "127.0.0.1"
+			cfg.Cluster.Mode = "off"
+			cfg.MQ.Mode = "off"
+			cfg.Transport.Internal = ""
+			cfg.Transport.Fallback = nil
+			sc := router.NewServiceContextWithConfig(service, cfg)
+			require.NoError(t, sc.UseResource("rest-state", res))
+			server, err := NewServer(sc, false, false)
+			require.NoError(t, err)
+			if bound {
+				sc.SetHttpServer(server)
+			}
+
+			startDone := make(chan struct{})
+			go func() {
+				server.Start()
+				close(startDone)
+			}()
+			waitForTCP(t, cfg.Host, port, true)
+
+			var releaseOnce sync.Once
+			releaseReq := func() { releaseOnce.Do(func() { close(release) }) }
+			defer releaseReq()
+
+			errCh := make(chan error, 1)
+			go func() {
+				client := &http.Client{Timeout: 5 * time.Second}
+				resp, reqErr := client.Get(fmt.Sprintf("http://127.0.0.1:%d/api/rest/drain", port))
+				if reqErr != nil {
+					errCh <- reqErr
+					return
+				}
+				defer resp.Body.Close()
+				var body struct {
+					Data map[string]string `json:"data"`
+				}
+				if decErr := json.NewDecoder(resp.Body).Decode(&body); decErr != nil {
+					errCh <- decErr
+					return
+				}
+				if resp.StatusCode != http.StatusOK || body.Data["state"] != "alive" {
+					errCh <- fmt.Errorf("unexpected response status=%d state=%q", resp.StatusCode, body.Data["state"])
+					return
+				}
+				errCh <- nil
+			}()
+
+			waitForDone(t, entered, "in-flight HTTP request entered")
+
+			stopDone := make(chan struct{})
+			go func() {
+				server.Stop()
+				close(stopDone)
+			}()
+
+			time.Sleep(80 * time.Millisecond)
+			select {
+			case <-res.closeEntered:
+				releaseReq()
+				t.Fatal("在途 HTTP 请求完成前不得关闭托管资源")
+			default:
+			}
+
+			releaseReq()
+			waitForDone(t, stopDone, "REST Stop")
+			require.NoError(t, <-errCh)
+			require.True(t, res.closed.Load())
+			require.NoError(t, sc.ShutdownError())
+
+			proc.Shutdown()
+			waitForDone(t, startDone, "REST Start")
+		})
+	}
 }
 
 func reserveTCPPort(t *testing.T) int {

@@ -11,6 +11,11 @@ var (
 	eventPublish metric.CounterVec
 )
 
+func init() {
+	// 预先注册事件发布指标向量，避免停机排空期间惰性调用 proc.AddShutdownListener 触发 ABBA 死锁。
+	initEventMetrics()
+}
+
 func initEventMetrics() {
 	eventOnce.Do(func() {
 		eventPublish = metric.NewCounterVec(&metric.CounterVecOpts{

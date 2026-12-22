@@ -175,10 +175,14 @@ func (own *ServiceContext) CallServiceWithKey(payload *types.PayLoad, hashKey st
 // OwnsServiceKey 报告当前实例是否为目标服务稳定 key 的 consistent-hash owner。
 // 服务内 market/task owner gate 与跨服务 CallServiceWithKey 必须使用同一 key。
 func (own *ServiceContext) OwnsServiceKey(ctx context.Context, serviceName, hashKey string) (bool, error) {
-	if own == nil || own.ServiceResolver == nil || strings.TrimSpace(own.ServiceInstanceID) == "" {
+	if own == nil || strings.TrimSpace(own.ServiceInstanceID) == "" {
 		return false, fmt.Errorf("%w: service ownership resolver is unavailable", ErrTargetServiceUnavailable)
 	}
-	resolved, err := own.ServiceResolver.ResolveWithKey(ctx, serviceName, hashKey)
+	resolver, active := own.getServiceResolver()
+	if !active || resolver == nil {
+		return false, fmt.Errorf("%w: service ownership resolver is unavailable", ErrTargetServiceUnavailable)
+	}
+	resolved, err := resolver.ResolveWithKey(ctx, serviceName, hashKey)
 	if err != nil {
 		return false, err
 	}

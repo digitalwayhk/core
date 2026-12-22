@@ -289,12 +289,14 @@ func (own *Request) GetServerInfo() *types.TargetInfo {
 	}
 }
 func (own *Request) GetTargetServerInfo(serviceName string) *types.TargetInfo {
-	if own != nil && own.service != nil && own.service.ServiceResolver != nil {
-		resolved, err := own.service.ServiceResolver.Resolve(context.Background(), serviceName)
-		if err == nil {
-			return resolved.Info
+	if own != nil && own.service != nil {
+		if resolver, active := own.service.getServiceResolver(); active && resolver != nil {
+			resolved, err := resolver.Resolve(context.Background(), serviceName)
+			if err == nil {
+				return resolved.Info
+			}
+			return nil
 		}
-		return nil
 	}
 	cont := GetContext(serviceName)
 	if cont == nil {

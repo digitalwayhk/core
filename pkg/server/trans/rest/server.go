@@ -30,10 +30,14 @@ type Server struct {
 	IsCors      bool
 	stateMu     sync.Mutex
 	lifecycleMu sync.Mutex
-	httpServer  *http.Server
-	stopCh      chan struct{}
-	stopOnce    sync.Once
-	stopped     bool
+	httpServer       *http.Server
+	stopCh           chan struct{}
+	stopChOnce       sync.Once
+	stopOnce         sync.Once
+	httpShutdownOnce sync.Once
+	httpShutdownDone chan struct{}
+	httpShutdownErr  error
+	stopped          bool
 }
 
 // resolveRouteAuthPolicy 返回路由所属认证域。
@@ -69,8 +73,9 @@ func NewServer(context *router.ServiceContext, isWebSocket, isCors bool, origin 
 		))
 	}
 	ser := &Server{
-		context: context,
-		stopCh:  make(chan struct{}),
+		context:          context,
+		stopCh:           make(chan struct{}),
+		httpShutdownDone: make(chan struct{}),
 	}
 	ser.IsWebSocket = isWebSocket
 	if ser.IsWebSocket {
@@ -208,23 +213,69 @@ func (own *Server) markContextRunning() {
 	}
 }
 
-func (own *Server) Stop() {
-	own.stopOnce.Do(func() {
-		close(own.stopCh)
-		own.stateMu.Lock()
+func (own *Server) closeStopCh() {
+	if own == nil || own.stopCh == nil {
+		return
+	}
+	own.stopChOnce.Do(func() { close(own.stopCh) })
+}
+
+func (own *Server) isBoundToContext() bool {
+	return own != nil && own.context != nil && own.context.Service != nil && own.context.Service.HttpServer == own
+}
+
+// ShutdownContext 幂等排空 HTTP 服务在途请求且不持有内部锁，供 ServiceContext 统一停机顺序调用。
+func (own *Server) ShutdownContext(ctx context.Context) error {
+	if own == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	own.httpShutdownOnce.Do(func() {
+		defer func() {
+			if own.httpShutdownDone != nil {
+				close(own.httpShutdownDone)
+			}
+		}()
+		own.closeStopCh()
 		own.lifecycleMu.Lock()
 		own.stopped = true
 		server := own.httpServer
 		own.lifecycleMu.Unlock()
-
-		own.context.SetRunState(false)
-		own.stateMu.Unlock()
-		if server != nil {
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			if err := server.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				logx.Errorf("REST 服务关闭失败，服务：%s，错误：%v", own.context.Service.Name, err)
+		if server == nil {
+			return
+		}
+		if err := server.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			own.httpShutdownErr = err
+			serviceName := ""
+			if own.context != nil && own.context.Service != nil {
+				serviceName = own.context.Service.Name
 			}
+			logx.Errorf("REST 服务关闭失败，服务：%s，错误：%v", serviceName, err)
+		}
+	})
+	if own.httpShutdownDone != nil {
+		<-own.httpShutdownDone
+	}
+	return own.httpShutdownErr
+}
+
+func (own *Server) Stop() {
+	own.stopOnce.Do(func() {
+		if own.isBoundToContext() {
+			// 已绑定到 ServiceContext 时由 SetRunState(false) 统一按顺序先排空 HTTP/gRPC 再关闭托管资源。
+			own.context.SetRunState(false)
+			fallbackCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = own.ShutdownContext(fallbackCtx)
 			cancel()
+			return
+		}
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = own.ShutdownContext(shutdownCtx)
+		cancel()
+		if own.context != nil {
+			own.context.SetRunState(false)
 		}
 	})
 }
@@ -297,12 +348,17 @@ func externalRateLimitHandler(sc *router.ServiceContext, api *types.RouterInfo, 
 			next.ServeHTTP(w, r)
 			return
 		}
-		if sc == nil || sc.Config == nil || sc.PublicRateLimiter == nil {
+		if sc == nil || sc.Config == nil {
+			writeServicePublicError(w, r, sc, types.NewPublicError(types.ErrorKindUnavailable, 0, "", nil))
+			return
+		}
+		limiter, active := sc.GetPublicRateLimiter()
+		if !active || limiter == nil {
 			writeServicePublicError(w, r, sc, types.NewPublicError(types.ErrorKindUnavailable, 0, "", nil))
 			return
 		}
 		clientIP := utils.ClientPublicIP(r, sc.Config.TrustedProxies...)
-		if sc.PublicRateLimiter.Allow(api.GetPath(), clientIP, *policy) {
+		if limiter.Allow(api.GetPath(), clientIP, *policy) {
 			next.ServeHTTP(w, r)
 			return
 		}

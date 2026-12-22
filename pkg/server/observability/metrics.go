@@ -18,6 +18,11 @@ var (
 	requestDuration metric.HistogramVec
 )
 
+func init() {
+	// 预先注册 go-zero 指标向量，避免冷启动首请求在 proc.Shutdown() 持锁排空期间调用 AddShutdownListener 触发 ABBA 死锁。
+	initMetrics()
+}
+
 func initMetrics() {
 	metricsOnce.Do(func() {
 		callRequests = metric.NewCounterVec(&metric.CounterVecOpts{

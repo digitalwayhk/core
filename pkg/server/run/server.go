@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/digitalwayhk/core/pkg/server"
 	"github.com/digitalwayhk/core/pkg/server/api/release"
@@ -37,13 +38,17 @@ type WebServer struct {
 	// ManageAuthAuthorityService 指定多业务服务开发视图的默认 Manage Auth 服务。
 	// 单业务服务会自动选择；多个业务 Manage 服务必须显式指定统一权威。
 	ManageAuthAuthorityService string
-	Port                       int
-	GRPCPort                   int
-	isRun                      bool
-	registryVersion            uint64
-	optionApplyMu              sync.Mutex
-	initOnce                   sync.Once
-	endOnce                    sync.Once
+	// ShutdownForceQuitTimeout 覆盖进程收到停止信号后等待优雅排空的最长超时；
+	// 零值时读取 CORE_SHUTDOWN_FORCE_QUIT_TIMEOUT，未配置则默认 25s。
+	ShutdownForceQuitTimeout time.Duration
+	Port                     int
+	GRPCPort                 int
+	isRun                    bool
+	registryVersion          uint64
+	optionApplyMu            sync.Mutex
+	initOnce                 sync.Once
+	endOnce                  sync.Once
+	forceQuitLogOnce         sync.Once
 	initializing               atomic.Bool
 	startOnce                  sync.Once
 	runMu                      sync.Mutex
@@ -368,6 +373,7 @@ func (own *WebServer) Start() {
 		}
 		own.runStarted.Store(true)
 		own.runMu.Unlock()
+		own.applyShutdownForceQuitTimeout()
 		own.beginInitialization()
 		var err error
 		constructed, err = own.initServer()
@@ -518,6 +524,7 @@ func (own *WebServer) runServiceGroup(group *service.ServiceGroup) {
 		group.Stop()
 	}()
 
+	own.applyShutdownForceQuitTimeout()
 	proc.AddWrapUpListener(own.stopBusinessServices)
 	group.Add(service.WithStart(own.markRunReady))
 	own.Lock()

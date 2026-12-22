@@ -8,10 +8,19 @@ import (
 	"github.com/digitalwayhk/core/pkg/server/cluster"
 	"github.com/digitalwayhk/core/pkg/server/types"
 	"github.com/zeromicro/go-zero/core/logx"
+	"sync"
 	"time"
 )
 
-const grpcLifecycleTimeout = 5 * time.Second
+const (
+	grpcLifecycleTimeout        = 5 * time.Second
+	defaultShutdownBudget       = 20 * time.Second
+	shutdownPostResourceReserve = 5 * time.Second
+)
+
+type httpShutdownLifecycle interface {
+	ShutdownContext(context.Context) error
+}
 
 // SetLifecycleTimeout 配置服务注册和停止的有界等待时间。
 func (own *ServiceContext) SetLifecycleTimeout(timeout time.Duration) {
@@ -23,6 +32,16 @@ func (own *ServiceContext) SetLifecycleTimeout(timeout time.Duration) {
 	own.lifecycleMu.Unlock()
 }
 
+// SetShutdownBudget 配置 ServiceContext 单次停机的总预算上限（供 WebServer 按进程强制退出超时下发）。
+func (own *ServiceContext) SetShutdownBudget(budget time.Duration) {
+	if budget <= 0 {
+		return
+	}
+	own.lifecycleMu.Lock()
+	own.shutdownBudget = budget
+	own.lifecycleMu.Unlock()
+}
+
 func (own *ServiceContext) lifecycleDuration() time.Duration {
 	own.lifecycleMu.RLock()
 	defer own.lifecycleMu.RUnlock()
@@ -30,6 +49,70 @@ func (own *ServiceContext) lifecycleDuration() time.Duration {
 		return own.lifecycleTimeout
 	}
 	return grpcLifecycleTimeout
+}
+
+func (own *ServiceContext) shutdownBudgetDuration() time.Duration {
+	own.lifecycleMu.RLock()
+	defer own.lifecycleMu.RUnlock()
+	if own.shutdownBudget > 0 {
+		return own.shutdownBudget
+	}
+	if own.lifecycleTimeout > 0 {
+		return own.lifecycleTimeout * 4
+	}
+	return defaultShutdownBudget
+}
+
+func (own *ServiceContext) resourceCloseDuration(deadline time.Time) time.Duration {
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return time.Nanosecond
+	}
+	own.lifecycleMu.RLock()
+	explicit := own.lifecycleTimeout
+	own.lifecycleMu.RUnlock()
+	if explicit > 0 {
+		if explicit < rem {
+			return explicit
+		}
+		return rem
+	}
+	budget := rem - shutdownPostResourceReserve
+	floor := own.lifecycleDuration()
+	if rem < floor {
+		floor = rem
+	}
+	if budget < floor {
+		budget = floor
+	}
+	return budget
+}
+
+func (own *ServiceContext) clearShutdownFields() {
+	own.lifecycleMu.Lock()
+	own.membership = nil
+	own.CrossNodeBroker = nil
+	own.MQManager = nil
+	own.EventBridge = nil
+	own.ServiceEventBridge = nil
+	own.cacheNotificationBridge = nil
+	own.authNotificationBridge = nil
+	own.RouteWebSocketHub = nil
+	own.RouteCacheManager = nil
+	own.PublicRateLimiter = nil
+	own.AuthRevocationManager = nil
+	own.CasdoorClients = nil
+	own.AuthRequestHookProvider = nil
+	own.ManageRoleProvider = nil
+	own.ManageAuthorizer = nil
+	own.HMACAuthProvider = nil
+	own.hmacAuthLifecycle = nil
+	own.CasdoorEventHookProvider = nil
+	own.AuthHookProvider = nil
+	own.EventStream = nil
+	own.ServiceResolver = nil
+	own.ownsClusterProvider = false
+	own.lifecycleMu.Unlock()
 }
 
 // ShutdownError 返回关闭期间首个未恢复错误；重复停止保持同一结果。
@@ -252,96 +335,19 @@ func (own *ServiceContext) SetRunState(state bool) {
 	authRevocationManager := own.AuthRevocationManager
 	hmacAuthLifecycle := own.hmacAuthLifecycle
 	serviceResolver := own.ServiceResolver
+	transportSelector := own.TransportSelector
 	ownsClusterProvider := own.ownsClusterProvider
 	grpcServer := own.grpcServer
+	var httpServer httpShutdownLifecycle
+	if own.Service != nil && own.Service.HttpServer != nil {
+		httpServer, _ = own.Service.HttpServer.(httpShutdownLifecycle)
+	}
 	resources := own.resources
-	if !state {
-		own.membership = nil
-		own.CrossNodeBroker = nil
-		own.MQManager = nil
-		own.EventBridge = nil
-		own.ServiceEventBridge = nil
-		own.cacheNotificationBridge = nil
-		own.authNotificationBridge = nil
-		own.RouteWebSocketHub = nil
-		own.RouteCacheManager = nil
-		own.PublicRateLimiter = nil
-		own.AuthRevocationManager = nil
-		own.CasdoorClients = nil
-		own.AuthRequestHookProvider = nil
-		own.ManageRoleProvider = nil
-		own.ManageAuthorizer = nil
-		own.HMACAuthProvider = nil
-		own.hmacAuthLifecycle = nil
-		own.CasdoorEventHookProvider = nil
-		own.AuthHookProvider = nil
-		own.EventStream = nil
-		own.ServiceResolver = nil
-		own.ownsClusterProvider = false
+	serviceName := ""
+	if own.Service != nil {
+		serviceName = own.Service.Name
 	}
 	own.lifecycleMu.Unlock()
-	if own.stableIdentity != nil && !state {
-		own.stableIdentity.beginStop()
-	}
-	if !state {
-		if cacheNotificationBridge != nil {
-			if err := cacheNotificationBridge.Close(); err != nil {
-				own.recordShutdownError(err)
-				own.recordShutdownError(err)
-			}
-		}
-		if authNotificationBridge != nil {
-			if err := authNotificationBridge.Close(); err != nil {
-				own.recordShutdownError(err)
-				own.recordShutdownError(err)
-			}
-		}
-	}
-	if !state && hmacAuthLifecycle != nil {
-		hmacAuthLifecycle.cancel()
-		hmacDone := make(chan struct{})
-		go func() {
-			hmacAuthLifecycle.wg.Wait()
-			close(hmacDone)
-		}()
-		wait := own.lifecycleDuration()
-		select {
-		case <-hmacDone:
-		case <-time.After(wait):
-			err := fmt.Errorf("HMAC authentication hooks did not stop within %s", wait)
-			own.recordShutdownError(err)
-			logx.Errorw("hmac_auth_shutdown_timeout",
-				logx.Field("service", own.Service.Name),
-				logx.Field("timeout", wait),
-			)
-		}
-	}
-	if !state && authRevocationManager != nil {
-		authRevocationManager.BeginClose()
-	}
-	if !state && own.Router != nil {
-		own.Router.unregisterRouterInfos()
-	}
-	if !state {
-		defer func() {
-			if own.stableIdentity != nil {
-				own.recordShutdownError(own.stableIdentity.close(own.ShutdownError() == nil))
-			}
-			contextRegistry.remove(own.Service.Name, own)
-			own.completeShutdown()
-		}()
-		if resources != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), own.lifecycleDuration())
-			if err := resources.Close(ctx); err != nil {
-				own.recordShutdownError(err)
-				logx.Errorw("service_managed_resources_close_failed",
-					logx.Field("service", own.Service.Name),
-					logx.Field("error", err),
-				)
-			}
-			cancel()
-		}
-	}
 
 	if state {
 		readyCtx, cancel := context.WithTimeout(own.registrationParentContext(), own.lifecycleDuration())
@@ -435,52 +441,151 @@ func (own *ServiceContext) SetRunState(state bool) {
 		}
 		own.superviseGRPC(grpcServer)
 	} else {
-		if shutdown, ok := switcher.(cluster.ProviderSwitchShutdown); ok {
-			ctx, cancel := context.WithTimeout(context.Background(), own.lifecycleDuration())
-			own.recordShutdownError(shutdown.Shutdown(ctx, provider))
-			cancel()
+		defer func() {
+			if r := recover(); r != nil {
+				own.recordShutdownError(fmt.Errorf("service shutdown panic: %v", r))
+				defer panic(r)
+			}
+			own.clearShutdownFields()
+			if own.stableIdentity != nil {
+				own.recordShutdownError(own.stableIdentity.close(own.ShutdownError() == nil))
+			}
+			if own.Service != nil {
+				contextRegistry.remove(own.Service.Name, own)
+			}
+			own.completeShutdown()
+		}()
+
+		shutdownDeadline := time.Now().Add(own.shutdownBudgetDuration())
+		boundedPhaseCtx := func(capDuration time.Duration) (context.Context, context.CancelFunc) {
+			rem := time.Until(shutdownDeadline)
+			if rem <= 0 {
+				return context.WithTimeout(context.Background(), time.Nanosecond)
+			}
+			if capDuration > 0 && capDuration < rem {
+				rem = capDuration
+			}
+			return context.WithTimeout(context.Background(), rem)
+		}
+
+		// Phase 1: 切断新准入与服务发现，确保上游停止向本实例派发新流量。
+		if own.stableIdentity != nil {
+			own.stableIdentity.beginStop()
 		}
 		if grpcServer != nil {
 			grpcServer.BeginShutdown()
 		}
+		if shutdown, ok := switcher.(cluster.ProviderSwitchShutdown); ok {
+			ctx, cancel := boundedPhaseCtx(own.lifecycleDuration())
+			own.recordShutdownError(shutdown.Shutdown(ctx, provider))
+			cancel()
+		}
 		if membership != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), own.lifecycleDuration())
+			ctx, cancel := boundedPhaseCtx(own.lifecycleDuration())
 			own.recordShutdownError(membership.Stop(ctx))
 			cancel()
 			membership = nil
 		}
 		own.settleLegacyMachineID(false)
+
+		// Phase 2: 并行排空在途 HTTP、gRPC 与 HMAC Hook，严格早于托管资源关闭。
+		if hmacAuthLifecycle != nil {
+			hmacAuthLifecycle.cancel()
+		}
+		var drainWG sync.WaitGroup
+		if httpServer != nil {
+			drainWG.Add(1)
+			go func() {
+				defer drainWG.Done()
+				ctx, cancel := boundedPhaseCtx(own.lifecycleDuration())
+				if err := httpServer.ShutdownContext(ctx); err != nil && !errors.Is(err, context.Canceled) {
+					own.recordShutdownError(err)
+					logx.Errorw("http_server_stop_failed",
+						logx.Field("service", serviceName),
+						logx.Field("error", err),
+					)
+				} else if err != nil {
+					own.recordShutdownError(err)
+				}
+				cancel()
+			}()
+		}
 		if grpcServer != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), own.lifecycleDuration())
-			if err := grpcServer.StopContext(ctx); err != nil {
+			drainWG.Add(1)
+			go func() {
+				defer drainWG.Done()
+				ctx, cancel := boundedPhaseCtx(own.lifecycleDuration())
+				if err := grpcServer.StopContext(ctx); err != nil {
+					own.recordShutdownError(err)
+					logx.Errorw("grpc_server_stop_failed",
+						logx.Field("service", serviceName),
+						logx.Field("error", err),
+					)
+				}
+				cancel()
+			}()
+		}
+		if hmacAuthLifecycle != nil {
+			drainWG.Add(1)
+			go func() {
+				defer drainWG.Done()
+				hmacDone := make(chan struct{})
+				go func() {
+					hmacAuthLifecycle.wg.Wait()
+					close(hmacDone)
+				}()
+				ctx, cancel := boundedPhaseCtx(own.lifecycleDuration())
+				defer cancel()
+				select {
+				case <-hmacDone:
+				case <-ctx.Done():
+					err := fmt.Errorf("HMAC authentication hooks did not stop within %s", own.lifecycleDuration())
+					own.recordShutdownError(err)
+					logx.Errorw("hmac_auth_shutdown_timeout",
+						logx.Field("service", serviceName),
+						logx.Field("timeout", own.lifecycleDuration()),
+					)
+				}
+			}()
+		}
+		drainWG.Wait()
+
+		// Phase 3: 入口已排空，注销路由并关闭托管资源（底层传输与 MQ 仍保持存活）。
+		if own.Router != nil {
+			own.Router.unregisterRouterInfos()
+		}
+		if resources != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), own.resourceCloseDuration(shutdownDeadline))
+			if err := resources.Close(ctx); err != nil {
 				own.recordShutdownError(err)
-				logx.Errorw("grpc_server_stop_failed",
-					logx.Field("service", own.Service.Name),
+				logx.Errorw("service_managed_resources_close_failed",
+					logx.Field("service", serviceName),
 					logx.Field("error", err),
 				)
 			}
 			cancel()
 		}
-		if stopper, ok := own.TransportSelector.(interface{ Stop(context.Context) error }); ok {
-			ctx, cancel := context.WithTimeout(context.Background(), own.lifecycleDuration())
-			if err := stopper.Stop(ctx); err != nil {
+
+		// Phase 4: 关闭内部桥接、缓存、事件总线、跨节点转发、出站传输、发现 Provider、MQ 与撤销管理器。
+		if cacheNotificationBridge != nil {
+			if err := cacheNotificationBridge.Close(); err != nil {
 				own.recordShutdownError(err)
-				logx.Errorw("transport_client_pool_stop_failed",
-					logx.Field("service", own.Service.Name),
-					logx.Field("error", err),
-				)
 			}
-			cancel()
 		}
-		if serviceResolver != nil {
-			serviceResolver.Close()
+		if authNotificationBridge != nil {
+			if err := authNotificationBridge.Close(); err != nil {
+				own.recordShutdownError(err)
+			}
+		}
+		if authRevocationManager != nil {
+			authRevocationManager.BeginClose()
 		}
 		if routeWebSocketHub != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := boundedPhaseCtx(own.lifecycleDuration())
 			if err := routeWebSocketHub.Close(ctx); err != nil {
 				own.recordShutdownError(err)
 				logx.Errorw("route_websocket_hub_close_failed",
-					logx.Field("service", own.Service.Name),
+					logx.Field("service", serviceName),
 					logx.Field("error", err),
 				)
 			}
@@ -493,28 +598,42 @@ func (own *ServiceContext) SetRunState(state bool) {
 			publicRateLimiter.Close()
 		}
 		if serviceEventBridge != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := boundedPhaseCtx(own.lifecycleDuration())
 			if err := serviceEventBridge.Close(ctx); err != nil {
 				own.recordShutdownError(err)
 				logx.Errorw("service_event_bridge_close_failed",
-					logx.Field("service", own.Service.Name),
+					logx.Field("service", serviceName),
 					logx.Field("error", err),
 				)
 			}
 			cancel()
 		}
 		if broker != nil {
-			types.ClearCrossNodeForwarderForService(own.Service.Name, broker)
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			types.ClearCrossNodeForwarderForService(serviceName, broker)
+			ctx, cancel := boundedPhaseCtx(own.lifecycleDuration())
 			broker.DrainAndStop(ctx)
 			own.recordShutdownError(ctx.Err())
 			cancel()
+		}
+		if stopper, ok := transportSelector.(interface{ Stop(context.Context) error }); ok {
+			ctx, cancel := boundedPhaseCtx(own.lifecycleDuration())
+			if err := stopper.Stop(ctx); err != nil {
+				own.recordShutdownError(err)
+				logx.Errorw("transport_client_pool_stop_failed",
+					logx.Field("service", serviceName),
+					logx.Field("error", err),
+				)
+			}
+			cancel()
+		}
+		if serviceResolver != nil {
+			serviceResolver.Close()
 		}
 		if ownsClusterProvider && provider != nil {
 			if err := provider.Close(); err != nil {
 				own.recordShutdownError(err)
 				logx.Errorw("cluster_provider_close_failed",
-					logx.Field("service", own.Service.Name),
+					logx.Field("service", serviceName),
 					logx.Field("provider", provider.Name()),
 					logx.Field("error", err),
 				)
@@ -530,7 +649,7 @@ func (own *ServiceContext) SetRunState(state bool) {
 			if err := authRevocationManager.Close(); err != nil {
 				own.recordShutdownError(err)
 				logx.Errorw("auth_revocation_manager_close_failed",
-					logx.Field("service", own.Service.Name),
+					logx.Field("service", serviceName),
 					logx.Field("error", err),
 				)
 			}

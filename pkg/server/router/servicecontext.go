@@ -108,6 +108,7 @@ type ServiceContext struct {
 	runtimeErr          error
 	runtimeFailure      chan error
 	lifecycleTimeout    time.Duration
+	shutdownBudget      time.Duration
 	shutdownErrMu       sync.RWMutex
 	shutdownErr         error
 	resources           *resourceManager
@@ -210,6 +211,32 @@ func (own *ServiceContext) GetHMACAuthRuntime() (types.IHMACAuthProvider, bool) 
 		return nil, false
 	}
 	return own.HMACAuthProvider, true
+}
+
+// GetPublicRateLimiter 返回当前服务公共限流器快照。
+// active 为 false 表示服务已终止。
+func (own *ServiceContext) GetPublicRateLimiter() (*ratelimit.Manager, bool) {
+	if own == nil {
+		return nil, false
+	}
+	own.lifecycleMu.RLock()
+	defer own.lifecycleMu.RUnlock()
+	if own.terminated {
+		return nil, false
+	}
+	return own.PublicRateLimiter, true
+}
+
+func (own *ServiceContext) getServiceResolver() (*ServiceResolver, bool) {
+	if own == nil {
+		return nil, false
+	}
+	own.lifecycleMu.RLock()
+	defer own.lifecycleMu.RUnlock()
+	if own.terminated {
+		return nil, false
+	}
+	return own.ServiceResolver, true
 }
 
 // InvokeHMACAuth 在有界并发、超时和 panic 隔离下调用服务 HMAC Provider。
