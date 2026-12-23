@@ -184,11 +184,110 @@ func getfieldname(field *reflect.StructField) (string, string, string) {
 	}
 	return name1, name, posttype
 }
-func modelToFiled(model interface{}, mv IManageView, current string) []*view.FieldModel {
-	fields := make([]*view.FieldModel, 0)
-	foreignItems := make(map[string]*view.ForeignModel)
 
-	utils.DeepForItem(model, func(field, parent reflect.StructField, kind utils.TypeKind) {
+type collectedField struct {
+	model   *view.FieldModel
+	depth   int
+	propKey string
+	jsonKey string
+}
+
+// canonicalFieldKey 返回用于去重的规范 JSON 字段名（小写）。
+// json:"-" 不参与 JSON 名称碰撞，仅通过 Go PropField 遮蔽处理。
+func canonicalFieldKey(vfm *view.FieldModel) string {
+	if vfm == nil {
+		return ""
+	}
+	field := strings.TrimSpace(vfm.Field)
+	if field == "-" {
+		return ""
+	}
+	if idx := strings.Index(field, ","); idx >= 0 {
+		field = strings.TrimSpace(field[:idx])
+	}
+	if field != "" {
+		return strings.ToLower(field)
+	}
+	return strings.ToLower(strings.TrimSpace(vfm.PropField))
+}
+
+// walkModelFields 按与 utils.DeepForItem 一致的顺序枚举导出字段，并附带匿名嵌入深度。
+func walkModelFields(item interface{}, fn func(field, parent reflect.StructField, kind utils.TypeKind, depth int)) {
+	if item == nil || fn == nil {
+		return
+	}
+	t := reflect.TypeOf(item)
+	if t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+	visited := make(map[reflect.Type]bool)
+	walkModelStruct(t, reflect.StructField{}, 0, fn, visited)
+}
+
+func walkModelStruct(stype reflect.Type, parent reflect.StructField, depth int, fn func(field, parent reflect.StructField, kind utils.TypeKind, depth int), visited map[reflect.Type]bool) {
+	if stype == nil {
+		return
+	}
+	if utils.IsTypeKind(stype, utils.Ptr) {
+		stype = stype.Elem()
+	}
+	if stype.Kind() != reflect.Struct {
+		return
+	}
+	if visited[stype] {
+		return
+	}
+	visited[stype] = true
+	defer func() { visited[stype] = false }()
+
+	for i := 0; i < stype.NumField(); i++ {
+		field := stype.Field(i)
+		if !field.IsExported() {
+			continue
+		}
+		if !field.Anonymous {
+			fn(field, parent, utils.GetTypeKind(field.Type), depth)
+		} else {
+			elemType := field.Type
+			if utils.IsTypeKind(field.Type, utils.Array) {
+				elemType = field.Type.Elem()
+			}
+			walkModelStruct(elemType, field, depth+1, fn, visited)
+		}
+	}
+}
+
+func modelToFiled(model interface{}, mv IManageView, current string) []*view.FieldModel {
+	collected := make([]*collectedField, 0)
+	propIndex := make(map[string]int)
+	jsonIndex := make(map[string]int)
+	foreignItems := make(map[string]*view.ForeignModel)
+	foreignDepth := make(map[string]int)
+
+	removeCollected := func(idx int) {
+		old := collected[idx]
+		if old == nil {
+			return
+		}
+		if old.propKey != "" && propIndex[old.propKey] == idx {
+			delete(propIndex, old.propKey)
+		}
+		if old.jsonKey != "" && jsonIndex[old.jsonKey] == idx {
+			delete(jsonIndex, old.jsonKey)
+		}
+		collected[idx] = nil
+	}
+	putCollected := func(idx int, entry *collectedField) {
+		collected[idx] = entry
+		if entry.propKey != "" {
+			propIndex[entry.propKey] = idx
+		}
+		if entry.jsonKey != "" {
+			jsonIndex[entry.jsonKey] = idx
+		}
+	}
+
+	walkModelFields(model, func(field, parent reflect.StructField, kind utils.TypeKind, depth int) {
 		if !field.IsExported() {
 			return
 		}
@@ -210,15 +309,68 @@ func modelToFiled(model interface{}, mv IManageView, current string) []*view.Fie
 			elemType.Kind() != reflect.Map
 		if kind == utils.Base || isScalarPtr || ((kind == utils.Struct || kind == utils.Ptr) && (typeName == "Time" || typeName == "Decimal")) {
 			vfm := getField(field, typeName, current)
-			fields = append(fields, vfm)
+			entry := &collectedField{
+				model:   vfm,
+				depth:   depth,
+				propKey: vfm.PropField,
+				jsonKey: canonicalFieldKey(vfm),
+			}
+			pIdx, hasProp := -1, false
+			if entry.propKey != "" {
+				pIdx, hasProp = propIndex[entry.propKey]
+			}
+			jIdx, hasJSON := -1, false
+			if entry.jsonKey != "" {
+				jIdx, hasJSON = jsonIndex[entry.jsonKey]
+			}
+			switch {
+			case !hasProp && !hasJSON:
+				idx := len(collected)
+				collected = append(collected, nil)
+				putCollected(idx, entry)
+			case hasProp && (!hasJSON || pIdx == jIdx):
+				if depth < collected[pIdx].depth {
+					removeCollected(pIdx)
+					putCollected(pIdx, entry)
+				}
+			case hasJSON && !hasProp:
+				if depth < collected[jIdx].depth {
+					removeCollected(jIdx)
+					putCollected(jIdx, entry)
+				}
+			default:
+				pDepth := collected[pIdx].depth
+				jDepth := collected[jIdx].depth
+				if depth < pDepth && depth < jDepth {
+					target, drop := pIdx, jIdx
+					if jIdx < pIdx {
+						target, drop = jIdx, pIdx
+					}
+					removeCollected(target)
+					removeCollected(drop)
+					putCollected(target, entry)
+				} else if depth < pDepth {
+					removeCollected(pIdx)
+				}
+			}
 		}
 		if elemType.Kind() == reflect.Struct && typeName != "Time" && typeName != "Decimal" {
 			name, fm := getForeignField(field, model)
 			if name != "" && fm != nil {
-				foreignItems[name] = fm
+				if prevDepth, exists := foreignDepth[name]; !exists || depth < prevDepth {
+					foreignItems[name] = fm
+					foreignDepth[name] = depth
+				}
 			}
 		}
 	})
+
+	fields := make([]*view.FieldModel, 0, len(collected))
+	for _, entry := range collected {
+		if entry != nil && entry.model != nil {
+			fields = append(fields, entry.model)
+		}
+	}
 	count := len(fields)
 	for index, item := range fields {
 		if item.Type == "float64" || item.Type == "float32" || item.Type == "float" {
