@@ -22,10 +22,41 @@
 
 ### Fixed
 
-- `RouteWebSocketHub.Notice`：当路由实例与消息同时实现 `IRouterHashKey` 时按 `targetHash` 定向投递，未订阅 hash 零发布/零分配返回；优先调用可选 O(1) `HasPeerSubscribedHash`；非定向路由广播精确区分 `deliverLocal` 与 `forwardPeer`；在 `routeWebSocketPendingNotice` 缓存 `hash` 免除 `handleNoticeEvent` 两次重复 `json.Unmarshal`。
-- `CrossNodeNoticeBroker`：将无界 `go sendNoticeToPeer` 改为懒启动有界 worker 池（默认 `16` workers / `4096` 队列，队满非阻塞丢弃+原子计数+5s 限频日志）；新增 `NodeInfo` 短 TTL（`2s`）内存缓存与死节点订阅驱逐；对连续传输失败施加 per-peer 短周期退避与限频日志；新增 O(1) `HasPeerSubscribedHash` 并确保 `DrainAndStop` 并发幂等安全。
-- `MelodyManager.handleBufferFullError`：对同一 session 原子去重 `"buffer_full"`，确保缓冲满错误日志与 `50ms` 强制关闭协程最多各执行 1 次。
-- `kafkaConsumerRunner`：仅命中 `highMsgs` 常规背压时改为在 `drainCh`/50ms ticker 上等待至 `lowMsgs`，不再调用 `PauseFetchTopics`（避免触发 `franz-go` 丢弃已拉取解压的 `bufferedFetches` 重拉放大），保留 `highBytes` 与单分区毒丸隔离暂停；新增 `FetchMaxPartitionBytes`（默认 `1MiB`）与 `MaxConcurrentFetches`（默认 `2`）配置及 `CORE_MQ_KAFKA_FETCH_MAX_BYTES`、`CORE_MQ_KAFKA_FETCH_MAX_PARTITION_BYTES`、`CORE_MQ_KAFKA_MAX_CONCURRENT_FETCHES` 环境变量覆盖。
+- 无。
+
+### Security
+
+- 无。
+
+## [v1.18.9] - 2026-12-24
+
+### Added
+
+- 新增 `config.KafkaMQConfig.FetchMaxPartitionBytes`（默认 `1MiB`）与 `MaxConcurrentFetches`（默认 `2`）配置及负数校验，支持 `CORE_MQ_KAFKA_FETCH_MAX_BYTES`、`CORE_MQ_KAFKA_FETCH_MAX_PARTITION_BYTES`、`CORE_MQ_KAFKA_MAX_CONCURRENT_FETCHES` 环境变量覆盖，并同步更新 `CONFIG_RUNTIME_CAPABILITY_MATRIX.md`。
+- 新增 `run.EnvShutdownForceQuitTimeout`（`CORE_SHUTDOWN_FORCE_QUIT_TIMEOUT`）与 `WebServer.ShutdownForceQuitTimeout` 停机强杀宽限期配置（默认 `25s`，边界 `[2s, 5m]`，非法或 `<2s` 安全回退 `25s`、`>5m` 夹紧 `5m`），以及 `ServiceContext.SetShutdownBudget`、`ServiceContext.GetPublicRateLimiter` 与无锁幂等 `rest.Server.ShutdownContext`。
+
+### Changed
+
+- 优化 `nosql.PrefixedBadgerDB` write-behind 处置确认与历史压缩热路径（`v1.18.9-rc.2..rc.4`）：引入 `commitDispositionResultBlockWithDelete`（恢复 `8` 项反护航调度量子与 `32` 项确认/压缩块）、单迭代器 leapfrog 清理空组索引、结构化快照深拷贝 `cloneDispositionSnapshot`（不支持类型回退 JSON）、带写感知的增量历史 GC 游标扫描（`beginHistoryGCScan`/`finishHistoryGCScan`/`noteHistoryGCWrite`）、`retireDispositionBatchState` 批量退场与 `sharedBadgerMaxGCRounds=4` 限制，消除历史压缩游标回滚、批量读写放大与压缩饥饿。
+- 移除 `oltp/connection.go` 后台巡检中的同步强制 `runtime.GC()`（`performSmartGC` 改为无操作、`logCleanupStats` 不再手动触发 `runtime.GC()`），将 GC 回收交由 Go 运行时与 `GOMEMLIMIT`/`GOGC` 自主调度。
+- 重排 `ServiceContext` 五阶段优雅停机顺序：在关闭托管资源与释放 `boot_owner` 之前先并行排空在途 HTTP、gRPC 与 HMAC 鉴权请求，按 `forceQuit - 5s`（默认 `20s`）下发停机预算，并严格保留托管资源关闭失败时不释放 `boot_owner` 的 fail-closed 语义。
+
+### Deprecated
+
+- 无。
+
+### Removed
+
+- 无。
+
+### Fixed
+
+- 修复 `RouteWebSocketHub.Notice` 广播放大问题（`v1.18.9-rc.1`）：当路由实例与消息同时实现 `IRouterHashKey` 时按 `targetHash` 定向投递，未订阅 hash 零发布/零分配返回；优先调用可选 O(1) `HasPeerSubscribedHash`；非定向广播精确区分 `deliverLocal` 与 `forwardPeer`；在 `routeWebSocketPendingNotice` 缓存 `hash` 消除 `handleNoticeEvent` 两次重复 `json.Unmarshal`。
+- 修复 `CrossNodeNoticeBroker` 无界 goroutine 与死节点残留问题（`v1.18.9-rc.1`）：将无界 `go sendNoticeToPeer` 改为懒启动有界 worker 池（默认 `16` workers / `4096` 队列，队满非阻塞丢弃+原子计数+5s 限频日志）；新增 `NodeInfo` 短 TTL（`2s`）内存缓存与死节点订阅驱逐；对连续传输失败施加 per-peer 退避与限频日志；新增 O(1) `HasPeerSubscribedHash` 并保证 `DrainAndStop` 并发幂等安全。
+- 修复 `MelodyManager.handleBufferFullError` 缓冲满重复日志与重复起关闭协程问题（`v1.18.9-rc.1`）：对同一 session 原子去重 `"buffer_full"`，确保缓冲满日志与 `50ms` 强制关闭协程最多各执行 1 次。
+- 修复 `kafkaConsumerRunner` 仅命中 `highMsgs` 常规背压时调用 `PauseFetchTopics` 触发 `franz-go` 丢弃已拉取解压 `bufferedFetches` 造成重拉放大的问题（`v1.18.9-rc.1`）：改为在 `drainCh`/`50ms` ticker 上等待至 `lowMsgs`，保留 `highBytes` 与单分区毒丸隔离暂停。
+- 修复冷启动首请求在 `proc.Shutdown()` 持锁排空期间触发 `observability` 指标惰性初始化（`metric.NewCounterVec` -> `proc.AddShutdownListener`）导致 ABBA 死锁的问题（`v1.18.9-rc.5`）：改为在 `pkg/server/observability` 包 `init()` 预注册请求与事件指标向量（保持默认 Prometheus 开关门闩）。
+- 修复 `service/manage/view.go` 中 `modelToFiled` 在匿名嵌入结构体字段被外层覆盖时输出重复字段定义的问题：新增包内带匿名嵌入深度的 `walkModelFields`/`walkModelStruct` 与 `canonicalFieldKey`，按精确 Go `PropField` 与不区分大小写的规范 JSON 字段名执行外层覆盖去重并保序（多 `json:"-"` 互不碰撞但可按 `PropField` 遮蔽嵌入字段，`foreignItems` 同步按深度优先），主模型、子模型与 Search schema 一次生效。
 
 ### Security
 
