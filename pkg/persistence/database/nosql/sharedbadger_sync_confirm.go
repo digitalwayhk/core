@@ -400,8 +400,25 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDeleteCursor(key
 	if len(keys) == 0 {
 		return nil, 0, nil, nil
 	}
-	removeQueue := func(txn *badger.Txn, key string) (bool, error) {
-		queueKey := []byte(p.syncQueueKey(key))
+	// 预先在单块连续 keySlab 中构造 \x00sq:<dataKey>，避免事务循环内数百次切片与字符串分配。
+	slabLen := 0
+	for _, key := range keys {
+		slabLen += len(syncQueueKeyPrefix) + len(key)
+	}
+	keySlab := make([]byte, 0, slabLen)
+	type keyRange struct {
+		start int
+		end   int
+	}
+	ranges := make([]keyRange, len(keys))
+	for i, key := range keys {
+		s := len(keySlab)
+		keySlab = append(keySlab, syncQueueKeyPrefix...)
+		keySlab = append(keySlab, key...)
+		ranges[i] = keyRange{start: s, end: len(keySlab)}
+	}
+
+	removeQueue := func(txn *badger.Txn, queueKey []byte) (bool, error) {
 		if _, err := txn.Get(queueKey); err != nil {
 			if err == badger.ErrKeyNotFound {
 				return false, nil
@@ -421,20 +438,29 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDeleteCursor(key
 		removedPending := 0
 		var deletedItems []*T
 		var removedSQKeys map[string]bool
-		err := p.updateWriteBehindTransaction(func(txn *badger.Txn) error {
+		applyTxn := func(txn *badger.Txn, fgWritten map[string]struct{}) error {
 			confirmedKeys = confirmedKeys[:0]
 			removedPending = 0
 			deletedItems = deletedItems[:0]
 			removedSQKeys = make(map[string]bool, len(keys))
 			// Badger事务内待写项的Version为readTs，不能将已改写的重复key误认原MVCC版本。
 			written := make(map[string]bool, len(keys))
-			for _, key := range keys {
-				sqKey := p.syncQueueKey(key)
-				item, err := txn.Get([]byte(key))
+			for idx, key := range keys {
+				if fgWritten != nil {
+					if _, touched := fgWritten[key]; touched {
+						// 同事务内前台已重写或删除该键，旧快照不得覆盖或误删。
+						continue
+					}
+				}
+				kr := ranges[idx]
+				sqKeyBytes := keySlab[kr.start:kr.end]
+				dataKeyBytes := sqKeyBytes[len(syncQueueKeyPrefix):]
+				sqKey := string(sqKeyBytes)
+				item, err := txn.Get(dataKeyBytes)
 				if err != nil {
 					if err == badger.ErrKeyNotFound {
 						// 远程删除成功后本地数据已物理移除，清理队列并计为确认。
-						removed, err := removeQueue(txn, key)
+						removed, err := removeQueue(txn, sqKeyBytes)
 						if err != nil {
 							return err
 						}
@@ -451,9 +477,12 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDeleteCursor(key
 
 				if directItem := directDeleteItems[key]; directItem != nil {
 					proofMatched := false
+					sqVerified := false
 					if len(proofs) > 0 && !written[key] {
-						if snapTime, ok := snapshotTimes[key]; ok && proofs[0][key].matchesMetadataOnly(p.manager.db, key, item.Version(), snapTime) {
+						proof := proofs[0][key]
+						if snapTime, ok := snapshotTimes[key]; ok && proof.matchesMetadataOnly(p.manager.db, key, item.Version(), snapTime) {
 							proofMatched = true
+							sqVerified = proof.sqVerified
 						}
 					}
 					if !proofMatched {
@@ -465,7 +494,7 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDeleteCursor(key
 							continue
 						}
 						if wrapper.IsSynced || wrapper.HandedOff {
-							if delErr := txn.Delete([]byte(sqKey)); delErr != nil && !errors.Is(delErr, badger.ErrKeyNotFound) {
+							if delErr := txn.Delete(sqKeyBytes); delErr != nil && !errors.Is(delErr, badger.ErrKeyNotFound) {
 								return delErr
 							}
 							removedSQKeys[sqKey] = true
@@ -476,13 +505,21 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDeleteCursor(key
 							continue
 						}
 					}
-					if err := txn.Delete([]byte(key)); err != nil {
+					if err := txn.Delete(dataKeyBytes); err != nil {
 						return err
 					}
 					written[key] = true
-					removed, err := removeQueue(txn, key)
-					if err != nil {
-						return err
+					var removed bool
+					if sqVerified {
+						if err = txn.Delete(sqKeyBytes); err != nil {
+							return err
+						}
+						removed = true
+					} else {
+						removed, err = removeQueue(txn, sqKeyBytes)
+						if err != nil {
+							return err
+						}
 					}
 					if removed {
 						removedPending++
@@ -496,11 +533,14 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDeleteCursor(key
 				var wrapper SyncQueueItem[T]
 				var data []byte
 				fast := false
+				fastSQVerified := false
 				if err = item.Value(func(val []byte) error {
 					if len(proofs) > 0 && !written[key] && stampErr == nil {
-						if version, ok := snapshotTimes[key]; ok && proofs[0][key].matches(p.manager.db, key, item.Version(), version, val) {
+						proof := proofs[0][key]
+						if version, ok := snapshotTimes[key]; ok && proof.matches(p.manager.db, key, item.Version(), version, val) {
 							data, fast = markPlainSyncEnvelopeWithStamp(val, stamp)
 							if fast {
+								fastSQVerified = proof.sqVerified
 								return nil
 							}
 						}
@@ -514,7 +554,7 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDeleteCursor(key
 				if !fast {
 					// 已同步，清理队列条目后跳过
 					if wrapper.IsSynced || wrapper.HandedOff {
-						if delErr := txn.Delete([]byte(sqKey)); delErr != nil && !errors.Is(delErr, badger.ErrKeyNotFound) {
+						if delErr := txn.Delete(sqKeyBytes); delErr != nil && !errors.Is(delErr, badger.ErrKeyNotFound) {
 							return delErr
 						}
 						removedSQKeys[sqKey] = true
@@ -537,14 +577,22 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDeleteCursor(key
 					}
 
 				}
-				if err := txn.Set([]byte(key), data); err != nil {
+				if err := txn.Set(dataKeyBytes, data); err != nil {
 					return err // 把错误传播出去触发整体回滚
 				}
 				written[key] = true
 				// 同步成功，删除同步队列索引条目
-				removed, err := removeQueue(txn, key)
-				if err != nil {
-					return err
+				var removed bool
+				if fast && fastSQVerified {
+					if err = txn.Delete(sqKeyBytes); err != nil {
+						return err
+					}
+					removed = true
+				} else {
+					removed, err = removeQueue(txn, sqKeyBytes)
+					if err != nil {
+						return err
+					}
 				}
 				if removed {
 					removedPending++
@@ -553,7 +601,26 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDeleteCursor(key
 				confirmedKeys = append(confirmedKeys, key)
 			}
 			return nil
-		})
+		}
+
+		var err error
+		if p.plainConfirmSubmit != nil && p.disposition == nil {
+			cmd := &plainWriteBehindConfirmation{
+				apply: applyTxn,
+				items: len(keys),
+				onMetrics: func(lockWait, duration time.Duration, txErr error) {
+					p.recordLocalCommitMetrics(localCommitConfirmation, len(keys), lockWait, duration, txErr)
+				},
+			}
+			err = p.plainConfirmSubmit(cmd)
+			if err == ErrWriteStoreClosed {
+				return nil, 0, nil, err
+			}
+		} else {
+			err = p.updateWriteBehindTransactionKind(localCommitConfirmation, len(keys), func(txn *badger.Txn) error {
+				return applyTxn(txn, nil)
+			})
+		}
 
 		if err == nil {
 			cursor.finish(p.finishSyncQueueScan, removedSQKeys)

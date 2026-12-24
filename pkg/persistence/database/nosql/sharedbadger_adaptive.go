@@ -23,6 +23,7 @@ func (p *PrefixedBadgerDB[T]) initAdaptivePending() error {
 		return err
 	}
 	p.pendingCountCache = count
+	p.pendingCountAtomic.Store(int64(count))
 	// 零时间表示恢复的历史积压：绑定目标后直接排空。
 	return nil
 }

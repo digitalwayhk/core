@@ -11,6 +11,7 @@ import (
 	"github.com/zeromicro/go-zero/core/logx"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -192,8 +193,9 @@ type PrefixedBadgerDB[T types.IModel] struct {
 
 	localSubmit             func(func() error) error                // 显式有界store复用现有BatchCommitter，绑定前设置，之后不变。
 	localConfirmationSubmit func(*writeBehindConfirmation[T]) error // 独立组结果仍进入同FIFO，绑定前设置。
+	plainConfirmSubmit      func(*plainWriteBehindConfirmation) error
 
-	manager  *SharedBadgerManager
+	manager                 *SharedBadgerManager
 	prefix                  string // "user:", "order:", "product:"
 	sqPrefix                string // 预构建 "\x00sq:" + prefix，避免热路径重复拼接
 	dispositionPrefixCached string // 预构建 "\x00wb2:" + sha256(prefix) + ":"，避免热路径重复哈希
@@ -224,11 +226,12 @@ type PrefixedBadgerDB[T types.IModel] struct {
 	sadQueueLogLevel int
 	sadQueueMu       sync.Mutex
 
-	// 待同步计数缓存
-	pendingCountCache int
-	pendingFirstAt    time.Time // 空闲后首条 pending 成功入队时间；历史积压为零
-	pendingCountMutex sync.RWMutex
-	lastCountUpdate   time.Time
+	// 待同步计数缓存（pendingCountAtomic 供高频背压无锁读取，与 pendingCountCache 同步维护）
+	pendingCountCache  int
+	pendingCountAtomic atomic.Int64
+	pendingFirstAt     time.Time // 空闲后首条 pending 成功入队时间；历史积压为零
+	pendingCountMutex  sync.RWMutex
+	lastCountUpdate    time.Time
 
 	// 同步队列单调恢复游标：跳过已确认删除的历史 tombstones，同时保证低 key 写入永不漏扫。
 	sqCursorMu        sync.Mutex

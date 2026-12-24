@@ -599,6 +599,7 @@ func (p *PrefixedBadgerDB[T]) ForceDeleteLocal(item *T) error {
 	defer unlock()
 	wasPending := false
 	err := p.updateWriteBehindTransaction(func(txn *badger.Txn) error {
+		wasPending = false
 		// 同步队列索引是 pending 的权威事实。不依赖数据 value 反序列化，
 		// 否则损坏 value 被强制删除后会遗留错误的 pendingCountCache。
 		if _, getErr := txn.Get([]byte(p.syncQueueKey(key))); getErr == nil {

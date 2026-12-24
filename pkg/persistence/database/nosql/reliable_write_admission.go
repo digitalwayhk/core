@@ -8,8 +8,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/zeromicro/go-zero/core/syncx"
 )
 
 var (
@@ -34,7 +32,7 @@ type WriteAdmissionMetrics struct {
 type WriteAdmissionController struct {
 	attempts            atomic.Uint64
 	totalNanos          atomic.Int64
-	limit               syncx.TimeoutLimit
+	sem                 chan struct{}
 	config              WriteAdmissionConfig
 	backlogActive       atomic.Bool
 	backlogMu           sync.Mutex
@@ -52,7 +50,7 @@ func newWriteAdmissionController(config WriteAdmissionConfig) *WriteAdmissionCon
 		config.AcquireTimeout = time.Millisecond
 	}
 	return &WriteAdmissionController{
-		limit:  syncx.NewTimeoutLimit(config.MaxConcurrent),
+		sem:    make(chan struct{}, config.MaxConcurrent),
 		config: config,
 	}
 }
@@ -72,6 +70,24 @@ func (controller *WriteAdmissionController) Acquire(
 	if controller == nil {
 		return func() {}, nil
 	}
+	if err := controller.acquireFast(ctx, pending, diskBytes, now); err != nil {
+		return nil, err
+	}
+	var once sync.Once
+	return func() {
+		once.Do(controller.releaseFast)
+	}, nil
+}
+
+func (controller *WriteAdmissionController) acquireFast(
+	ctx context.Context,
+	pending int,
+	diskBytes int64,
+	now time.Time,
+) error {
+	if controller == nil {
+		return nil
+	}
 	started := time.Now()
 	controller.attempts.Add(1)
 	defer func() { controller.totalNanos.Add(time.Since(started).Nanoseconds()) }()
@@ -79,46 +95,62 @@ func (controller *WriteAdmissionController) Acquire(
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return err
 	}
 	if controller.config.HardDiskBytes > 0 && diskBytes >= controller.config.HardDiskBytes {
 		controller.rejectedDisk.Add(1)
-		return nil, fmt.Errorf("%w: bytes=%d limit=%d", ErrWriteRejectedDisk, diskBytes, controller.config.HardDiskBytes)
+		return fmt.Errorf("%w: bytes=%d limit=%d", ErrWriteRejectedDisk, diskBytes, controller.config.HardDiskBytes)
 	}
 	if controller.config.HardPending > 0 && pending >= controller.config.HardPending {
 		controller.rejectedPending.Add(1)
-		return nil, fmt.Errorf("%w: pending=%d hard_limit=%d", ErrWriteRejectedPending, pending, controller.config.HardPending)
+		return fmt.Errorf("%w: pending=%d hard_limit=%d", ErrWriteRejectedPending, pending, controller.config.HardPending)
 	}
 	if controller.backlogExpired(pending, now) {
 		controller.rejectedPending.Add(1)
-		return nil, fmt.Errorf("%w: pending=%d soft_limit=%d duration=%s",
+		return fmt.Errorf("%w: pending=%d soft_limit=%d duration=%s",
 			ErrWriteRejectedPending,
 			pending,
 			controller.config.SoftPending,
 			controller.config.MaxBacklogDuration,
 		)
 	}
+	// 无竞争快路径避免创建 timer 与闭包。
+	select {
+	case controller.sem <- struct{}{}:
+		return nil
+	default:
+	}
 	timeout := controller.config.AcquireTimeout
 	if deadline, ok := ctx.Deadline(); ok {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
 		if remaining < timeout {
 			timeout = remaining
 		}
 	}
-	if err := controller.limit.Borrow(timeout); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case controller.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
 		controller.rejectedConcurrency.Add(1)
-		return nil, fmt.Errorf("%w: timeout=%s", ErrWriteRejectedConcurrency, timeout)
+		return fmt.Errorf("%w: timeout=%s", ErrWriteRejectedConcurrency, timeout)
 	}
-	var once sync.Once
-	return func() {
-		once.Do(func() { _ = controller.limit.Return() })
-	}, nil
+}
+
+func (controller *WriteAdmissionController) releaseFast() {
+	if controller == nil {
+		return
+	}
+	select {
+	case <-controller.sem:
+	default:
+	}
 }
 
 // Metrics 返回当前准入控制器的无锁累计指标。

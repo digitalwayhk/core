@@ -20,6 +20,8 @@ type syncQueueReadProof struct {
 	updatedAt    time.Time
 	encodingHash [sha256.Size]byte
 	versionOnly  bool
+	// sqVerified 仅在持有 lockSyncKeys 且刚从 \x00sq: 扫描并读取原件的同步轮次置 true。
+	sqVerified bool
 }
 
 func (proof *syncQueueReadProof) matches(database *badger.DB, key string, version uint64, updatedAt time.Time, encoded []byte) bool {

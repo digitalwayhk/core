@@ -16,17 +16,27 @@ var (
 	ErrWriteBehindNotBound = errors.New("可靠写入尚未绑定 WriteBehind target")
 )
 
+const (
+	diskSizeCacheTTL            = 50 * time.Millisecond
+	diskSizeCacheMinHardLimit   = 16 << 20
+	diskSizeCacheLiveRatioNumer = 80
+	diskSizeCacheLiveRatioDenom = 100
+)
+
 // ReliableWriteStore 组合本地 Badger、Group Commit、准入控制和远端写回。
 type ReliableWriteStore[T types.IModel] struct {
-	db        *PrefixedBadgerDB[T]
-	batcher   *BatchCommitter[T]
-	admission *WriteAdmissionController
-	config    ReliableWriteStoreConfig
-	startedAt time.Time
-	closeOnce sync.Once
-	closeErr  error
-	closing   atomic.Bool
-	bound     atomic.Bool
+	db                  *PrefixedBadgerDB[T]
+	batcher             *BatchCommitter[T]
+	admission           *WriteAdmissionController
+	config              ReliableWriteStoreConfig
+	startedAt           time.Time
+	closeOnce           sync.Once
+	closeErr            error
+	closing             atomic.Bool
+	bound               atomic.Bool
+	cachedDiskBytes     atomic.Int64
+	cachedDiskAtNano    atomic.Int64
+	diskRefreshInFlight atomic.Bool
 }
 
 // NewReliableWriteStore 创建按服务和实例身份隔离的可靠 store 与独立 Admin handle。
@@ -53,6 +63,9 @@ func NewReliableWriteStore[T types.IModel](
 		db.localSubmit = store.batcher.submitLocalCommit
 		db.localConfirmationLimit = 8
 		db.localConfirmationSubmit = store.batcher.submitLocalConfirmation
+	} else {
+		store.batcher.commitWithPlainConfirm = db.applyWriteOperationsWithPlainConfirms
+		db.plainConfirmSubmit = store.batcher.submitPlainConfirmation
 	}
 	return store, &ReliableWriteStoreAdmin[T]{db: db}, nil
 }
@@ -64,7 +77,7 @@ func (store *ReliableWriteStore[T]) Save(ctx context.Context, item *T) error {
 
 // SaveBatch 按切片顺序可靠保存模型，并返回已提交的连续前缀。
 func (store *ReliableWriteStore[T]) SaveBatch(ctx context.Context, items []*T) (BatchWriteResult, error) {
-	return store.submitBatch(ctx, writeOperations(WriteOperationSave, items))
+	return store.submitBatchOwned(ctx, writeOperations(WriteOperationSave, items))
 }
 
 // Delete 可靠写入模型的删除 tombstone。
@@ -74,7 +87,7 @@ func (store *ReliableWriteStore[T]) Delete(ctx context.Context, item *T) error {
 
 // DeleteBatch 按切片顺序可靠写入删除 tombstone，并返回已提交的连续前缀。
 func (store *ReliableWriteStore[T]) DeleteBatch(ctx context.Context, items []*T) (BatchWriteResult, error) {
-	return store.submitBatch(ctx, writeOperations(WriteOperationDelete, items))
+	return store.submitBatchOwned(ctx, writeOperations(WriteOperationDelete, items))
 }
 
 // Add 是 Save 的兼容别名。
@@ -235,14 +248,15 @@ func (store *ReliableWriteStore[T]) Close(ctx context.Context) error {
 			ctx = context.Background()
 		}
 		var batchErr error
-		if store.db.localSubmit != nil {
+		hasInternalSubmit := store.db.localSubmit != nil || store.db.plainConfirmSubmit != nil
+		if hasInternalSubmit {
 			batchErr = store.batcher.drainAcceptedWrites(ctx)
 		} else {
 			batchErr = store.batcher.Close(ctx)
 		}
 		timeout := store.closeTimeout(ctx)
 		if batchErr != nil && ctx.Err() != nil {
-			if store.db.localSubmit != nil {
+			if hasInternalSubmit {
 				// 超时仍终止后台与提交面准入，已接受结果由原worker完成；不新增遗留队列。
 				dbErr := store.db.CloseWithTimeout(time.Nanosecond, time.Nanosecond)
 				store.closeErr = errors.Join(batchErr, dbErr, store.batcher.Close(ctx))
@@ -252,7 +266,7 @@ func (store *ReliableWriteStore[T]) Close(ctx context.Context) error {
 			return
 		}
 		dbErr := store.db.CloseWithTimeout(timeout, timeout)
-		if store.db.localSubmit != nil {
+		if hasInternalSubmit {
 			batchErr = errors.Join(batchErr, store.batcher.Close(ctx))
 		}
 		store.closeErr = errors.Join(batchErr, dbErr)
@@ -261,11 +275,44 @@ func (store *ReliableWriteStore[T]) Close(ctx context.Context) error {
 }
 
 func (store *ReliableWriteStore[T]) submit(ctx context.Context, operation WriteOperation[T]) error {
-	_, err := store.submitBatch(ctx, []WriteOperation[T]{operation})
+	_, err := store.submitBatchOwned(ctx, []WriteOperation[T]{operation})
 	return err
 }
 
+func (store *ReliableWriteStore[T]) admissionDiskBytes(nowNano int64) int64 {
+	limit := store.config.Admission.HardDiskBytes
+	if limit <= 0 {
+		return 0
+	}
+	cachedBytes := store.cachedDiskBytes.Load()
+	cachedAt := store.cachedDiskAtNano.Load()
+	// 小阈值（测试）或接近硬限（>=80%）或首次查询一律实时读取，避免放宽磁盘保护红线。
+	if limit < diskSizeCacheMinHardLimit || cachedAt == 0 || cachedBytes >= (limit/diskSizeCacheLiveRatioDenom)*diskSizeCacheLiveRatioNumer {
+		size := store.db.StorageSize()
+		total := size.LSMBytes + size.VLogBytes
+		store.cachedDiskBytes.Store(total)
+		store.cachedDiskAtNano.Store(nowNano)
+		return total
+	}
+	if nowNano-cachedAt >= int64(diskSizeCacheTTL) && store.diskRefreshInFlight.CompareAndSwap(false, true) {
+		size := store.db.StorageSize()
+		total := size.LSMBytes + size.VLogBytes
+		store.cachedDiskBytes.Store(total)
+		store.cachedDiskAtNano.Store(nowNano)
+		store.diskRefreshInFlight.Store(false)
+		return total
+	}
+	return cachedBytes
+}
+
 func (store *ReliableWriteStore[T]) submitBatch(
+	ctx context.Context,
+	operations []WriteOperation[T],
+) (BatchWriteResult, error) {
+	return store.submitBatchOwned(ctx, append([]WriteOperation[T](nil), operations...))
+}
+
+func (store *ReliableWriteStore[T]) submitBatchOwned(
 	ctx context.Context,
 	operations []WriteOperation[T],
 ) (BatchWriteResult, error) {
@@ -281,22 +328,16 @@ func (store *ReliableWriteStore[T]) submitBatch(
 	if err := ctx.Err(); err != nil {
 		return BatchWriteResult{}, err
 	}
+	now := time.Now()
 	var diskBytes int64
 	if store.admission.HasHardDiskLimit() {
-		size := store.db.StorageSize()
-		diskBytes = size.LSMBytes + size.VLogBytes
+		diskBytes = store.admissionDiskBytes(now.UnixNano())
 	}
-	release, err := store.admission.Acquire(
-		ctx,
-		store.db.GetCachedPendingSyncCount(),
-		diskBytes,
-		time.Now(),
-	)
-	if err != nil {
+	if err := store.admission.acquireFast(ctx, store.db.GetCachedPendingSyncCount(), diskBytes, now); err != nil {
 		return BatchWriteResult{}, err
 	}
-	defer release()
-	return store.batcher.SubmitBatch(ctx, operations)
+	defer store.admission.releaseFast()
+	return store.batcher.submitBatchOwned(ctx, operations)
 }
 
 func (store *ReliableWriteStore[T]) checkReadable(ctx context.Context) error {

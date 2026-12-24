@@ -70,6 +70,11 @@ func (p *PrefixedBadgerDB[T]) updateLocalTransactionDirect(kind localCommitKind,
 		}
 	}()
 	duration := time.Since(locked)
+	p.recordLocalCommitMetrics(kind, items, locked.Sub(start), duration, err)
+	return err
+}
+
+func (p *PrefixedBadgerDB[T]) recordLocalCommitMetrics(kind localCommitKind, items int, lockWait, duration time.Duration, err error) {
 	p.syncMetricsMu.Lock()
 	m := &p.syncMetrics.MetadataLocal
 	if kind == localCommitForeground {
@@ -79,7 +84,7 @@ func (p *PrefixedBadgerDB[T]) updateLocalTransactionDirect(kind localCommitKind,
 		m = &p.syncMetrics.ConfirmationLocal
 	}
 	m.Attempts++
-	m.LockWait += locked.Sub(start)
+	m.LockWait += lockWait
 	m.CommitDuration += duration
 	if duration > m.MaxCommitDuration {
 		m.MaxCommitDuration = duration
@@ -97,5 +102,4 @@ func (p *PrefixedBadgerDB[T]) updateLocalTransactionDirect(kind localCommitKind,
 		}
 	}
 	p.syncMetricsMu.Unlock()
-	return err
 }

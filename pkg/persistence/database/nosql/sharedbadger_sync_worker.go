@@ -129,6 +129,7 @@ func (p *PrefixedBadgerDB[T]) incrementPendingCount(delta int) {
 	previous := p.pendingCountCache
 	p.pendingCountCache += delta
 	pending := p.pendingCountCache
+	p.pendingCountAtomic.Store(int64(pending))
 	if pending > 0 && previous <= 0 {
 		p.pendingFirstAt = time.Now()
 	}
@@ -305,6 +306,7 @@ func (p *PrefixedBadgerDB[T]) syncToOtherDB() {
 			// 初始化 pendingCountCache，避免 ticker 因 cache=0 跳过同步
 			p.pendingCountMutex.Lock()
 			p.pendingCountCache = pendingCount
+			p.pendingCountAtomic.Store(int64(pendingCount))
 			p.pendingCountMutex.Unlock()
 
 			p.syncMutex.Lock()
@@ -543,9 +545,7 @@ func (p *PrefixedBadgerDB[T]) GetPendingSyncCount() (int, error) {
 // GetCachedPendingSyncCount 返回由写入和同步事务维护的 O(1) 待同步计数。
 // 它适合高频背压判断；运维对账仍应使用 GetPendingSyncCount 扫描同步索引。
 func (p *PrefixedBadgerDB[T]) GetCachedPendingSyncCount() int {
-	p.pendingCountMutex.RLock()
-	defer p.pendingCountMutex.RUnlock()
-	return p.pendingCountCache
+	return int(p.pendingCountAtomic.Load())
 }
 
 // deleteOrphanSyncQueueKeys 在事务内复核并发重新写入状态后安全清理残留队列索引，返回已确认删除键和最小未删除键。
@@ -809,11 +809,14 @@ func (p *PrefixedBadgerDB[T]) syncNextUnsyncedBatchAttempt(ctx context.Context, 
 	items := make([]*SyncQueueItem[T], 0, len(candidateDataKeys))
 	wrappers := make([]SyncQueueItem[T], len(candidateDataKeys))
 	proofs := make([]syncQueueReadProof, len(candidateDataKeys))
+	directDeleteCapable := supportsSyncAfterDelete[T]()
 	var staleSQKeys []string
 	err = p.manager.db.View(func(txn *badger.Txn) error {
+		var keyBuf []byte
 		for idx, dataKey := range candidateDataKeys {
 			sqKey := candidateSQKeys[idx]
-			dataItem, getErr := txn.Get([]byte(dataKey))
+			keyBuf = append(keyBuf[:0], dataKey...)
+			dataItem, getErr := txn.Get(keyBuf)
 			if getErr != nil {
 				if errors.Is(getErr, badger.ErrKeyNotFound) {
 					staleSQKeys = append(staleSQKeys, sqKey)
@@ -839,12 +842,25 @@ func (p *PrefixedBadgerDB[T]) syncNextUnsyncedBatchAttempt(ctx context.Context, 
 				wrapper.scanGen = gen
 				wrapper.scanSQKey = sqKey
 				proof := &proofs[idx]
-				*proof = syncQueueReadProof{
-					database:     p.manager.db,
-					key:          dataKey,
-					version:      dataItem.Version(),
-					updatedAt:    wrapper.UpdatedAt,
-					encodingHash: sha256.Sum256(val),
+				if directDeleteCapable {
+					// 直接删除路径只校验 DB/key/MVCC version/UpdatedAt，跳过 sha256；若运行时返回 false 则安全回退完整反序列化。
+					*proof = syncQueueReadProof{
+						database:    p.manager.db,
+						key:         dataKey,
+						version:     dataItem.Version(),
+						updatedAt:   wrapper.UpdatedAt,
+						versionOnly: true,
+						sqVerified:  true,
+					}
+				} else {
+					*proof = syncQueueReadProof{
+						database:     p.manager.db,
+						key:          dataKey,
+						version:      dataItem.Version(),
+						updatedAt:    wrapper.UpdatedAt,
+						encodingHash: sha256.Sum256(val),
+						sqVerified:   true,
+					}
 				}
 				wrapper.readProof = proof
 				items = append(items, wrapper)
@@ -879,7 +895,7 @@ func (p *PrefixedBadgerDB[T]) syncNextUnsyncedBatchAttempt(ctx context.Context, 
 	}
 
 	// Phase C：在同一按键锁内直接执行同步和确认，不再调用 currentSyncItems 重做读核验。
-	logx.Infof("开始同步 [prefix=%s, 数量: %d]", p.prefix, len(items))
+	logx.Debugf("开始同步 [prefix=%s, 数量: %d]", p.prefix, len(items))
 	confirmedKeys, err := p.syncBatchLocked(ctx, items, target, cursor)
 	successCount := len(confirmedKeys)
 	if err != nil {
@@ -894,7 +910,7 @@ func (p *PrefixedBadgerDB[T]) syncNextUnsyncedBatchAttempt(ctx context.Context, 
 		logx.Infof("同步部分完成 [prefix=%s, 成功: %d/%d]", p.prefix, successCount, len(items))
 		return successCount, false, nil
 	}
-	logx.Infof("同步成功 [prefix=%s, 成功: %d/%d]", p.prefix, successCount, len(items))
+	logx.Debugf("同步成功 [prefix=%s, 成功: %d/%d]", p.prefix, successCount, len(items))
 	return successCount, false, nil
 }
 
