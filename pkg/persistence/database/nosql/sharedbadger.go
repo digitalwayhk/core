@@ -246,10 +246,23 @@ type PrefixedBadgerDB[T types.IModel] struct {
 	closeErr  error
 	closeMu   sync.RWMutex
 
-	syncMetricsMu       sync.RWMutex
-	syncMetrics         SyncMetrics
-	onSyncAfterDeleteMu sync.RWMutex
-	onSyncAfterDeleteFn func(items []*T)
+	syncMetricsMu        sync.RWMutex
+	syncMetrics          SyncMetrics
+	onSyncAfterDeleteMu  sync.RWMutex
+	onSyncAfterDeleteFn  func(items []*T)
+	onDispositionEventMu sync.RWMutex
+	onDispositionEventFn func(WriteBehindDispositionEvent)
+}
+
+// SetOnWriteBehindDispositionEvent 注册失败处置停滞或暂停迁移成功提交后的脱敏回调。
+// 回调在本地事务提交与存储互斥之外触发，必须轻量、非阻塞且不得同步重入 ForceSyncBatch/ForceSyncAll。
+func (p *PrefixedBadgerDB[T]) SetOnWriteBehindDispositionEvent(fn func(WriteBehindDispositionEvent)) {
+	if p == nil {
+		return
+	}
+	p.onDispositionEventMu.Lock()
+	p.onDispositionEventFn = fn
+	p.onDispositionEventMu.Unlock()
 }
 
 // SetOnSyncAfterDelete 注册本地同步清理删键事务成功提交后的回调；仅在事务提交成功后触发。
@@ -277,6 +290,11 @@ type SyncMetrics struct {
 	TotalDuration  time.Duration
 	LastDuration   time.Duration
 	LastSuccessAt  time.Time
+	// DispositionPaused、DispositionUnknown、DispositionHandedOff 为 O(1) 原子维护的失败处置状态计数，
+	// 口径与 GetWriteBehindDispositionMetrics 保持一致（未启用失败处置模式时为零）。
+	DispositionPaused    int
+	DispositionUnknown   int
+	DispositionHandedOff int
 }
 
 // NewSharedBadgerDB 创建共享 BadgerDB 实例

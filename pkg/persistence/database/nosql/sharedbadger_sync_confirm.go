@@ -32,11 +32,9 @@ func (p *PrefixedBadgerDB[T]) confirmSyncSuccessWithCursor(successKeys []string,
 		}
 	}
 	confirmedKeys, removedPending, deletedItems, err := p.batchConfirmSyncedStatusWithDirectDeleteCursor(successKeys, snapshotTimes, directDeleteItems, cursor, proofs...)
-	if err != nil {
-		logx.Errorf("更新同步状态失败（下次循环将重试这些记录）[prefix=%s]: %v", p.prefix, err)
-		return nil, err
+	if removedPending > 0 {
+		p.incrementPendingCount(-removedPending)
 	}
-	p.incrementPendingCount(-removedPending)
 	if len(deletedItems) > 0 {
 		p.syncMetricsMu.Lock()
 		p.syncMetrics.MetadataLocal.Attempts++
@@ -47,6 +45,10 @@ func (p *PrefixedBadgerDB[T]) confirmSyncSuccessWithCursor(successKeys []string,
 		}
 		p.syncMetricsMu.Unlock()
 		p.invokeOnSyncAfterDelete(deletedItems)
+	}
+	if err != nil {
+		logx.Errorf("更新同步状态失败（下次循环将重试这些记录）[prefix=%s]: %v", p.prefix, err)
+		return nil, err
 	}
 	return confirmedKeys, nil
 }
@@ -400,6 +402,18 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDeleteCursor(key
 	if len(keys) == 0 {
 		return nil, 0, nil, nil
 	}
+	confirmedKeys, removedPending, deletedItems, removedSQKeys, err := p.batchConfirmSyncedStatusRange(keys, snapshotTimes, directDeleteItems, proofs...)
+	if err == nil || len(removedSQKeys) > 0 {
+		cursor.finish(p.finishSyncQueueScan, removedSQKeys)
+	}
+	return confirmedKeys, removedPending, deletedItems, err
+}
+
+// batchConfirmSyncedStatusRange 按事务提交普通写回确认；遇到 ErrTxnTooBig 时自动折半拆批提交。
+func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusRange(keys []string, snapshotTimes map[string]time.Time, directDeleteItems map[string]*T, proofs ...map[string]*syncQueueReadProof) ([]string, int, []*T, map[string]bool, error) {
+	if len(keys) == 0 {
+		return nil, 0, nil, nil, nil
+	}
 	// 预先在单块连续 keySlab 中构造 \x00sq:<dataKey>，避免事务循环内数百次切片与字符串分配。
 	slabLen := 0
 	for _, key := range keys {
@@ -614,7 +628,7 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDeleteCursor(key
 			}
 			err = p.plainConfirmSubmit(cmd)
 			if err == ErrWriteStoreClosed {
-				return nil, 0, nil, err
+				return nil, 0, nil, nil, err
 			}
 		} else {
 			err = p.updateWriteBehindTransactionKind(localCommitConfirmation, len(keys), func(txn *badger.Txn) error {
@@ -623,8 +637,27 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDeleteCursor(key
 		}
 
 		if err == nil {
-			cursor.finish(p.finishSyncQueueScan, removedSQKeys)
-			return confirmedKeys, removedPending, deletedItems, nil
+			return confirmedKeys, removedPending, deletedItems, removedSQKeys, nil
+		}
+
+		// 单批过大时自动折半拆批提交，避免调度队列卡死；已提交子批通过返回值汇总给游标与计数。
+		if errors.Is(err, badger.ErrTxnTooBig) && len(keys) > 1 {
+			middle := len(keys) / 2
+			leftConfirmed, leftRemoved, leftDeleted, leftSQ, leftErr := p.batchConfirmSyncedStatusRange(keys[:middle], snapshotTimes, directDeleteItems, proofs...)
+			rightConfirmed, rightRemoved, rightDeleted, rightSQ, rightErr := p.batchConfirmSyncedStatusRange(keys[middle:], snapshotTimes, directDeleteItems, proofs...)
+			mergedConfirmed := append(leftConfirmed, rightConfirmed...)
+			mergedDeleted := append(leftDeleted, rightDeleted...)
+			var mergedSQ map[string]bool
+			if len(leftSQ) > 0 || len(rightSQ) > 0 {
+				mergedSQ = make(map[string]bool, len(leftSQ)+len(rightSQ))
+				for k, v := range leftSQ {
+					mergedSQ[k] = v
+				}
+				for k, v := range rightSQ {
+					mergedSQ[k] = v
+				}
+			}
+			return mergedConfirmed, leftRemoved + rightRemoved, mergedDeleted, mergedSQ, errors.Join(leftErr, rightErr)
 		}
 
 		// 并发冲突：重试
@@ -634,7 +667,7 @@ func (p *PrefixedBadgerDB[T]) batchConfirmSyncedStatusWithDirectDeleteCursor(key
 			continue
 		}
 
-		return nil, 0, nil, err
+		return nil, 0, nil, nil, err
 	}
-	return nil, 0, nil, nil
+	return nil, 0, nil, nil, nil
 }

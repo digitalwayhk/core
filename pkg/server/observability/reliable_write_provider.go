@@ -6,9 +6,12 @@ import (
 
 // ReliableWriteMetricsSnapshot 是 Pending/可靠写指标的最小快照，避免 observability 依赖 persistence 包循环。
 type ReliableWriteMetricsSnapshot struct {
-	Pending   int
-	DiskBytes int64
-	SyncFail  float64
+	Pending              int
+	DiskBytes            int64
+	SyncFail             float64
+	DispositionPaused    int // O(1) 失败处置暂停计数
+	DispositionUnknown   int // O(1) 失败处置未知/在途/处理中计数
+	DispositionHandedOff int // O(1) 失败处置已交接计数
 }
 
 // ReliableWriteProvider 将可靠写 Metrics 暴露为 RuntimeMetricProvider。
@@ -30,9 +33,12 @@ func (p ReliableWriteProvider) RuntimeMetricSnapshot(context.Context) RuntimeCom
 		Component: "pending",
 		State:     "ok",
 		Gauges: map[string]float64{
-			"depth":      float64(m.Pending),
-			"disk_bytes": float64(m.DiskBytes),
-			"sync_fail":  m.SyncFail,
+			"depth":                  float64(m.Pending),
+			"disk_bytes":             float64(m.DiskBytes),
+			"sync_fail":              m.SyncFail,
+			"disposition_paused":     float64(m.DispositionPaused),
+			"disposition_unknown":    float64(m.DispositionUnknown),
+			"disposition_handed_off": float64(m.DispositionHandedOff),
 		},
 	}
 }

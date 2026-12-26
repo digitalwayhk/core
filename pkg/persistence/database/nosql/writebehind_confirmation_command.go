@@ -83,7 +83,8 @@ func (work *writeBehindConfirmation[T]) apply(txn *badger.Txn, groups map[string
 			continue
 		}
 		r.State = WriteBehindUnknown
-		r.Reason = "target_outcome_unknown"
+		setDispositionReason(&r, "target_outcome_unknown")
+		r.PausedAt = time.Time{}
 		if r.FirstFailureAt.IsZero() {
 			r.FirstFailureAt = time.Now().UTC()
 		}

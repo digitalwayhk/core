@@ -225,6 +225,12 @@ func (p *PrefixedBadgerDB[T]) runPlainConfirmsDirect(confirms []*plainWriteBehin
 		}
 	}
 	p.localStorageMu.Unlock()
+	if errors.Is(err, badger.ErrTxnTooBig) && len(confirms) > 1 {
+		middle := len(confirms) / 2
+		p.runPlainConfirmsDirect(confirms[:middle])
+		p.runPlainConfirmsDirect(confirms[middle:])
+		return
+	}
 	duration := time.Since(locked)
 	lockWait := locked.Sub(start)
 	for i, c := range confirms {

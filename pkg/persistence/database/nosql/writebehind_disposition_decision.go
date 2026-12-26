@@ -15,7 +15,11 @@ func (p *PrefixedBadgerDB[T]) applyDispositionDecision(ctx context.Context, d Wr
 	var finalState WriteBehindFailureState
 	var finalReason string
 	var finalCauseIdentity writeBehindCauseIdentity
+	var finalEvent *WriteBehindDispositionEvent
 	err := p.updateWriteBehindTransaction(func(txn *badger.Txn) error {
+		removed, applied = false, false
+		confirmedSnapshot = nil
+		finalEvent = nil
 		if e := ctx.Err(); e != nil {
 			return e
 		}
@@ -23,6 +27,7 @@ func (p *PrefixedBadgerDB[T]) applyDispositionDecision(ctx context.Context, d Wr
 		if e := dispositionRead(txn, p.dispositionPrefix()+"r:"+d.ID, &r); e != nil {
 			return e
 		}
+		prevState := r.State
 		defer func() { finalState = r.State; finalReason = r.Reason; finalCauseIdentity = dispositionCauseIdentity(r) }()
 		if d.ID == "" || d.Fingerprint != r.Fingerprint || !d.Version.Equal(r.Snapshot.UpdatedAt) {
 			return ErrWriteBehindDisposition
@@ -71,34 +76,39 @@ func (p *PrefixedBadgerDB[T]) applyDispositionDecision(ctx context.Context, d Wr
 				return ErrWriteBehindDisposition
 			}
 			if p.dispositionBudgetExhausted(&r, now) {
-				r.State = WriteBehindPaused
-				r.Reason = "target_budget_exhausted"
+				markDispositionPaused(&r, "target_budget_exhausted", now)
+				ev := buildDispositionEvent(&r, prevState, now)
+				finalEvent = &ev
 				return p.saveDisposition(txn, &r)
 			}
 			r.State = WriteBehindRetrying
-			r.Reason = "application_retry"
+			setDispositionReason(&r, "application_retry")
+			r.PausedAt = time.Time{}
 			r.NextAttemptAt = now.Add(d.RetryAfter)
 		case WriteBehindResolve:
 			if d.Outcome != WriteBehindStillUnknown {
 				return ErrWriteBehindDisposition
 			}
 			r.State = WriteBehindUnknown
-			r.Reason = "application_resolve"
+			setDispositionReason(&r, "application_resolve")
+			r.PausedAt = time.Time{}
 			r.NextAttemptAt = now.Add(p.disposition.policy.MinRetryInterval)
 			if r.HandlerAttempts >= p.disposition.policy.HandlerMaxAttempts {
-				r.State = WriteBehindPaused
-				r.Reason = "handler_budget_exhausted"
+				markDispositionPaused(&r, "handler_budget_exhausted", now)
+				ev := buildDispositionEvent(&r, prevState, now)
+				finalEvent = &ev
 			}
 		case WriteBehindPause:
-			r.State = WriteBehindPaused
-			r.Reason = "application_paused"
+			markDispositionPaused(&r, "application_paused", now)
+			ev := buildDispositionEvent(&r, prevState, now)
+			finalEvent = &ev
 		case WriteBehindHandoff:
 			receipt := d.Receipt
 			if receipt == nil || receipt.DispositionID != r.ID || !receipt.Version.Equal(r.Snapshot.UpdatedAt) || receipt.Fingerprint != r.Fingerprint || receipt.ReceiptID == "" || receipt.Owner == "" || receipt.DurableReference == "" || len(receipt.DurableReference) > 4096 {
 				return ErrWriteBehindDisposition
 			}
 			r.Receipt = receipt
-			r.Reason = "durable_handoff"
+			setDispositionReason(&r, "durable_handoff")
 			var e error
 			removed, e = p.completeDisposition(txn, &r, WriteBehindHandedOff)
 			return e
@@ -106,7 +116,7 @@ func (p *PrefixedBadgerDB[T]) applyDispositionDecision(ctx context.Context, d Wr
 			if d.Outcome != WriteBehindCommitted {
 				return ErrWriteBehindDisposition
 			}
-			r.Reason = "application_confirmed"
+			setDispositionReason(&r, "application_confirmed")
 			var e error
 			removed, e = p.completeDisposition(txn, &r, WriteBehindCompleted)
 			applied = removed
@@ -117,7 +127,8 @@ func (p *PrefixedBadgerDB[T]) applyDispositionDecision(ctx context.Context, d Wr
 				return ErrWriteBehindDisposition
 			}
 			r.State = WriteBehindReleased
-			r.Reason = "application_released"
+			setDispositionReason(&r, "application_released")
+			r.PausedAt = time.Time{}
 		default:
 			return ErrWriteBehindDisposition
 		}
@@ -127,9 +138,17 @@ func (p *PrefixedBadgerDB[T]) applyDispositionDecision(ctx context.Context, d Wr
 		p.disposition.causes.forget(finalCauseIdentity)
 		switch finalState {
 		case WriteBehindPaused:
-			logx.Errorw("write_behind_disposition_paused", logx.Field("reason", finalReason))
+			if finalEvent != nil {
+				p.emitDispositionEvent(*finalEvent)
+			}
 		case WriteBehindHandedOff:
-			logx.Infow("write_behind_disposition_handed_off", logx.Field("technical_only", true))
+			_, _, handedOff := p.disposition.dispositionCounts()
+			logx.Infow("write_behind_disposition_handed_off",
+				logx.Field("prefix", p.prefix),
+				logx.Field("store_id", p.disposition.policy.StoreID),
+				logx.Field("technical_only", true),
+				logx.Field("handed_off", handedOff),
+			)
 		case WriteBehindRetrying, WriteBehindUnknown:
 			logx.Debugw("write_behind_disposition_scheduled", logx.Field("reason", finalReason))
 		}

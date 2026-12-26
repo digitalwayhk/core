@@ -45,6 +45,39 @@ func dispositionWrite(txn *badger.Txn, key string, v any) error {
 func dispositionTerminal(s WriteBehindFailureState) bool {
 	return s == WriteBehindCompleted || s == WriteBehindReleased || s == WriteBehindSuperseded
 }
+
+// dispositionStateBucket 将失败处置状态映射为与 GetWriteBehindDispositionMetrics 一致的 O(1) 计数桶。
+func dispositionStateBucket(s WriteBehindFailureState) (paused, unknown, handedOff int64) {
+	switch s {
+	case WriteBehindPaused:
+		return 1, 0, 0
+	case WriteBehindUnknown, WriteBehindInFlight, WriteBehindHandling:
+		return 0, 1, 0
+	case WriteBehindHandedOff:
+		return 0, 0, 1
+	default:
+		return 0, 0, 0
+	}
+}
+
+// setDispositionReason 更新固定诊断原因，并在发生变化时保留上一步原因供排障溯源。
+func setDispositionReason[T types.IModel](r *WriteBehindFailureRecord[T], newReason string) {
+	if r.Reason != "" && r.Reason != newReason {
+		r.PreviousReason = r.Reason
+	}
+	r.Reason = newReason
+}
+
+// markDispositionPaused 将记录原子迁入暂停态，清理回调截止时间并记录暂停时间与上一步原因。
+func markDispositionPaused[T types.IModel](r *WriteBehindFailureRecord[T], reason string, now time.Time) {
+	r.State = WriteBehindPaused
+	setDispositionReason(r, reason)
+	r.HandlerDeadline = time.Time{}
+	if r.FirstFailureAt.IsZero() {
+		r.FirstFailureAt = now
+	}
+	r.PausedAt = now
+}
 func dispositionGroup[T types.IModel](r *WriteBehindFailureRecord[T]) string {
 	if r.Group != "" {
 		return dispositionHash("group:" + r.Group)
@@ -179,7 +212,7 @@ func (p *PrefixedBadgerDB[T]) ensureDispositionSnapshot(txn *badger.Txn, key str
 		if old.State == WriteBehindReady && old.Attempts == 0 {
 			old.State = WriteBehindSuperseded
 			oldGroupHash := dispositionGroup(&old)
-			if err = p.saveDispositionWithGroup(txn, &old, base, oldGroupHash, groups); err != nil {
+			if err = p.saveDispositionWithState(txn, &old, base, oldGroupHash, WriteBehindReady, true, groups); err != nil {
 				return err
 			}
 			// 必须比较实际组身份；同key改组仍须在最终写集上核验旧组。
@@ -192,7 +225,7 @@ func (p *PrefixedBadgerDB[T]) ensureDispositionSnapshot(txn *badger.Txn, key str
 			r.PreviousID = old.PreviousID
 		}
 	}
-	if err = p.saveDispositionWithGroup(txn, &r, base, rGroupHash); err != nil {
+	if err = p.saveDispositionWithState(txn, &r, base, rGroupHash, "", true); err != nil {
 		return err
 	}
 	if err = dispositionWrite(txn, keyPointer, id); err != nil {
@@ -205,10 +238,30 @@ func (p *PrefixedBadgerDB[T]) ensureDispositionSnapshot(txn *badger.Txn, key str
 }
 
 func (p *PrefixedBadgerDB[T]) saveDisposition(txn *badger.Txn, r *WriteBehindFailureRecord[T], deferredGroups ...map[string]struct{}) error {
-	return p.saveDispositionWithGroup(txn, r, p.dispositionPrefix(), dispositionGroup(r), deferredGroups...)
+	return p.saveDispositionWithState(txn, r, p.dispositionPrefix(), dispositionGroup(r), "", false, deferredGroups...)
 }
 
 func (p *PrefixedBadgerDB[T]) saveDispositionWithGroup(txn *badger.Txn, r *WriteBehindFailureRecord[T], base, group string, deferredGroups ...map[string]struct{}) error {
+	return p.saveDispositionWithState(txn, r, base, group, "", false, deferredGroups...)
+}
+
+// saveDispositionWithState 持久化失败状态记录，并在当前事务写集内记录 O(1) 状态桶增量。
+// hasPrevState 为 true 时直接复用调用方已知旧状态，避免热路径产生额外 Badger 读取。
+func (p *PrefixedBadgerDB[T]) saveDispositionWithState(txn *badger.Txn, r *WriteBehindFailureRecord[T], base, group string, prevState WriteBehindFailureState, hasPrevState bool, deferredGroups ...map[string]struct{}) error {
+	trackDelta := p.disposition != nil && p.disposition.txnDeltaActive && !p.disposition.bootstrapping
+	oldState := prevState
+	if trackDelta && !hasPrevState {
+		var existing struct {
+			State WriteBehindFailureState
+		}
+		if err := dispositionRead(txn, base+"r:"+r.ID, &existing); err == nil {
+			oldState = existing.State
+		} else if errors.Is(err, badger.ErrKeyNotFound) {
+			oldState = ""
+		} else {
+			return err
+		}
+	}
 	stored, err := p.terminalDispositionForStorage(txn, r)
 	if err != nil {
 		return err
@@ -246,9 +299,17 @@ func (p *PrefixedBadgerDB[T]) saveDispositionWithGroup(txn *badger.Txn, r *Write
 			return err
 		}
 		if !dispositionTerminal(r.State) {
-			return dispositionWrite(txn, base+"target:"+r.ID, r.ID)
+			if err := dispositionWrite(txn, base+"target:"+r.ID, r.ID); err != nil {
+				return err
+			}
+		} else {
+			if err := txn.Delete([]byte(base + "target:" + r.ID)); err != nil {
+				return err
+			}
 		}
-		return txn.Delete([]byte(base + "target:" + r.ID))
+	}
+	if trackDelta {
+		p.disposition.recordTxnStateTransition(oldState, r.State)
 	}
 	return nil
 }
@@ -437,11 +498,13 @@ func (p *PrefixedBadgerDB[T]) completeDispositionWithDelete(txn *badger.Txn, r *
 			}
 		}
 	}
+	prevState := r.State
 	r.State = state
 	r.LocalConfirmed = removed && state == WriteBehindCompleted
 	r.HandlerDeadline = time.Time{}
 	r.NextAttemptAt = time.Time{}
-	return removed, inlineDeleted, p.saveDisposition(txn, r, deferredGroups...)
+	r.PausedAt = time.Time{}
+	return removed, inlineDeleted, p.saveDispositionWithState(txn, r, p.dispositionPrefix(), dispositionGroup(r), prevState, true, deferredGroups...)
 }
 
 // ApplyWriteBehindDecision 由受信任应用恢复/处置原生命周期，不重置任何预算；Release仅解除已交接的顺序屏障。

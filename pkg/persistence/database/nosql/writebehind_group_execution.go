@@ -8,7 +8,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/dgraph-io/badger/v4"
 	"github.com/digitalwayhk/core/pkg/persistence/types"
 	"github.com/zeromicro/go-zero/core/logx"
 )
@@ -82,12 +81,9 @@ reservedSlots:
 	if err = p.pruneDispositionCauses(); err != nil {
 		return nil, false, err
 	}
-	selected, notify, e := p.selectDispositionRound(reserved)
-	// 只重建已回滚的纯本地选批写集；直到实际事务能提交才预留attempt和调用target。
-	for size := reserved / 2; errors.Is(e, badger.ErrTxnTooBig) && size > 0; size /= 2 {
-		selected, notify, e = p.selectDispositionRound(size)
-	}
+	selected, notify, e := p.selectDispositionRoundAdaptive(reserved)
 	if e != nil {
+		p.maybeLogDispositionSelectionFailed(e)
 		return nil, false, e
 	}
 	// 组和ID在选择事务提交之后、释放syncExecMu之前登记，下一次选批不会误判仍在执行的InFlight。
@@ -239,6 +235,9 @@ func (p *PrefixedBadgerDB[T]) syncWithIndependentGroups() {
 			} else if remaining < delay {
 				delay = remaining
 			}
+		}
+		if len(jobs) == 0 && rt.groups.active.Load() == 0 {
+			p.maybeLogDispositionPausedStalled()
 		}
 		logx.Debugw("write_behind_group_dispatch", logx.Field("selected", len(jobs)), logx.Field("target_active", rt.groups.active.Load()), logx.Field("target_queued", len(rt.groups.jobs)), logx.Field("target_limit", cap(rt.groups.slots)), logx.Field("history_scanned", history.Scanned), logx.Field("history_removed", history.Removed), logx.Field("history_stripped", history.Stripped), logx.Field("has_error", err != nil))
 		if delay == 0 && (len(jobs) > 0 || historyDraining) {

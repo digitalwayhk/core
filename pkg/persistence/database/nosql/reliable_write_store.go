@@ -160,6 +160,15 @@ func (store *ReliableWriteStore[T]) SetOnSyncAfterDelete(fn func(items []*T)) {
 	store.db.SetOnSyncAfterDelete(fn)
 }
 
+// SetOnWriteBehindDispositionEvent 注册失败处置停滞或暂停迁移成功提交后的脱敏回调。
+// 回调在本地事务提交与存储互斥之外触发，必须轻量、非阻塞且不得同步重入 ForceSyncBatch/ForceSyncAll。
+func (store *ReliableWriteStore[T]) SetOnWriteBehindDispositionEvent(fn func(WriteBehindDispositionEvent)) {
+	if store == nil || store.db == nil {
+		return
+	}
+	store.db.SetOnWriteBehindDispositionEvent(fn)
+}
+
 // ListWriteBehindFailures 分页读取受应用权限保护的原失败记录，不提供管理页面或匿名API。
 func (store *ReliableWriteStore[T]) ListWriteBehindFailures(after string, limit int) ([]WriteBehindFailureRecord[T], string, error) {
 	if store == nil || store.db == nil {

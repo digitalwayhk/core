@@ -296,3 +296,15 @@ Stable新增ownership.GroupWorkBudgetOptions、NewGroupWorkBudget、GroupWorkBud
 新增 `event.SharedKeyBatchSubscription`、`ServiceContext/ServiceEventBridge.SubscribeSharedKeyBatchEvent`、`MQBridge/MQManager.SubscribeSharedKeyBatchReliable` 及可选 `SharedKeyBatchExternalSubscriber` / `SharedKeyBatchReliableMQProvider`。MaxBatch显式1..64；原订阅、必选Provider接口、配置/消息/PEL/游标/原W标记不变。Broker-only入口与同进程单条形状互斥；旧/新独立进程同原SharedKeys组可混跑，批边界不作幂等身份。Redis支持，NATS/Provider切换拒绝；首版自动DLQ策略MaxDeliveries>0明确返回ErrSharedKeyBatchRetryUnsupported，禁止猜测批内归责或静默关闭原策略。完整升级/退回原单条及预算边界见[指南](archive/SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)。
 
 批量MaxBatch仅为上界：连续同类型且唯一匹配handler可合并；类型切换分段，重叠handler或原Stream控制处理器参与时沿原事件顺序逐条执行，避免跨类型或处理器副作用越序。原Provider批的全部分段真实成功才ACK；已提交分段重投仍依原EventID幂等。
+
+## WriteBehind 失败处置 O(1) 观测、非静默告警与串行 ErrTxnTooBig 折半重试（加性）
+
+基于 `v1.18.10-rc.1`（`2b6a98b8`）加性扩展以下公开契约，不破坏既有签名与结构体可比较性，不修改 `WriteBehindFailurePolicy` 或其持久 `mode` 指纹，旧卷完全兼容：
+
+- `nosql.SyncMetrics` 新增加性字段 `DispositionPaused`、`DispositionUnknown`、`DispositionHandedOff`（均 `int`），由 `writeBehindDispositionRuntime` 在启动扫描及每个 Badger 事务实际提交成功后按 O(1) 原子维护（回滚不改变计数），口径与 `GetWriteBehindDispositionMetrics()` 严格一致，`Metrics()` 零 Badger 扫描；未启用失败处置模式时恒为 `0`。
+- `nosql.WriteBehindFailureRecord[T]` 新增加性可选字段 `PausedAt time.Time` 与 `PreviousReason string`（均 `json:",omitempty"`），用于保留进入暂停/停滞态的时间与上一步固定诊断原因，不影响既有 `Fingerprint` 与旧记录读取。
+- 新增 `nosql.WriteBehindDispositionEvent`（纯脱敏标量/枚举/时间技术元数据，不含 `Snapshot`/`Key`/`Group`/`ErrorMessage`/`Receipt`）及 `PrefixedBadgerDB[T].SetOnWriteBehindDispositionEvent` / `ReliableWriteStore[T].SetOnWriteBehindDispositionEvent` 注册回调（在本地事务提交与存储互斥之外触发，内置 `recover` 隔离 panic 且不泄露载荷）。
+- `observability.ReliableWriteMetricsSnapshot` 新增加性字段 `DispositionPaused`、`DispositionUnknown`、`DispositionHandedOff`，`ReliableWriteProvider` 按 `disposition_paused`、`disposition_unknown`、`disposition_handed_off` 导出并在 `allowedGaugeNames` 登记固定低基数白名单。
+- 补齐 `handler_timeout`、`handler_budget_exhausted`（含 `dispatchDisposition`）、`handler_capacity`、`target_budget_exhausted` 等迁移的 `write_behind_disposition_paused` / `write_behind_disposition_stalled` 脱敏告警日志、启动留存 `write_behind_disposition_paused_retained` 及 60s 限频 `write_behind_disposition_paused_stalled` / `write_behind_disposition_selection_failed` 告警。
+- 串行选批 `selectDispositionRoundAdaptive`、启动恢复 `bootstrapDispositions`、普通同步确认 `batchConfirmSyncedStatusRange` 与 `runPlainConfirmsDirect` 补充 `badger.ErrTxnTooBig` 自动折半拆批提交，不卡死调度队列；既有包内原子单次入口 `selectDispositionRound` 语义不变。
+

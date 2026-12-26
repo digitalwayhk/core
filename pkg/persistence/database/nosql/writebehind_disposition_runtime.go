@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dgraph-io/badger/v4"
@@ -90,6 +91,18 @@ type writeBehindDispositionRuntime[T types.IModel] struct {
 	targetCacheValid   bool
 	targetCacheVersion uint64
 	targetCacheID      string
+	// O(1) 原子状态计数，仅在启动扫描或 Badger 事务实际提交成功后更新。
+	pausedCount        atomic.Int64
+	unknownCount       atomic.Int64
+	handedOffCount     atomic.Int64
+	txnDeltaActive     bool
+	txnPausedDelta     int64
+	txnUnknownDelta    int64
+	txnHandedOffDelta  int64
+	bootstrapping      bool
+	stalledLogInterval time.Duration
+	lastStalledLogNano atomic.Int64
+	lastSelectErrNano  atomic.Int64
 	// 终态历史回收单调游标：避免每轮从 gc: 时间戳 0 重扫已删未 compact 的 tombstone。
 	gcCursorMu        sync.Mutex
 	gcResumeKey       string
@@ -160,7 +173,200 @@ func (p *PrefixedBadgerDB[T]) UseWriteBehindWithFailureHandlerOptions(target Wri
 	return nil
 }
 
+func (rt *writeBehindDispositionRuntime[T]) beginTxnDelta() {
+	rt.txnDeltaActive = true
+	rt.txnPausedDelta = 0
+	rt.txnUnknownDelta = 0
+	rt.txnHandedOffDelta = 0
+}
+
+func (rt *writeBehindDispositionRuntime[T]) recordTxnStateTransition(prev, next WriteBehindFailureState) {
+	prevP, prevU, prevH := dispositionStateBucket(prev)
+	nextP, nextU, nextH := dispositionStateBucket(next)
+	rt.txnPausedDelta += nextP - prevP
+	rt.txnUnknownDelta += nextU - prevU
+	rt.txnHandedOffDelta += nextH - prevH
+}
+
+func (rt *writeBehindDispositionRuntime[T]) finishTxnDelta(committed bool) {
+	if committed {
+		if rt.txnPausedDelta != 0 {
+			rt.pausedCount.Add(rt.txnPausedDelta)
+		}
+		if rt.txnUnknownDelta != 0 {
+			rt.unknownCount.Add(rt.txnUnknownDelta)
+		}
+		if rt.txnHandedOffDelta != 0 {
+			rt.handedOffCount.Add(rt.txnHandedOffDelta)
+		}
+	}
+	rt.discardTxnDelta()
+}
+
+func (rt *writeBehindDispositionRuntime[T]) discardTxnDelta() {
+	rt.txnDeltaActive = false
+	rt.txnPausedDelta = 0
+	rt.txnUnknownDelta = 0
+	rt.txnHandedOffDelta = 0
+}
+
+func (rt *writeBehindDispositionRuntime[T]) dispositionCounts() (paused, unknown, handedOff int) {
+	if rt == nil {
+		return 0, 0, 0
+	}
+	return int(rt.pausedCount.Load()), int(rt.unknownCount.Load()), int(rt.handedOffCount.Load())
+}
+
+func buildDispositionEvent[T types.IModel](r *WriteBehindFailureRecord[T], prevState WriteBehindFailureState, now time.Time) WriteBehindDispositionEvent {
+	return WriteBehindDispositionEvent{
+		OccurredAt:      now,
+		Store:           r.Store,
+		RecordID:        r.ID,
+		PreviousState:   prevState,
+		State:           r.State,
+		Scope:           r.Scope,
+		Reason:          r.Reason,
+		PreviousReason:  r.PreviousReason,
+		Attempts:        r.Attempts,
+		HandlerAttempts: r.HandlerAttempts,
+		FirstAttemptAt:  r.FirstAttemptAt,
+		FirstFailureAt:  r.FirstFailureAt,
+		PausedAt:        r.PausedAt,
+	}
+}
+
+func (p *PrefixedBadgerDB[T]) emitDispositionEvent(ev WriteBehindDispositionEvent) {
+	if p.disposition != nil {
+		ev.PausedCount, ev.UnknownCount, ev.HandedOffCount = p.disposition.dispositionCounts()
+	}
+	fields := []logx.LogField{
+		logx.Field("prefix", p.prefix),
+		logx.Field("store_id", ev.Store),
+		logx.Field("reason", ev.Reason),
+		logx.Field("previous_reason", ev.PreviousReason),
+		logx.Field("state", string(ev.State)),
+		logx.Field("previous_state", string(ev.PreviousState)),
+		logx.Field("scope", string(ev.Scope)),
+		logx.Field("attempts", ev.Attempts),
+		logx.Field("handler_attempts", ev.HandlerAttempts),
+		logx.Field("paused", ev.PausedCount),
+		logx.Field("unknown", ev.UnknownCount),
+		logx.Field("handed_off", ev.HandedOffCount),
+	}
+	if ev.State == WriteBehindPaused {
+		logx.Errorw("write_behind_disposition_paused", fields...)
+	} else {
+		logx.Errorw("write_behind_disposition_stalled", fields...)
+	}
+	p.invokeOnDispositionEvent(ev)
+}
+
+func (p *PrefixedBadgerDB[T]) invokeOnDispositionEvent(ev WriteBehindDispositionEvent) {
+	if p == nil {
+		return
+	}
+	p.onDispositionEventMu.RLock()
+	fn := p.onDispositionEventFn
+	p.onDispositionEventMu.RUnlock()
+	if fn == nil {
+		return
+	}
+	defer func() {
+		if recover() != nil {
+			logx.Errorw("write_behind_disposition_event_hook_panic",
+				logx.Field("prefix", p.prefix),
+				logx.Field("store_id", ev.Store),
+				logx.Field("reason", ev.Reason),
+			)
+		}
+	}()
+	fn(ev)
+}
+
+func (p *PrefixedBadgerDB[T]) dispositionStalledLogInterval() time.Duration {
+	if p.disposition != nil && p.disposition.stalledLogInterval > 0 {
+		return p.disposition.stalledLogInterval
+	}
+	return 60 * time.Second
+}
+
+func (p *PrefixedBadgerDB[T]) allowRateLimitedLog(slot *atomic.Int64, now time.Time) bool {
+	interval := p.dispositionStalledLogInterval()
+	nowNano := now.UnixNano()
+	for {
+		last := slot.Load()
+		if last != 0 && nowNano-last < int64(interval) {
+			return false
+		}
+		if slot.CompareAndSwap(last, nowNano) {
+			return true
+		}
+	}
+}
+
+func (p *PrefixedBadgerDB[T]) maybeLogDispositionPausedStalled() {
+	rt := p.disposition
+	if rt == nil {
+		return
+	}
+	paused, unknown, handedOff := rt.dispositionCounts()
+	if paused <= 0 {
+		return
+	}
+	if !p.allowRateLimitedLog(&rt.lastStalledLogNano, time.Now()) {
+		return
+	}
+	logx.Errorw("write_behind_disposition_paused_stalled",
+		logx.Field("prefix", p.prefix),
+		logx.Field("store_id", rt.policy.StoreID),
+		logx.Field("paused", paused),
+		logx.Field("unknown", unknown),
+		logx.Field("handed_off", handedOff),
+		logx.Field("pending", p.GetCachedPendingSyncCount()),
+	)
+}
+
+func classifyDispositionErrorKind(err error) string {
+	switch {
+	case errors.Is(err, badger.ErrTxnTooBig):
+		return "txn_too_big"
+	case errors.Is(err, context.Canceled):
+		return "context_canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "context_deadline_exceeded"
+	case errors.Is(err, ErrWriteStoreClosed):
+		return "store_closed"
+	case errors.Is(err, ErrWriteBehindDisposition):
+		return "disposition_rejected"
+	case errors.Is(err, badger.ErrConflict):
+		return "conflict"
+	default:
+		return "other"
+	}
+}
+
+func (p *PrefixedBadgerDB[T]) maybeLogDispositionSelectionFailed(err error) {
+	rt := p.disposition
+	if rt == nil || err == nil {
+		return
+	}
+	if !p.allowRateLimitedLog(&rt.lastSelectErrNano, time.Now()) {
+		return
+	}
+	paused, unknown, handedOff := rt.dispositionCounts()
+	logx.Errorw("write_behind_disposition_selection_failed",
+		logx.Field("prefix", p.prefix),
+		logx.Field("store_id", rt.policy.StoreID),
+		logx.Field("error_kind", classifyDispositionErrorKind(err)),
+		logx.Field("paused", paused),
+		logx.Field("unknown", unknown),
+		logx.Field("handed_off", handedOff),
+	)
+}
+
 func (p *PrefixedBadgerDB[T]) bootstrapDispositions() error {
+	p.disposition.bootstrapping = true
+	defer func() { p.disposition.bootstrapping = false }()
 	base := p.dispositionPrefix()
 	b, _ := json.Marshal(p.disposition.policy)
 	fingerprint := dispositionHash(string(b))
@@ -196,6 +402,7 @@ func (p *PrefixedBadgerDB[T]) bootstrapDispositions() error {
 	if err := p.initializeTerminalHistory(); err != nil {
 		return err
 	}
+	var bootPaused, bootUnknown, bootHandedOff int64
 	// 启动时分段补齐旧pending；每段有界，监听前完成，不在业务请求里扫描全部历史。
 	for _, prefix := range []string{p.syncQueuePrefix(), base + "q:"} {
 		cursor := ""
@@ -222,71 +429,129 @@ func (p *PrefixedBadgerDB[T]) bootstrapDispositions() error {
 			if len(keys) == 0 {
 				break
 			}
-			err = p.updateWriteBehindTransaction(func(txn *badger.Txn) error {
-				for _, key := range keys {
-					if prefix == p.syncQueuePrefix() {
-						dataKey := p.dataKeyFromSyncQueueKey(key)
-						var existing string
-						e := dispositionRead(txn, base+"key:"+dispositionHash(dataKey), &existing)
-						imported := errors.Is(e, badger.ErrKeyNotFound)
-						if e != nil && !imported {
-							return e
-						}
-						if e = p.ensureDispositionEntry(txn, dataKey); e != nil {
-							return e
-						}
-						if imported {
-							if e = dispositionRead(txn, base+"key:"+dispositionHash(dataKey), &existing); e != nil {
-								return e
-							}
-							var r WriteBehindFailureRecord[T]
-							if e = dispositionRead(txn, base+"r:"+existing, &r); e != nil {
-								return e
-							}
-							r.State = WriteBehindUnknown
-							r.Reason = "legacy_outcome_unknown"
-							r.FirstFailureAt = time.Now().UTC()
-							if e = p.saveDisposition(txn, &r); e != nil {
-								return e
-							}
-						}
-						continue
-					}
-					var id string
-					if e := dispositionRead(txn, key, &id); errors.Is(e, badger.ErrKeyNotFound) {
-						continue
-					} else if e != nil {
-						return e
-					}
-					var r WriteBehindFailureRecord[T]
-					if e := dispositionRead(txn, base+"r:"+id, &r); e != nil {
-						return e
-					}
-					if r.State == WriteBehindInFlight || r.State == WriteBehindHandling {
-						r.State = WriteBehindUnknown
-						r.Reason = "recovered_unknown"
-						if r.FirstFailureAt.IsZero() {
-							r.FirstFailureAt = time.Now().UTC()
-						}
-						r.HandlerDeadline = time.Time{}
-						if e := p.saveDisposition(txn, &r); e != nil {
-							return e
-						}
-					}
-				}
-				return nil
-			})
+			if prefix == p.syncQueuePrefix() {
+				err = p.bootstrapDispositionSyncQueueKeys(keys)
+			} else {
+				var pagePaused, pageUnknown, pageHandedOff int64
+				pagePaused, pageUnknown, pageHandedOff, err = p.bootstrapDispositionQueueKeys(keys)
+				bootPaused += pagePaused
+				bootUnknown += pageUnknown
+				bootHandedOff += pageHandedOff
+			}
 			if err != nil {
 				return err
 			}
 			cursor = keys[len(keys)-1][len(prefix):]
 		}
 	}
+	p.disposition.pausedCount.Store(bootPaused)
+	p.disposition.unknownCount.Store(bootUnknown)
+	p.disposition.handedOffCount.Store(bootHandedOff)
+	if bootPaused > 0 {
+		logx.Errorw("write_behind_disposition_paused_retained",
+			logx.Field("prefix", p.prefix),
+			logx.Field("store_id", p.disposition.policy.StoreID),
+			logx.Field("paused", bootPaused),
+			logx.Field("unknown", bootUnknown),
+			logx.Field("handed_off", bootHandedOff),
+		)
+	}
 	// 绑定返回前完成首次范围核验，原卷冷扫描不借首笔Save占用前台提交器。
 	return p.updateWriteBehindTransaction(func(txn *badger.Txn) error {
 		_, err := p.dispositionTargetID(txn)
 		return err
 	})
+}
+
+func (p *PrefixedBadgerDB[T]) bootstrapDispositionSyncQueueKeys(keys []string) error {
+	base := p.dispositionPrefix()
+	err := p.updateWriteBehindTransaction(func(txn *badger.Txn) error {
+		for _, key := range keys {
+			dataKey := p.dataKeyFromSyncQueueKey(key)
+			var existing string
+			e := dispositionRead(txn, base+"key:"+dispositionHash(dataKey), &existing)
+			imported := errors.Is(e, badger.ErrKeyNotFound)
+			if e != nil && !imported {
+				return e
+			}
+			if e = p.ensureDispositionEntry(txn, dataKey); e != nil {
+				return e
+			}
+			if imported {
+				if e = dispositionRead(txn, base+"key:"+dispositionHash(dataKey), &existing); e != nil {
+					return e
+				}
+				var r WriteBehindFailureRecord[T]
+				if e = dispositionRead(txn, base+"r:"+existing, &r); e != nil {
+					return e
+				}
+				r.State = WriteBehindUnknown
+				setDispositionReason(&r, "legacy_outcome_unknown")
+				r.FirstFailureAt = time.Now().UTC()
+				if e = p.saveDisposition(txn, &r); e != nil {
+					return e
+				}
+			}
+		}
+		return nil
+	})
+	if errors.Is(err, badger.ErrTxnTooBig) && len(keys) > 1 {
+		mid := len(keys) / 2
+		if e := p.bootstrapDispositionSyncQueueKeys(keys[:mid]); e != nil {
+			return e
+		}
+		return p.bootstrapDispositionSyncQueueKeys(keys[mid:])
+	}
+	return err
+}
+
+func (p *PrefixedBadgerDB[T]) bootstrapDispositionQueueKeys(keys []string) (paused, unknown, handedOff int64, err error) {
+	base := p.dispositionPrefix()
+	err = p.updateWriteBehindTransaction(func(txn *badger.Txn) error {
+		paused, unknown, handedOff = 0, 0, 0
+		for _, key := range keys {
+			var id string
+			if e := dispositionRead(txn, key, &id); errors.Is(e, badger.ErrKeyNotFound) {
+				continue
+			} else if e != nil {
+				return e
+			}
+			var r WriteBehindFailureRecord[T]
+			if e := dispositionRead(txn, base+"r:"+id, &r); e != nil {
+				return e
+			}
+			if r.State == WriteBehindInFlight || r.State == WriteBehindHandling {
+				r.State = WriteBehindUnknown
+				setDispositionReason(&r, "recovered_unknown")
+				if r.FirstFailureAt.IsZero() {
+					r.FirstFailureAt = time.Now().UTC()
+				}
+				r.HandlerDeadline = time.Time{}
+				r.PausedAt = time.Time{}
+				if e := p.saveDisposition(txn, &r); e != nil {
+					return e
+				}
+			}
+			dp, du, dh := dispositionStateBucket(r.State)
+			paused += dp
+			unknown += du
+			handedOff += dh
+		}
+		return nil
+	})
+	if errors.Is(err, badger.ErrTxnTooBig) && len(keys) > 1 {
+		mid := len(keys) / 2
+		p1, u1, h1, e1 := p.bootstrapDispositionQueueKeys(keys[:mid])
+		if e1 != nil {
+			return p1, u1, h1, e1
+		}
+		p2, u2, h2, e2 := p.bootstrapDispositionQueueKeys(keys[mid:])
+		return p1 + p2, u1 + u2, h1 + h2, e2
+	}
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	return paused, unknown, handedOff, nil
 }
 
 func (p *PrefixedBadgerDB[T]) dispositionBudgetExhausted(r *WriteBehindFailureRecord[T], now time.Time) bool {
@@ -309,8 +574,10 @@ func (p *PrefixedBadgerDB[T]) dispatchDisposition(r WriteBehindFailureRecord[T])
 	if len(rt.jobs) == cap(rt.jobs) {
 		return
 	}
+	var pausedEvent *WriteBehindDispositionEvent
 	now := time.Now().UTC()
 	err := p.updateWriteBehindTransaction(func(txn *badger.Txn) error {
+		pausedEvent = nil
 		if e := dispositionRead(txn, p.dispositionPrefix()+"r:"+r.ID, &r); e != nil {
 			return e
 		}
@@ -318,8 +585,10 @@ func (p *PrefixedBadgerDB[T]) dispatchDisposition(r WriteBehindFailureRecord[T])
 			return ErrWriteBehindDisposition
 		}
 		if r.HandlerAttempts >= rt.policy.HandlerMaxAttempts {
-			r.State = WriteBehindPaused
-			r.Reason = "handler_budget_exhausted"
+			prevState := r.State
+			markDispositionPaused(&r, "handler_budget_exhausted", now)
+			ev := buildDispositionEvent(&r, prevState, now)
+			pausedEvent = &ev
 			return p.saveDisposition(txn, &r)
 		}
 		r.State = WriteBehindHandling
@@ -332,6 +601,9 @@ func (p *PrefixedBadgerDB[T]) dispatchDisposition(r WriteBehindFailureRecord[T])
 	}
 	if r.State != WriteBehindHandling {
 		rt.causes.forget(dispositionCauseIdentity(r))
+		if pausedEvent != nil {
+			p.emitDispositionEvent(*pausedEvent)
+		}
 		return
 	}
 	// 以事务实际读回的身份取原链，旧通知不能把旧尝试证明套在新Unknown上。
@@ -346,7 +618,10 @@ func (p *PrefixedBadgerDB[T]) dispatchDisposition(r WriteBehindFailureRecord[T])
 }
 
 func (p *PrefixedBadgerDB[T]) pauseDisposition(id string, generation int, reason string) error {
+	var pausedEvent *WriteBehindDispositionEvent
+	now := time.Now().UTC()
 	err := p.updateWriteBehindTransaction(func(txn *badger.Txn) error {
+		pausedEvent = nil
 		var r WriteBehindFailureRecord[T]
 		if e := dispositionRead(txn, p.dispositionPrefix()+"r:"+id, &r); e != nil {
 			return e
@@ -354,13 +629,14 @@ func (p *PrefixedBadgerDB[T]) pauseDisposition(id string, generation int, reason
 		if r.State != WriteBehindHandling || r.HandlerAttempts != generation {
 			return ErrWriteBehindDisposition
 		}
-		r.State = WriteBehindPaused
-		r.Reason = reason
-		r.HandlerDeadline = time.Time{}
+		prevState := r.State
+		markDispositionPaused(&r, reason, now)
+		ev := buildDispositionEvent(&r, prevState, now)
+		pausedEvent = &ev
 		return p.saveDisposition(txn, &r)
 	})
-	if err == nil {
-		logx.Errorw("write_behind_disposition_paused", logx.Field("reason", reason))
+	if err == nil && pausedEvent != nil {
+		p.emitDispositionEvent(*pausedEvent)
 	}
 	return err
 }
@@ -517,6 +793,8 @@ func (p *PrefixedBadgerDB[T]) syncWithDisposition() {
 		reason := "no_progress"
 		if confirmed > 0 {
 			reason = "progress"
+		} else {
+			p.maybeLogDispositionPausedStalled()
 		}
 		logx.Debugw("write_behind_disposition_round", logx.Field("confirmed", confirmed), logx.Field("has_error", err != nil), logx.Field("scan_limit", rt.policy.ScanLimit), logx.Field("history_scanned", history.Scanned), logx.Field("history_removed", history.Removed), logx.Field("history_stripped", history.Stripped), logx.Field("next_wait_ms", delay.Milliseconds()), logx.Field("reason", reason))
 		if delay == 0 {

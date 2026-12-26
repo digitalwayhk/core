@@ -517,8 +517,17 @@ func (p *PrefixedBadgerDB[T]) recordSyncMetrics(synced int, err error, duration 
 // GetSyncMetrics 返回后台同步指标快照。
 func (p *PrefixedBadgerDB[T]) GetSyncMetrics() SyncMetrics {
 	p.syncMetricsMu.RLock()
-	defer p.syncMetricsMu.RUnlock()
-	return p.syncMetrics
+	m := p.syncMetrics
+	p.syncMetricsMu.RUnlock()
+	p.syncLock.RLock()
+	rt := p.disposition
+	p.syncLock.RUnlock()
+	if rt != nil {
+		m.DispositionPaused = int(rt.pausedCount.Load())
+		m.DispositionUnknown = int(rt.unknownCount.Load())
+		m.DispositionHandedOff = int(rt.handedOffCount.Load())
+	}
+	return m
 }
 
 // GetPendingSyncCount 通过同步队列索引快速统计待同步条数（O(K)，无需反序列化）

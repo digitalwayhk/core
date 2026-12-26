@@ -127,11 +127,34 @@ type WriteBehindFailureRecord[T types.IModel] struct {
 	NextAttemptAt   time.Time
 	HandlerDeadline time.Time
 	Reason          string
+	PreviousReason  string `json:",omitempty"` // 进入当前停滞/暂停态前保留的上一步固定诊断原因
 	ErrorMessage    string
 	Receipt         *WriteBehindHandoffReceipt
+	PausedAt        time.Time `json:",omitempty"` // 最近一次进入暂停态的 UTC 时间，用于观测停滞时长
 	TerminalAt      time.Time `json:",omitempty"` // 终态技术历史的诊断宽限起点，不是业务TTL
 	HistoryAt       time.Time `json:",omitempty"` // 终态回收索引下次核验时间，不是业务TTL
 	AuditBytes      int64     `json:",omitempty"` // 已占用的可选完整审计载荷预算
+}
+
+// WriteBehindDispositionEvent 描述一次已提交的失败处置停滞或暂停迁移的脱敏技术元数据。
+// 不包含业务快照、业务 key、分组原值、错误正文或外部回执，避免日志或观测通道泄露业务载荷。
+type WriteBehindDispositionEvent struct {
+	OccurredAt      time.Time
+	Store           string
+	RecordID        string
+	PreviousState   WriteBehindFailureState
+	State           WriteBehindFailureState
+	Scope           WriteBehindFailureScope
+	Reason          string
+	PreviousReason  string
+	Attempts        int
+	HandlerAttempts int
+	FirstAttemptAt  time.Time
+	FirstFailureAt  time.Time
+	PausedAt        time.Time
+	PausedCount     int
+	UnknownCount    int
+	HandedOffCount  int
 }
 
 // WriteBehindFailure 是一次有界失败快照；本进程当前尝试的Cause按ScanLimit有限保留，溢出或重启只恢复说明。

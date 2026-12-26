@@ -54,7 +54,10 @@ func (p *PrefixedBadgerDB[T]) updateLocalTransactionDirect(kind localCommitKind,
 	func() {
 		if p.disposition != nil {
 			p.disposition.storageMu.Lock()
-			defer p.disposition.storageMu.Unlock()
+			defer func() {
+				p.disposition.discardTxnDelta()
+				p.disposition.storageMu.Unlock()
+			}()
 		} else {
 			// 未启用 disposition 时仍需串行同 prefix 的前台写入与后台确认/清理，避免 BadgerDB ErrConflict。
 			p.localStorageMu.Lock()
@@ -63,7 +66,13 @@ func (p *PrefixedBadgerDB[T]) updateLocalTransactionDirect(kind localCommitKind,
 		locked = time.Now()
 		const maxConflictRetries = 5
 		for attempt := 0; ; attempt++ {
+			if p.disposition != nil {
+				p.disposition.beginTxnDelta()
+			}
 			err = p.manager.db.Update(fn)
+			if p.disposition != nil {
+				p.disposition.finishTxnDelta(err == nil)
+			}
 			if p.disposition != nil || !errors.Is(err, badger.ErrConflict) || attempt >= maxConflictRetries {
 				break
 			}
@@ -91,7 +100,7 @@ func (p *PrefixedBadgerDB[T]) recordLocalCommitMetrics(kind localCommitKind, ite
 	}
 	if err != nil {
 		m.Failures++
-		if err == badger.ErrTxnTooBig {
+		if errors.Is(err, badger.ErrTxnTooBig) {
 			m.TooBig++
 		}
 	} else {

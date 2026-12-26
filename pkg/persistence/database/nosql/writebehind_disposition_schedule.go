@@ -32,13 +32,46 @@ func (p *PrefixedBadgerDB[T]) dispositionIdentity(r WriteBehindFailureRecord[T])
 }
 
 func (p *PrefixedBadgerDB[T]) selectDispositionRound(limit int) (selected, notify []WriteBehindFailureRecord[T], err error) {
+	return p.selectDispositionRoundWithScanLimit(limit, p.disposition.policy.ScanLimit)
+}
+
+// selectDispositionRoundAdaptive 在本地选批事务触发 badger.ErrTxnTooBig 时先折半 limit，
+// 若单条准入仍因扫描窗口内状态变更过多而超限，再折半 scanLimit 确保调度队列不卡死。
+func (p *PrefixedBadgerDB[T]) selectDispositionRoundAdaptive(limit int) (selected, notify []WriteBehindFailureRecord[T], err error) {
+	scanLimit := p.disposition.policy.ScanLimit
+	size := limit
+	if size < 1 {
+		size = 1
+	}
+	for {
+		selected, notify, err = p.selectDispositionRoundWithScanLimit(size, scanLimit)
+		if !errors.Is(err, badger.ErrTxnTooBig) {
+			return selected, notify, err
+		}
+		if size > 1 {
+			size /= 2
+			continue
+		}
+		if scanLimit > 1 {
+			scanLimit /= 2
+			continue
+		}
+		return nil, nil, err
+	}
+}
+
+func (p *PrefixedBadgerDB[T]) selectDispositionRoundWithScanLimit(limit, scanLimit int) (selected, notify []WriteBehindFailureRecord[T], err error) {
 	base := p.dispositionPrefix()
 	if observer := p.disposition.selectionRoundObserver; observer != nil {
 		started := time.Now()
 		defer func() { observer(time.Since(started)) }()
 	}
 	now := time.Now().UTC()
+	var events []WriteBehindDispositionEvent
 	err = p.updateWriteBehindTransaction(func(txn *badger.Txn) error {
+		selected = selected[:0]
+		notify = notify[:0]
+		events = events[:0]
 		targetID, e := p.dispositionTargetID(txn)
 		if e != nil {
 			return e
@@ -71,7 +104,7 @@ func (p *PrefixedBadgerDB[T]) selectDispositionRound(limit int) (selected, notif
 		observer := p.disposition.selectionObserver
 		last := ""
 		scanned := 0
-		for ; groups.ValidForPrefix([]byte(prefix)) && scanned < p.disposition.policy.ScanLimit && len(selected) < limit; groups.Next() {
+		for ; groups.ValidForPrefix([]byte(prefix)) && scanned < scanLimit && len(selected) < limit; groups.Next() {
 			scanned++
 			group := string(groups.Item().Key())[len(prefix):]
 			last = group
@@ -135,22 +168,25 @@ func (p *PrefixedBadgerDB[T]) selectDispositionRound(limit int) (selected, notif
 				if _, active := p.disposition.activeGroups.Load(dispositionGroup(&r)); active {
 					continue
 				}
+				prevState := r.State
 				r.State = WriteBehindUnknown
-				r.Reason = "local_confirmation_unknown"
+				setDispositionReason(&r, "local_confirmation_unknown")
 				if r.FirstFailureAt.IsZero() {
 					r.FirstFailureAt = now
 				}
+				r.PausedAt = time.Time{}
 				if e = p.saveDisposition(txn, &r); e != nil {
 					return e
 				}
+				events = append(events, buildDispositionEvent(&r, prevState, now))
 			}
 			if r.State == WriteBehindHandling && !r.HandlerDeadline.After(now) {
-				r.State = WriteBehindPaused
-				r.Reason = "handler_timeout"
-				r.HandlerDeadline = time.Time{}
+				prevState := r.State
+				markDispositionPaused(&r, "handler_timeout", now)
 				if e = p.saveDisposition(txn, &r); e != nil {
 					return e
 				}
+				events = append(events, buildDispositionEvent(&r, prevState, now))
 			}
 			// handler超时仍持久暂停，但其实际退出前不能重入原组。
 			if _, active := p.disposition.activeGroups.Load(dispositionGroup(&r)); active {
@@ -174,11 +210,17 @@ func (p *PrefixedBadgerDB[T]) selectDispositionRound(limit int) (selected, notif
 				continue
 			}
 			if p.dispositionBudgetExhausted(&r, now) {
+				prevState := r.State
 				r.State = WriteBehindUnknown
-				r.Reason = "target_budget_exhausted"
+				setDispositionReason(&r, "target_budget_exhausted")
+				if r.FirstFailureAt.IsZero() {
+					r.FirstFailureAt = now
+				}
+				r.PausedAt = time.Time{}
 				if e = p.saveDisposition(txn, &r); e != nil {
 					return e
 				}
+				events = append(events, buildDispositionEvent(&r, prevState, now))
 				notify = append(notify, r)
 				continue
 			}
@@ -209,6 +251,11 @@ func (p *PrefixedBadgerDB[T]) selectDispositionRound(limit int) (selected, notif
 		}
 		return dispositionWrite(txn, base+"cursor", last)
 	})
+	if err == nil {
+		for _, ev := range events {
+			p.emitDispositionEvent(ev)
+		}
+	}
 	return
 }
 
@@ -232,7 +279,7 @@ func (p *PrefixedBadgerDB[T]) saveDispositionSelected(txn *badger.Txn, selected 
 			return err
 		}
 		selected[i].BatchID = batch.ID
-		if err = p.saveDisposition(txn, &selected[i]); err != nil {
+		if err = p.saveDispositionWithState(txn, &selected[i], base, dispositionGroup(&selected[i]), WriteBehindReady, true); err != nil {
 			return err
 		}
 	}
@@ -269,8 +316,14 @@ func (p *PrefixedBadgerDB[T]) processDispositionRound(ctx context.Context, limit
 	if err = p.pruneDispositionCauses(); err != nil {
 		return
 	}
-	selected, notify, err = p.selectDispositionRound(limit)
-	if err != nil || len(selected) == 0 {
+	var roundNotify []WriteBehindFailureRecord[T]
+	selected, roundNotify, err = p.selectDispositionRoundAdaptive(limit)
+	if err != nil {
+		p.maybeLogDispositionSelectionFailed(err)
+		return
+	}
+	notify = roundNotify
+	if len(selected) == 0 {
 		return
 	}
 	n, notices, executionErr := p.executeDispositionBatch(ctx, selected, false)
