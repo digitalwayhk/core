@@ -308,3 +308,9 @@ Stable新增ownership.GroupWorkBudgetOptions、NewGroupWorkBudget、GroupWorkBud
 - 补齐 `handler_timeout`、`handler_budget_exhausted`（含 `dispatchDisposition`）、`handler_capacity`、`target_budget_exhausted` 等迁移的 `write_behind_disposition_paused` / `write_behind_disposition_stalled` 脱敏告警日志、启动留存 `write_behind_disposition_paused_retained` 及 60s 限频 `write_behind_disposition_paused_stalled` / `write_behind_disposition_selection_failed` 告警。
 - 串行选批 `selectDispositionRoundAdaptive`、启动恢复 `bootstrapDispositions`、普通同步确认 `batchConfirmSyncedStatusRange` 与 `runPlainConfirmsDirect` 补充 `badger.ErrTxnTooBig` 自动折半拆批提交，不卡死调度队列；既有包内原子单次入口 `selectDispositionRound` 语义不变。
 
+## Kafka/Redpanda 消费并发自适应与 FetchMaxWait 有界化（加性 + 默认行为修复）
+
+- `config.KafkaMQConfig` 新增加性可选字段 `FetchMaxWait time.Duration`（默认 `500ms`，范围 `[10ms, int32 max ms]`，`Validate()` 拒绝负数、`<10ms` 及超 `int32` 毫秒上限；支持 `CORE_MQ_KAFKA_FETCH_MAX_WAIT` 环境变量覆盖，非法值忽略）。
+- `config.KafkaMQConfig.MaxConcurrentFetches` 默认语义由固定 `2` 调整为 `0`（按活跃 broker 自适应无上限，构建 `franz-go` 消费客户端时透传 `kgo.MaxConcurrentFetches(-1)`，由 `franz-go` 内建单 broker `s.sem` 保证每 broker 至多 1 路在途/缓冲 fetch），保留显式正整数全局上限与负数拒绝；`CORE_MQ_KAFKA_MAX_CONCURRENT_FETCHES` 新增接受 `auto`/`unbounded`（忽略区分大小写）以显式覆盖回自适应无上限，`"0"`、负数与非数字继续忽略。
+- `buildKafkaConsumerClientOpts` 始终下发 `kgo.FetchMaxWait`（默认 `500ms`，替代 `franz-go` 默认 `5s`），纵深防御显式设限或背压占槽时的极端长轮询饥饿尾延迟。
+

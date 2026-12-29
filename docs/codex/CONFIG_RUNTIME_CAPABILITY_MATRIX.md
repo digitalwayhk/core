@@ -274,7 +274,8 @@
 | `ServerConfig.MQ.Kafka.MaxMessageBytes` | supported | Kafka/Redpanda provider | 单批最大字节数（默认 8MiB） |
 | `ServerConfig.MQ.Kafka.FetchMaxBytes` | supported | Kafka/Redpanda provider | 消费者单次拉取最大字节数（默认 16MiB，负数拒绝，支持 CORE_MQ_KAFKA_FETCH_MAX_BYTES 覆盖） |
 | `ServerConfig.MQ.Kafka.FetchMaxPartitionBytes` | supported | Kafka/Redpanda provider | 消费者单分区单次拉取最大字节数（默认 1MiB，负数拒绝，支持 CORE_MQ_KAFKA_FETCH_MAX_PARTITION_BYTES 覆盖） |
-| `ServerConfig.MQ.Kafka.MaxConcurrentFetches` | supported | Kafka/Redpanda provider | 消费者最大并发 fetch 请求数（默认 2，负数拒绝，支持 CORE_MQ_KAFKA_MAX_CONCURRENT_FETCHES 覆盖） |
+| `ServerConfig.MQ.Kafka.FetchMaxWait` | supported | Kafka/Redpanda provider | 消费者 Broker 长轮询最大等待时间（默认 500ms，范围 [10ms, int32 max ms]，负数或 <10ms 拒绝，支持 CORE_MQ_KAFKA_FETCH_MAX_WAIT 覆盖） |
+| `ServerConfig.MQ.Kafka.MaxConcurrentFetches` | supported | Kafka/Redpanda provider | 消费者最大并发 fetch 请求数（默认 0 表示按活跃 broker 自适应无上限，显式正整数为全局上限，负数拒绝，支持 CORE_MQ_KAFKA_MAX_CONCURRENT_FETCHES 设为正整数或 auto/unbounded 覆盖） |
 | `ServerConfig.MQ.Kafka.OwnedMaxBufferedMessages` | supported | Kafka/Redpanda ownership | 归属消费本地高水位最大缓存消息数（默认 8192，负数拒绝） |
 | `ServerConfig.MQ.Kafka.OwnedMaxBufferedBytes` | supported | Kafka/Redpanda ownership | 归属消费本地高水位最大缓存估算字节数（默认 64MiB，负数拒绝） |
 | `ServerConfig.MQ.Kafka.OwnershipRedisAddr` | supported | Kafka/Redpanda ownership | 持续归属租约 Redis 地址（未填自动继承 Cluster.Providers.Redis） |

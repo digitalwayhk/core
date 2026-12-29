@@ -144,8 +144,15 @@ func NewKafkaProviderWithConfig(providerName string, cfg config.KafkaMQConfig) (
 	if cfg.FetchMaxPartitionBytes <= 0 {
 		cfg.FetchMaxPartitionBytes = 1 << 20
 	}
-	if cfg.MaxConcurrentFetches <= 0 {
-		cfg.MaxConcurrentFetches = 2
+	if cfg.FetchMaxWait <= 0 {
+		cfg.FetchMaxWait = defaultKafkaFetchMaxWait
+	} else if cfg.FetchMaxWait < minKafkaFetchMaxWait {
+		cfg.FetchMaxWait = minKafkaFetchMaxWait
+	} else if cfg.FetchMaxWait > maxKafkaFetchMaxWait {
+		cfg.FetchMaxWait = maxKafkaFetchMaxWait
+	}
+	if cfg.MaxConcurrentFetches < 0 {
+		cfg.MaxConcurrentFetches = 0
 	}
 	if cfg.OwnedMaxBufferedMessages <= 0 {
 		cfg.OwnedMaxBufferedMessages = 8192

@@ -29,22 +29,28 @@ const (
 	defaultConsumerMaxBufferedBytes    int64 = 64 << 20
 	defaultKafkaFetchMaxBytes          int32 = 16 << 20
 	defaultKafkaFetchMaxPartitionBytes int32 = 1 << 20
-	defaultKafkaMaxConcurrentFetches         = 2
-	kafkaRecordFixedOverhead           int64 = 256
-	defaultKafkaPoisonKeyThreshold           = 3
-	defaultKafkaMaxRetryBackoff              = 30 * time.Second
-	defaultKafkaFailureLogInterval           = 30 * time.Second
+	defaultKafkaFetchMaxWait                 = 500 * time.Millisecond
+	minKafkaFetchMaxWait                     = 10 * time.Millisecond
+	maxKafkaFetchMaxWait                     = time.Duration(math.MaxInt32) * time.Millisecond
+	// defaultKafkaMaxConcurrentFetches 为 0 表示按活跃 broker 自适应无上限，构建 kgo.Client 时透传 -1。
+	defaultKafkaMaxConcurrentFetches = 0
+	kafkaRecordFixedOverhead   int64 = 256
+	defaultKafkaPoisonKeyThreshold   = 3
+	defaultKafkaMaxRetryBackoff      = 30 * time.Second
+	defaultKafkaFailureLogInterval   = 30 * time.Second
 )
 
 const (
 	envKafkaFetchMaxBytes          = "CORE_MQ_KAFKA_FETCH_MAX_BYTES"
 	envKafkaFetchMaxPartitionBytes = "CORE_MQ_KAFKA_FETCH_MAX_PARTITION_BYTES"
+	envKafkaFetchMaxWait           = "CORE_MQ_KAFKA_FETCH_MAX_WAIT"
 	envKafkaMaxConcurrentFetches   = "CORE_MQ_KAFKA_MAX_CONCURRENT_FETCHES"
 )
 
 type kafkaConsumerFetchSettings struct {
 	fetchMaxBytes          int32
 	fetchMaxPartitionBytes int32
+	fetchMaxWait           time.Duration
 	maxConcurrentFetches   int
 }
 
@@ -60,10 +66,25 @@ func parsePositiveEnvInt32(key string) (int32, bool) {
 	return int32(v), true
 }
 
-func parsePositiveEnvInt(key string) (int, bool) {
+func parseKafkaFetchMaxWaitEnv(key string) (time.Duration, bool) {
 	raw := strings.TrimSpace(os.Getenv(key))
 	if raw == "" {
 		return 0, false
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < minKafkaFetchMaxWait || d > maxKafkaFetchMaxWait {
+		return 0, false
+	}
+	return d, true
+}
+
+func parseKafkaMaxConcurrentFetchesEnv(key string) (int, bool) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return 0, false
+	}
+	if strings.EqualFold(raw, "auto") || strings.EqualFold(raw, "unbounded") {
+		return 0, true
 	}
 	v, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || v <= 0 || v > math.MaxInt {
@@ -76,6 +97,7 @@ func resolveKafkaConsumerFetchSettings(cfg config.KafkaMQConfig) kafkaConsumerFe
 	settings := kafkaConsumerFetchSettings{
 		fetchMaxBytes:          defaultKafkaFetchMaxBytes,
 		fetchMaxPartitionBytes: defaultKafkaFetchMaxPartitionBytes,
+		fetchMaxWait:           defaultKafkaFetchMaxWait,
 		maxConcurrentFetches:   defaultKafkaMaxConcurrentFetches,
 	}
 	if cfg.FetchMaxBytes > 0 {
@@ -83,6 +105,15 @@ func resolveKafkaConsumerFetchSettings(cfg config.KafkaMQConfig) kafkaConsumerFe
 	}
 	if cfg.FetchMaxPartitionBytes > 0 {
 		settings.fetchMaxPartitionBytes = cfg.FetchMaxPartitionBytes
+	}
+	if cfg.FetchMaxWait > 0 {
+		wait := cfg.FetchMaxWait
+		if wait < minKafkaFetchMaxWait {
+			wait = minKafkaFetchMaxWait
+		} else if wait > maxKafkaFetchMaxWait {
+			wait = maxKafkaFetchMaxWait
+		}
+		settings.fetchMaxWait = wait
 	}
 	if cfg.MaxConcurrentFetches > 0 {
 		settings.maxConcurrentFetches = cfg.MaxConcurrentFetches
@@ -93,7 +124,10 @@ func resolveKafkaConsumerFetchSettings(cfg config.KafkaMQConfig) kafkaConsumerFe
 	if v, ok := parsePositiveEnvInt32(envKafkaFetchMaxPartitionBytes); ok {
 		settings.fetchMaxPartitionBytes = v
 	}
-	if v, ok := parsePositiveEnvInt(envKafkaMaxConcurrentFetches); ok {
+	if v, ok := parseKafkaFetchMaxWaitEnv(envKafkaFetchMaxWait); ok {
+		settings.fetchMaxWait = v
+	}
+	if v, ok := parseKafkaMaxConcurrentFetchesEnv(envKafkaMaxConcurrentFetches); ok {
 		settings.maxConcurrentFetches = v
 	}
 	return settings
@@ -108,6 +142,10 @@ func buildKafkaConsumerClientOpts(
 	runner *kafkaConsumerRunner,
 ) []kgo.Opt {
 	settings := resolveKafkaConsumerFetchSettings(cfg)
+	maxConcurrent := -1
+	if settings.maxConcurrentFetches > 0 {
+		maxConcurrent = settings.maxConcurrentFetches
+	}
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(brokers...),
 		kgo.ConsumerGroup(group),
@@ -115,7 +153,8 @@ func buildKafkaConsumerClientOpts(
 		kgo.DisableAutoCommit(),
 		kgo.FetchMaxBytes(settings.fetchMaxBytes),
 		kgo.FetchMaxPartitionBytes(settings.fetchMaxPartitionBytes),
-		kgo.MaxConcurrentFetches(settings.maxConcurrentFetches),
+		kgo.FetchMaxWait(settings.fetchMaxWait),
+		kgo.MaxConcurrentFetches(maxConcurrent),
 		kgo.ConsumeResetOffset(resetOffset),
 		kgo.Balancers(kgo.CooperativeStickyBalancer()),
 	}

@@ -969,41 +969,67 @@ func TestKafkaConsumerFetchSettings_ConfigAndEnvOverrides(t *testing.T) {
 	t.Run("defaults", func(t *testing.T) {
 		t.Setenv(envKafkaFetchMaxBytes, "")
 		t.Setenv(envKafkaFetchMaxPartitionBytes, "")
+		t.Setenv(envKafkaFetchMaxWait, "")
 		t.Setenv(envKafkaMaxConcurrentFetches, "")
 		got := resolveKafkaConsumerFetchSettings(config.KafkaMQConfig{})
 		require.Equal(t, int32(16<<20), got.fetchMaxBytes)
 		require.Equal(t, int32(1<<20), got.fetchMaxPartitionBytes)
-		require.Equal(t, 2, got.maxConcurrentFetches)
+		require.Equal(t, 500*time.Millisecond, got.fetchMaxWait)
+		require.Equal(t, 0, got.maxConcurrentFetches)
 	})
 
-	t.Run("config overrides defaults", func(t *testing.T) {
+	t.Run("config overrides defaults and clamps sub-10ms wait", func(t *testing.T) {
 		t.Setenv(envKafkaFetchMaxBytes, "")
 		t.Setenv(envKafkaFetchMaxPartitionBytes, "")
+		t.Setenv(envKafkaFetchMaxWait, "")
 		t.Setenv(envKafkaMaxConcurrentFetches, "")
 		got := resolveKafkaConsumerFetchSettings(config.KafkaMQConfig{
 			FetchMaxBytes:          8 << 20,
 			FetchMaxPartitionBytes: 512 << 10,
+			FetchMaxWait:           250 * time.Millisecond,
 			MaxConcurrentFetches:   3,
 		})
 		require.Equal(t, int32(8<<20), got.fetchMaxBytes)
 		require.Equal(t, int32(512<<10), got.fetchMaxPartitionBytes)
+		require.Equal(t, 250*time.Millisecond, got.fetchMaxWait)
 		require.Equal(t, 3, got.maxConcurrentFetches)
+
+		clamped := resolveKafkaConsumerFetchSettings(config.KafkaMQConfig{
+			FetchMaxWait: 2 * time.Millisecond,
+		})
+		require.Equal(t, 10*time.Millisecond, clamped.fetchMaxWait)
 	})
 
-	t.Run("env overrides config and ignores invalid values", func(t *testing.T) {
+	t.Run("env overrides config, supports auto/unbounded, and ignores invalid values", func(t *testing.T) {
 		t.Setenv(envKafkaFetchMaxBytes, "4194304")
 		t.Setenv(envKafkaFetchMaxPartitionBytes, "262144")
+		t.Setenv(envKafkaFetchMaxWait, "200ms")
 		t.Setenv(envKafkaMaxConcurrentFetches, "4")
 		got := resolveKafkaConsumerFetchSettings(config.KafkaMQConfig{
 			FetchMaxBytes:          8 << 20,
 			FetchMaxPartitionBytes: 512 << 10,
+			FetchMaxWait:           750 * time.Millisecond,
 			MaxConcurrentFetches:   1,
 		})
 		require.Equal(t, int32(4194304), got.fetchMaxBytes)
 		require.Equal(t, int32(262144), got.fetchMaxPartitionBytes)
+		require.Equal(t, 200*time.Millisecond, got.fetchMaxWait)
 		require.Equal(t, 4, got.maxConcurrentFetches)
 
-		opts := buildKafkaConsumerClientOpts(
+		for _, autoVal := range []string{"auto", "UNBOUNDED"} {
+			t.Setenv(envKafkaMaxConcurrentFetches, autoVal)
+			autoGot := resolveKafkaConsumerFetchSettings(config.KafkaMQConfig{
+				MaxConcurrentFetches: 2,
+			})
+			require.Equal(t, 0, autoGot.maxConcurrentFetches, "value=%s", autoVal)
+		}
+
+		// 验证默认配置（无环境变量）与自定义配置均可成功构建 kgo.Client。
+		t.Setenv(envKafkaFetchMaxBytes, "")
+		t.Setenv(envKafkaFetchMaxPartitionBytes, "")
+		t.Setenv(envKafkaFetchMaxWait, "")
+		t.Setenv(envKafkaMaxConcurrentFetches, "")
+		defaultOpts := buildKafkaConsumerClientOpts(
 			[]string{"127.0.0.1:19092"},
 			"test.topic",
 			"test-group",
@@ -1011,20 +1037,44 @@ func TestKafkaConsumerFetchSettings_ConfigAndEnvOverrides(t *testing.T) {
 			config.KafkaMQConfig{},
 			nil,
 		)
-		cl, err := kgo.NewClient(opts...)
+		defaultCl, err := kgo.NewClient(defaultOpts...)
 		require.NoError(t, err)
-		cl.Close()
+		defaultCl.Close()
+
+		customOpts := buildKafkaConsumerClientOpts(
+			[]string{"127.0.0.1:19092"},
+			"test.topic",
+			"test-group",
+			kgo.NewOffset().AtStart(),
+			config.KafkaMQConfig{
+				FetchMaxBytes:          8 << 20,
+				FetchMaxPartitionBytes: 512 << 10,
+				FetchMaxWait:           250 * time.Millisecond,
+				MaxConcurrentFetches:   3,
+			},
+			nil,
+		)
+		customCl, err := kgo.NewClient(customOpts...)
+		require.NoError(t, err)
+		customCl.Close()
 
 		t.Setenv(envKafkaFetchMaxBytes, "not-a-number")
 		t.Setenv(envKafkaFetchMaxPartitionBytes, "-10")
-		t.Setenv(envKafkaMaxConcurrentFetches, "0")
-		fallback := resolveKafkaConsumerFetchSettings(config.KafkaMQConfig{
-			FetchMaxBytes:          8 << 20,
-			FetchMaxPartitionBytes: 512 << 10,
-			MaxConcurrentFetches:   3,
-		})
-		require.Equal(t, int32(8<<20), fallback.fetchMaxBytes)
-		require.Equal(t, int32(512<<10), fallback.fetchMaxPartitionBytes)
-		require.Equal(t, 3, fallback.maxConcurrentFetches)
+		for _, badWait := range []string{"5ms", "not-a-duration", "-1s"} {
+			t.Setenv(envKafkaFetchMaxWait, badWait)
+			for _, badConcurrency := range []string{"0", "-1", "bad"} {
+				t.Setenv(envKafkaMaxConcurrentFetches, badConcurrency)
+				fallback := resolveKafkaConsumerFetchSettings(config.KafkaMQConfig{
+					FetchMaxBytes:          8 << 20,
+					FetchMaxPartitionBytes: 512 << 10,
+					FetchMaxWait:           750 * time.Millisecond,
+					MaxConcurrentFetches:   3,
+				})
+				require.Equal(t, int32(8<<20), fallback.fetchMaxBytes)
+				require.Equal(t, int32(512<<10), fallback.fetchMaxPartitionBytes)
+				require.Equal(t, 750*time.Millisecond, fallback.fetchMaxWait, "badWait=%s", badWait)
+				require.Equal(t, 3, fallback.maxConcurrentFetches, "badConcurrency=%s", badConcurrency)
+			}
+		}
 	})
 }

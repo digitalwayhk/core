@@ -6,11 +6,11 @@
 
 ### Added
 
-- 无。
+- 新增 `config.KafkaMQConfig.FetchMaxWait` 配置（默认 `500ms`，范围 `[10ms, int32 max ms]`，负数/`<10ms`/超上限拒绝）及 `CORE_MQ_KAFKA_FETCH_MAX_WAIT` 环境变量覆盖；`CORE_MQ_KAFKA_MAX_CONCURRENT_FETCHES` 支持设为 `auto`/`unbounded` 显式切回按活跃 broker 自适应无上限。
 
 ### Changed
 
-- 无。
+- `config.KafkaMQConfig.MaxConcurrentFetches` 默认值由固定 `2` 调整为 `0`（透传 `franz-go` `-1`，每 broker 最多 1 路并发 fetch），避免 3+ broker 集群固定全局上限小于 broker 数导致饥饿；同步更新 `CONFIG_RUNTIME_CAPABILITY_MATRIX.md` 与 `API_COMPATIBILITY_SURFACE.md`。
 
 ### Deprecated
 
@@ -22,7 +22,7 @@
 
 ### Fixed
 
-- 无。
+- 修复 3+ broker Kafka/Redpanda 集群下，默认 `MaxConcurrentFetches=2` 叠加 `franz-go` 默认 `FetchMaxWait=5s` 导致低流量 broker 饥饿尾延迟最高达 `5s` 的缺陷：默认透传 `kgo.MaxConcurrentFetches(-1)` 并显式下发 `kgo.FetchMaxWait(500ms)`（可通过配置/环境变量覆盖），补充基于 `franz-go/pkg/kfake` 的 3-broker / 5-broker 单 seed / 显式限流 2 饥饿封顶与环境变量覆盖确定性回归测试（`provider_kafka_fetch_concurrency_test.go`）。
 
 ### Security
 

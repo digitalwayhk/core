@@ -293,6 +293,7 @@ type KafkaMQConfig struct {
 	MaxMessageBytes          int32         `json:",optional"`
 	FetchMaxBytes            int32         `json:",optional"`
 	FetchMaxPartitionBytes   int32         `json:",optional"`
+	FetchMaxWait             time.Duration `json:",optional"`
 	MaxConcurrentFetches     int           `json:",optional"`
 	OwnedMaxBufferedMessages int           `json:",optional"`
 	OwnedMaxBufferedBytes    int64         `json:",optional"`
@@ -382,9 +383,11 @@ func (m *MQConfig) ApplyDefaults() {
 	if m.Kafka.FetchMaxPartitionBytes == 0 {
 		m.Kafka.FetchMaxPartitionBytes = 1 << 20
 	}
-	if m.Kafka.MaxConcurrentFetches == 0 {
-		m.Kafka.MaxConcurrentFetches = 2
+	if m.Kafka.FetchMaxWait == 0 {
+		m.Kafka.FetchMaxWait = 500 * time.Millisecond
 	}
+	// MaxConcurrentFetches 零值表示按活跃 broker 自适应无上限并发（透传 franz-go -1），
+	// 避免固定阈值 < len(brokers) 导致低流量 broker 饥饿。
 	if m.Kafka.OwnedMaxBufferedMessages == 0 {
 		m.Kafka.OwnedMaxBufferedMessages = 8192
 	}
@@ -436,6 +439,15 @@ func (m *MQConfig) Validate() error {
 	}
 	if (m.Provider == "kafka" || m.Provider == "redpanda") && m.Kafka.FetchMaxPartitionBytes < 0 {
 		return fmt.Errorf("mq.kafka.fetchMaxPartitionBytes=%d cannot be negative", m.Kafka.FetchMaxPartitionBytes)
+	}
+	if (m.Provider == "kafka" || m.Provider == "redpanda") && m.Kafka.FetchMaxWait < 0 {
+		return fmt.Errorf("mq.kafka.fetchMaxWait=%s cannot be negative", m.Kafka.FetchMaxWait)
+	}
+	if (m.Provider == "kafka" || m.Provider == "redpanda") && m.Kafka.FetchMaxWait > 0 && m.Kafka.FetchMaxWait < 10*time.Millisecond {
+		return fmt.Errorf("mq.kafka.fetchMaxWait=%s must be >= 10ms", m.Kafka.FetchMaxWait)
+	}
+	if (m.Provider == "kafka" || m.Provider == "redpanda") && m.Kafka.FetchMaxWait.Milliseconds() > int64(1<<31-1) {
+		return fmt.Errorf("mq.kafka.fetchMaxWait=%s exceeds max int32 milliseconds", m.Kafka.FetchMaxWait)
 	}
 	if (m.Provider == "kafka" || m.Provider == "redpanda") && m.Kafka.MaxConcurrentFetches < 0 {
 		return fmt.Errorf("mq.kafka.maxConcurrentFetches=%d cannot be negative", m.Kafka.MaxConcurrentFetches)

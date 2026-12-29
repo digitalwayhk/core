@@ -23,7 +23,8 @@ func TestMQConfigApplyDefaults_EmptyStruct(t *testing.T) {
 	assert.Equal(t, "digitalway-core", m.RedisStream.Prefix)
 	assert.Equal(t, int32(16<<20), m.Kafka.FetchMaxBytes)
 	assert.Equal(t, int32(1<<20), m.Kafka.FetchMaxPartitionBytes)
-	assert.Equal(t, 2, m.Kafka.MaxConcurrentFetches)
+	assert.Equal(t, 500*time.Millisecond, m.Kafka.FetchMaxWait)
+	assert.Equal(t, 0, m.Kafka.MaxConcurrentFetches)
 	assert.Equal(t, 8192, m.Kafka.OwnedMaxBufferedMessages)
 	assert.Equal(t, int64(64<<20), m.Kafka.OwnedMaxBufferedBytes)
 	assert.Equal(t, "digitalway-core", m.NATSJetStream.StreamPrefix)
@@ -446,6 +447,24 @@ func TestMQConfigValidate_KafkaOwnedBackpressure(t *testing.T) {
 				want:     "fetchMaxPartitionBytes",
 			},
 			{
+				name:     "fetchMaxWait negative",
+				provider: "kafka",
+				mutate:   func(m *MQConfig) { m.Kafka.FetchMaxWait = -1 * time.Millisecond },
+				want:     "fetchMaxWait",
+			},
+			{
+				name:     "fetchMaxWait below 10ms",
+				provider: "redpanda",
+				mutate:   func(m *MQConfig) { m.Kafka.FetchMaxWait = 5 * time.Millisecond },
+				want:     "fetchMaxWait",
+			},
+			{
+				name:     "fetchMaxWait exceeds int32 ms",
+				provider: "kafka",
+				mutate:   func(m *MQConfig) { m.Kafka.FetchMaxWait = time.Duration(int64(1<<31)) * time.Millisecond },
+				want:     "fetchMaxWait",
+			},
+			{
 				name:     "maxConcurrentFetches",
 				provider: "kafka",
 				mutate:   func(m *MQConfig) { m.Kafka.MaxConcurrentFetches = -1 },
@@ -464,6 +483,41 @@ func TestMQConfigValidate_KafkaOwnedBackpressure(t *testing.T) {
 				err := m.Validate()
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tc.want)
+			})
+		}
+	})
+
+	t.Run("valid fetch bounds accepted for kafka and redpanda", func(t *testing.T) {
+		cases := []struct {
+			name                 string
+			provider             string
+			fetchMaxWait         time.Duration
+			maxConcurrentFetches int
+		}{
+			{
+				name:                 "default auto concurrency and 500ms wait",
+				provider:             "kafka",
+				fetchMaxWait:         500 * time.Millisecond,
+				maxConcurrentFetches: 0,
+			},
+			{
+				name:                 "minimum 10ms wait and explicit cap 3",
+				provider:             "redpanda",
+				fetchMaxWait:         10 * time.Millisecond,
+				maxConcurrentFetches: 3,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var m MQConfig
+				m.ApplyDefaults()
+				m.Mode = "on"
+				m.Provider = tc.provider
+				m.Usage = []string{"event-stream"}
+				m.Kafka.Brokers = []string{"127.0.0.1:9092"}
+				m.Kafka.FetchMaxWait = tc.fetchMaxWait
+				m.Kafka.MaxConcurrentFetches = tc.maxConcurrentFetches
+				require.NoError(t, m.Validate())
 			})
 		}
 	})
