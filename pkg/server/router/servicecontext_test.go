@@ -486,6 +486,7 @@ func mustMarshalConfigForReadConfig(t *testing.T, con *config.ServerConfig) []by
 	setConfigString(m, con.MQ.Retry.MaxDelay.String(), "MQ", "Retry", "MaxDelay")
 	setConfigString(m, con.MQ.Switch.DualWriteDuration.String(), "MQ", "Switch", "DualWriteDuration")
 	setConfigString(m, con.MQ.Kafka.ProducerLinger.String(), "MQ", "Kafka", "ProducerLinger")
+	setConfigString(m, con.MQ.Kafka.FetchMaxWait.String(), "MQ", "Kafka", "FetchMaxWait")
 	setConfigString(m, con.RuntimeObservability.QueryTimeout.String(), "RuntimeObservability", "QueryTimeout")
 	setConfigString(m, con.RuntimeObservability.CacheTTL.String(), "RuntimeObservability", "CacheTTL")
 
