@@ -6,11 +6,11 @@
 
 ### Added
 
-- 新增 `config.KafkaMQConfig.FetchMaxWait` 配置（默认 `500ms`，范围 `[10ms, int32 max ms]`，负数/`<10ms`/超上限拒绝）及 `CORE_MQ_KAFKA_FETCH_MAX_WAIT` 环境变量覆盖；`CORE_MQ_KAFKA_MAX_CONCURRENT_FETCHES` 支持设为 `auto`/`unbounded` 显式切回按活跃 broker 自适应无上限。
+- 无。
 
 ### Changed
 
-- `config.KafkaMQConfig.MaxConcurrentFetches` 默认值由固定 `2` 调整为 `0`（透传 `franz-go` `-1`，每 broker 最多 1 路并发 fetch），避免 3+ broker 集群固定全局上限小于 broker 数导致饥饿；同步更新 `CONFIG_RUNTIME_CAPABILITY_MATRIX.md` 与 `API_COMPATIBILITY_SURFACE.md`。
+- 无。
 
 ### Deprecated
 
@@ -22,7 +22,36 @@
 
 ### Fixed
 
-- 修复 3+ broker Kafka/Redpanda 集群下，默认 `MaxConcurrentFetches=2` 叠加 `franz-go` 默认 `FetchMaxWait=5s` 导致低流量 broker 饥饿尾延迟最高达 `5s` 的缺陷：默认透传 `kgo.MaxConcurrentFetches(-1)` 并显式下发 `kgo.FetchMaxWait(500ms)`（可通过配置/环境变量覆盖），补充基于 `franz-go/pkg/kfake` 的 3-broker / 5-broker 单 seed / 显式限流 2 饥饿封顶与环境变量覆盖确定性回归测试（`provider_kafka_fetch_concurrency_test.go`）。
+- 无。
+
+### Security
+
+- 无。
+
+## [v1.18.10] - 2026-12-30
+
+### Added
+
+- `v1.18.10-rc.2`：`nosql.SyncMetrics` 与 `observability.ReliableWriteMetricsSnapshot` 新增 `DispositionPaused`、`DispositionUnknown`、`DispositionHandedOff`（`ReliableWriteProvider` 按 `disposition_paused`、`disposition_unknown`、`disposition_handed_off` 导出并登记低基数白名单，`Metrics()` 零 Badger 扫描）；`nosql.WriteBehindFailureRecord[T]` 新增可选字段 `PausedAt` 与 `PreviousReason`（`json:",omitempty"`）；新增 `nosql.WriteBehindDispositionEvent` 脱敏技术事件及 `PrefixedBadgerDB[T].SetOnWriteBehindDispositionEvent` / `ReliableWriteStore[T].SetOnWriteBehindDispositionEvent` 回调（在本地事务与存储互斥之外触发并内置 `recover` 隔离 panic）；同步更新 `docs/codex/API_COMPATIBILITY_SURFACE.md`。
+- `v1.18.10-rc.3`：新增 `config.KafkaMQConfig.FetchMaxWait` 配置（默认 `500ms`，范围 `[10ms, int32 max ms]`，负数/`<10ms`/超上限拒绝）及 `CORE_MQ_KAFKA_FETCH_MAX_WAIT` 环境变量覆盖；`CORE_MQ_KAFKA_MAX_CONCURRENT_FETCHES` 支持设为 `auto`/`unbounded` 显式切回按活跃 broker 自适应无上限。
+
+### Changed
+
+- `v1.18.10-rc.1`：优化 `nosql.PrefixedBadgerDB` / `ReliableWriteStore` 普通 write-behind 写路径与确认事务开销：普通模式后台确认与前台 `Save`/`SaveBatch` 在 `BatchCommitter` FIFO 内合并提交（含活跃单 actor 200us 搭便车窗口、`fgWritten` 精确冲突保护、错误回滚拆分降级与 3 阶段 `Close` 排空）；新增普通模式批量快路径（连续 `keySlab`/`wrapperSlab`、单 map / `n==1` 无 map、批内去重、新建键跳过冗余 `txn.Get(sqKey)`、单 `batchNow` 与 `>=32` 项并行 `json.Marshal`）；`GetCachedPendingSyncCount` 改为无锁原子镜像、新增 50ms 磁盘大小缓存、`TimeoutLimit` 零分配信号量快路径、响应通道池化及 `BatchCommitter` 切片复用；`ISyncAfterDelete` 读证明跳过冗余 `sha256`、`sqVerified` 跳过冗余 `txn.Get(sqKey)` 并将逐批同步日志降至 `Debugf`（严格保持 `SyncWrites=true`、`DetectConflicts=true`、`CorruptionPolicyFail` 及磁盘键与公开 API 100% 兼容）。
+- `v1.18.10-rc.3`：`config.KafkaMQConfig.MaxConcurrentFetches` 默认值由固定 `2` 调整为 `0`（透传 `franz-go` `-1`，每 broker 最多 1 路并发 fetch），避免 3+ broker 集群固定全局上限小于 broker 数导致饥饿；同步更新 `CONFIG_RUNTIME_CAPABILITY_MATRIX.md` 与 `API_COMPATIBILITY_SURFACE.md`。
+
+### Deprecated
+
+- 无。
+
+### Removed
+
+- 无。
+
+### Fixed
+
+- `v1.18.10-rc.2`：补齐 `handler_timeout`、`handler_budget_exhausted`、`handler_capacity`、`target_budget_exhausted` 等迁移的 `write_behind_disposition_paused` / `write_behind_disposition_stalled` 脱敏告警日志、启动留存 `write_behind_disposition_paused_retained` 及 60s 限频告警，消除静默暂停/停滞盲区；为串行选批 `selectDispositionRoundAdaptive`、启动恢复 `bootstrapDispositions`、普通同步确认 `batchConfirmSyncedStatusRange` 与 `runPlainConfirmsDirect` 补齐 `badger.ErrTxnTooBig` 自动折半拆批提交，防止调度队列卡死。
+- `v1.18.10-rc.3`：修复 3+ broker Kafka/Redpanda 集群下，默认 `MaxConcurrentFetches=2` 叠加 `franz-go` 默认 `FetchMaxWait=5s` 导致低流量 broker 饥饿尾延迟最高达 `5s` 的缺陷：默认透传 `kgo.MaxConcurrentFetches(-1)` 并显式下发 `kgo.FetchMaxWait(500ms)`（可通过配置/环境变量覆盖），补充基于 `franz-go/pkg/kfake` 的 3-broker / 5-broker 单 seed / 显式限流 2 饥饿封顶与环境变量覆盖确定性回归测试（`provider_kafka_fetch_concurrency_test.go`），并将 `kfake` 提升为 `go.mod` 直接依赖以保证 `go mod tidy` 零漂移。
 
 ### Security
 
