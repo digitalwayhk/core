@@ -56,6 +56,8 @@
 | `service/manage/view` 的 ViewModel、FieldModel 与查询视图类型 | Stable | service/manage | Manage 元数据与管理前端契约 | Manage view/CRUD 测试与 apidiff 基线 |
 | `types.SearchItem.ValidateWhere`、`ValidateSort`、`types.WhereItem.Validate` | Stable security（v1.18.0 加性） | persistence/types、service/manage | 条件与排序标识符/符号/括号白名单校验，Manage Search 前置复用 | `searchitem_security_test.go`、`write_pool_isolation_test.go` |
 | `service/manage` 标准路由与 `Operation[T]` 的 `Clean()` | Stable（v1.18.0 加性） | service/manage、server/types | 请求池归还时释放请求级模型、旧记录、查询条件与视图引用，保留已绑定控制器原型 | `write_pool_isolation_test.go`、`router_execution_pool_test.go`、`apidiff` |
+| `service/manage.IManageTargetResolver[T]`（`ResolveManageTarget(sender, model, req) (*T, error)`） | Stable（v1.18.11 加性） | service/manage | 分片或按业务键寻址的 Manage 控制器在 `Edit.Validation`/`Remove.Validation`/`Submit.Do` 接管旧记录定位，替代默认按本地自增 `id` 跨分片查库 | `service/manage/hooks.go`、`target_resolver_and_truncation_test.go` |
+| `pkg/persistence/types.DefaultMaxPageSize`、`SearchItem.{Truncated, TruncatedMessage}`、`service/manage/view.TableData.{Truncated, TruncatedMessage}` | Stable（v1.18.11 加性） | persistence/types、database/oltp、service/manage | 统一单次分页上限 `5000` 与截断元数据透传；非截断 JSON 省略两字段、字节不变 | `searchitem.go`、`gorm_update_test.go`、`target_resolver_and_truncation_test.go`、`json_contract_test.go` |
 | `types.ManageRoleRef`、`ManagePrincipalRequest`、`ManagePrincipal`、`IManageRoleProvider` | Stable（v1.3 加性） | server/types、router | Core 默认映射可信 Manage 主体；外部 IAM 可覆盖 Provider，且只返回角色、不返回权限 | token/callback/refresh/TestToken 测试、`examples/09-admin-manage-rbac` |
 | `types.ManageAuthorizationRequest`、`IManageAuthorizer`、`RouterInfo.GetCommand` | Stable（v1.3 加性） | server/types、manageauth | Router 前按目标 `service + path + command` 鉴权；标准与自定义命令共用 | manageauth、REST 与 09 HTTP 测试 |
 | `smodels.ManageRoleModel`、`ManageRolePermissionModel`、`ManagePrincipalModel`、`ManagePrincipalRoleModel` | Stable（v1.3 加性） | server/smodels | Core 角色、精确权限、管理员主体及主体角色关系；Code/RoleCode 为稳定键；首位主体与引导角色关系受保护 | smodels、系统 Manage 页面测试 |
@@ -77,7 +79,7 @@
 | --- | --- | --- | --- |
 | 普通 public/private 路由 | Stable | `/api/{service}/{router}`；private 要求认证 | `router.DefaultRouterInfo`、`examples/01-simple-shop` 集成测试 |
 | 受限内部 Public | Stable security | 普通 HTTP 不具备内部身份；同进程信任 Source ServiceContext；远程要求已验证客户端 SAN 等于 `SourceService`；拒绝早于 Parse | internal caller、gRPC identity、示例 06 集成测试；受保护的内部 OpenAPI `x-internal-callers` |
-| Manage CRUD | Stable | `/api/manage/{service}/{manage}/{operation}`；重复记录→409，缺少 Edit ID→400，Edit/Remove 不存在→404，统一安全文案 | `service/manage.RouterInfo`、CRUD 测试 |
+| Manage CRUD | Stable | `/api/manage/{service}/{manage}/{operation}`；重复记录→409，缺少 Edit ID→400，Edit/Remove 不存在→404，默认按 ID 定位命中多条（跨分片 ID 碰撞）→409（40900 / record target is ambiguous），统一安全文案 | `service/manage.RouterInfo`、CRUD 测试 |
 | Manage RoleCode RBAC | Stable（v1.3 加性） | 标准 WebServer 自动绑定 Core 默认主体 Provider 与 Authorizer；Access Token 只携带 RoleCode，所有 Manage command 在 Router 前精确鉴权；拒绝为 403 / `40300` / `permission denied`。外部 IAM 可显式覆盖 Provider；旧无角色 Token 需重新登录 | `pkg/server/manageauth`、REST 与 `examples/09-admin-manage-rbac/http_test.go` |
 | ServerManage | Stable | `/api/servermanage/{router}`，注册时按服务重写 | server API 与 `TestToken` 文档 |
 | Runtime 运行图 API | Experimental | `POST /api/servermanage/runtimetopology`、`POST /api/servermanage/runtimeservice`；窗口 `15s|5m|1h`；指标 `null+state` 不得伪装为零 | runtime 包与 public 路由测试；浏览器不直连 Prometheus |
@@ -313,4 +315,15 @@ Stable新增ownership.GroupWorkBudgetOptions、NewGroupWorkBudget、GroupWorkBud
 - `config.KafkaMQConfig` 新增加性可选字段 `FetchMaxWait time.Duration`（默认 `500ms`，范围 `[10ms, int32 max ms]`，`Validate()` 拒绝负数、`<10ms` 及超 `int32` 毫秒上限；支持 `CORE_MQ_KAFKA_FETCH_MAX_WAIT` 环境变量覆盖，非法值忽略）。
 - `config.KafkaMQConfig.MaxConcurrentFetches` 默认语义由固定 `2` 调整为 `0`（按活跃 broker 自适应无上限，构建 `franz-go` 消费客户端时透传 `kgo.MaxConcurrentFetches(-1)`，由 `franz-go` 内建单 broker `s.sem` 保证每 broker 至多 1 路在途/缓冲 fetch），保留显式正整数全局上限与负数拒绝；`CORE_MQ_KAFKA_MAX_CONCURRENT_FETCHES` 新增接受 `auto`/`unbounded`（忽略区分大小写）以显式覆盖回自适应无上限，`"0"`、负数与非数字继续忽略。
 - `buildKafkaConsumerClientOpts` 始终下发 `kgo.FetchMaxWait`（默认 `500ms`，替代 `franz-go` 默认 `5s`），纵深防御显式设限或背压占槽时的极端长轮询饥饿尾延迟。
+
+## Manage 目标定位扩展、ID 歧义 fail-closed 与分页截断元数据（v1.18.11 加性 + 安全收紧）
+
+- 导出接口 `service/manage.IManageTargetResolver[T persistencetypes.IModel]`（方法 `ResolveManageTarget(sender interface{}, model *T, req servertypes.IRequest) (*T, error)`）：
+  - 调用时机：`Edit.Validation`、`Remove.Validation` 在 `ValidationBefore` 通过且 `Model != nil` 之后、默认 `GetID() != 0` 校验之前调用，返回值写入 `OldItem` 并继续执行 `ValidationAfter`；`Submit.Do` 在 `Model != nil` 校验之后、默认 `GetID() != 0` 校验之前调用，返回值传给 `ISubmitHook[T].OnSubmit` 或回退 `DoBefore` / `State` 变更 / `DoAfter` 流程；
+  - 返回语义：返回 `(nil, nil)` 按目标不存在处理并返回标准 `404`（`record not found`）；返回非 nil `error` 原样透传（支持 `types.PublicError`）；
+  - 生命周期与初始化：池化克隆 `New(owner)` 保持生效；`Edit.Do`、`Remove.Do`、`Submit.Do` 补充 `own.list == nil` 惰性初始化保护。
+- 默认按 `ID` 定位目标记录 fail-closed 安全收紧：`manage.Edit.Validation`、`manage.Remove.Validation`、`manage.Submit.Do`（包内 `resolveManageOldItem` / `loadManageTargetByID` / `newRecordAmbiguousError`）与 `entity.ModelList.Update`（`modelUpdateValid`）统一改为 `Page=1, Size=2, SkipCount=true, Where("Id", id)` 探测；命中多条时 fail-closed 返回 `types.PublicError`（`ErrorKindConflict` / `PublicCodeConflict` `40900` / HTTP `409` / `"record target is ambiguous"`），不进入 `ValidationAfter`、`DoAfter` 或 `updateList`。
+- 导出常量 `pkg/persistence/types.DefaultMaxPageSize = 5000` 与 `types.SearchItem.{Truncated bool, TruncatedMessage string}`：`oltp.load` / `oltp.sqlload`（覆盖标准、`IScopes`、`SkipCount`、`IDBSQL` 路径）入口清零两字段保证 `SearchItem` 复用安全，`applyPaginate` 使用 `DefaultMaxPageSize` 夹紧上限；当 `Size > DefaultMaxPageSize` 且发生截断（带 `Count` 为 `Total > 5000`；`SkipCount=true` 时 `Page==1` 返回满 `5000` 行保守标记或 `Page>1` 有返回行标记）由 `markLoadTruncated` 置位 `Truncated=true` 与默认安全提示文案 `"query page size exceeded maximum limit (5000); narrow filters to inspect remaining records"`。
+- 导出字段 `service/manage/view.TableData.{Truncated bool, TruncatedMessage string}`（`json:"truncated,omitempty"` / `json:"truncatedMessage,omitempty"`）：`manage.Search.Do` 与子表查询 `childSearch` 在 `SearchAfter` / `ChildSearchAfter` 前通过 `applySearchTruncation` 自动透传（不覆盖已设自定义 `TruncatedMessage`）；非截断响应省略两字段、JSON 字节兼容；外键查询 `view.ForeigData` 保持不变。
+- 兼容性说明：Go API 全加性兼容（无签名变更、不破坏可比较性、不修改 `api/public-api/*.apidiff` 既有基线兼容门禁）；行为变化仅在跨分片/多行同 `id` 碰撞时由静默取首条收紧为 HTTP `409` fail-closed。
 
