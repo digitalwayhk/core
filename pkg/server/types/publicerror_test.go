@@ -143,3 +143,57 @@ func TestLegacyTypeErrorStageCodesRemainInternalMetadata(t *testing.T) {
 		})
 	}
 }
+
+// TestBackpressurePublicErrorContract 验证显式背压错误码 50302 及其默认熔断豁免语义。
+func TestBackpressurePublicErrorContract(t *testing.T) {
+	require.Equal(t, 50302, PublicCodeBackpressure)
+
+	cause := errors.New("internal queue saturated")
+	bpErr := NewBackpressureError("service busy, retry later", cause)
+	require.ErrorIs(t, bpErr, cause)
+	bpContract := ResolvePublicError(bpErr)
+	require.Equal(t, ErrorKindUnavailable, bpContract.Kind)
+	require.Equal(t, PublicCodeBackpressure, bpContract.Code)
+	require.Equal(t, 503, bpContract.HTTPStatus)
+	require.Equal(t, "service busy, retry later", bpContract.Message)
+	require.True(t, bpContract.BreakerExempt)
+
+	directBP := NewPublicError(ErrorKindUnavailable, PublicCodeBackpressure, "", cause)
+	require.True(t, ResolvePublicError(directBP).BreakerExempt)
+
+	for _, code := range []int{PublicCodeUnavailable, PublicCodeAuthDependencyUnavailable} {
+		contract := ResolvePublicError(NewPublicError(ErrorKindUnavailable, code, "", cause))
+		require.Equal(t, 503, contract.HTTPStatus)
+		require.Equal(t, code, contract.Code)
+		require.False(t, contract.BreakerExempt, "普通或认证依赖 503（code=%d）默认不得豁免熔断", code)
+	}
+
+	wrapped := NewTypeErrorWithCause("orders", "/api/orders/create", "do", "internal detail", 800, bpErr)
+	wrappedContract := ResolvePublicError(wrapped)
+	require.Equal(t, ErrorKindUnavailable, wrappedContract.Kind)
+	require.Equal(t, PublicCodeBackpressure, wrappedContract.Code)
+	require.Equal(t, 503, wrappedContract.HTTPStatus)
+	require.True(t, wrappedContract.BreakerExempt)
+	require.ErrorIs(t, wrapped, cause)
+}
+
+// TestPublicErrorWithBreakerExemptReturnsCopyAndRestrictsTo503 验证 WithBreakerExempt 不修改原值且仅对 HTTP 503 生效。
+func TestPublicErrorWithBreakerExemptReturnsCopyAndRestrictsTo503(t *testing.T) {
+	orig503 := NewPublicError(ErrorKindUnavailable, 50399, "transient overload", errors.New("shed"))
+	require.False(t, orig503.PublicErrorContract().BreakerExempt)
+
+	exempt503 := orig503.WithBreakerExempt()
+	require.False(t, orig503.PublicErrorContract().BreakerExempt, "WithBreakerExempt 不得原地修改原错误")
+	require.True(t, exempt503.PublicErrorContract().BreakerExempt)
+	require.Equal(t, 503, exempt503.PublicErrorContract().HTTPStatus)
+	require.Equal(t, 50399, exempt503.PublicErrorContract().Code)
+
+	var nilErr *PublicError
+	require.Nil(t, nilErr.WithBreakerExempt())
+
+	for _, kind := range []ErrorKind{ErrorKindInternal, ErrorKindBusiness, ErrorKindValidation} {
+		orig := NewPublicError(kind, 0, "", errors.New("non-503"))
+		exempt := orig.WithBreakerExempt()
+		require.False(t, exempt.PublicErrorContract().BreakerExempt, "非 503 错误（kind=%s）不得获得熔断豁免", kind)
+	}
+}

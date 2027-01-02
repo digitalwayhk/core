@@ -107,3 +107,30 @@ func TestResponseRoundTripPreservesPayloadTooLargeAndCustomCodes(t *testing.T) {
 		})
 	}
 }
+
+// TestResponseRoundTripRestoresBackpressureBreakerExempt 验证跨服务 JSON 往返后 50302 恢复熔断豁免而 50300/50301 不豁免。
+func TestResponseRoundTripRestoresBackpressureBreakerExempt(t *testing.T) {
+	tests := []struct {
+		name   string
+		code   int
+		exempt bool
+	}{
+		{name: "backpressure 50302", code: types.PublicCodeBackpressure, exempt: true},
+		{name: "unavailable 50300", code: types.PublicCodeUnavailable, exempt: false},
+		{name: "auth dependency unavailable 50301", code: types.PublicCodeAuthDependencyUnavailable, exempt: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			orig := &Response{ErrorCode: tt.code, ErrorMessage: "unavailable", Success: false}
+			raw, err := json.Marshal(orig)
+			require.NoError(t, err)
+			var decoded Response
+			require.NoError(t, json.Unmarshal(raw, &decoded))
+			contract := types.ResolvePublicError(decoded.GetError())
+			require.Equal(t, types.ErrorKindUnavailable, contract.Kind)
+			require.Equal(t, tt.code, contract.Code)
+			require.Equal(t, 503, contract.HTTPStatus)
+			require.Equal(t, tt.exempt, contract.BreakerExempt)
+		})
+	}
+}

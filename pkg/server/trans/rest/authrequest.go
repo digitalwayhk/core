@@ -354,8 +354,12 @@ func hmacPublicError(err error) error {
 	}
 	var provider contractProvider
 	if errors.As(err, &provider) {
-		switch provider.PublicErrorContract().Kind {
+		contract := provider.PublicErrorContract()
+		switch contract.Kind {
 		case types.ErrorKindUnavailable:
+			if contract.BreakerExempt {
+				return types.NewBackpressureError("service unavailable", nil)
+			}
 			return types.NewPublicError(types.ErrorKindUnavailable, 0, "", nil)
 		case types.ErrorKindRateLimited:
 			return types.NewPublicError(types.ErrorKindRateLimited, 0, "", nil)

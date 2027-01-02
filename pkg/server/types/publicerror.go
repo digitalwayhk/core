@@ -34,13 +34,16 @@ const (
 	PublicCodeInternal                  = 50000
 	PublicCodeUnavailable               = 50300
 	PublicCodeAuthDependencyUnavailable = 50301
+	// PublicCodeBackpressure 表示显式声明的瞬态背压 503 错误，默认豁免 REST 路由熔断。
+	PublicCodeBackpressure = 50302
 )
 
 type PublicErrorContract struct {
-	Kind       ErrorKind
-	Code       int
-	HTTPStatus int
-	Message    string
+	Kind          ErrorKind
+	Code          int
+	HTTPStatus    int
+	Message       string
+	BreakerExempt bool
 }
 
 type PublicError struct {
@@ -56,7 +59,29 @@ func NewPublicError(kind ErrorKind, code int, safeMessage string, cause error) *
 	if safeMessage != "" {
 		contract.Message = safeMessage
 	}
+	if kind == ErrorKindUnavailable && contract.Code == PublicCodeBackpressure {
+		contract.BreakerExempt = true
+	}
 	return &PublicError{contract: contract, cause: cause}
+}
+
+// NewBackpressureError 构造显式瞬态背压 503 错误（PublicCodeBackpressure=50302），
+// 在 REST routeBreakerMiddleware 中作为中性样本豁免触发路由熔断。
+func NewBackpressureError(safeMessage string, cause error) *PublicError {
+	return NewPublicError(ErrorKindUnavailable, PublicCodeBackpressure, safeMessage, cause)
+}
+
+// WithBreakerExempt 返回携带熔断豁免标记的副本，不修改原错误；
+// 仅对 HTTP 503 错误生效，防止误将普通 500/4xx 豁免出熔断统计。
+func (e *PublicError) WithBreakerExempt() *PublicError {
+	if e == nil {
+		return nil
+	}
+	cp := *e
+	if cp.contract.HTTPStatus == 503 {
+		cp.contract.BreakerExempt = true
+	}
+	return &cp
 }
 
 func (e *PublicError) Error() string {

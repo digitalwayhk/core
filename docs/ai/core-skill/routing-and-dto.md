@@ -156,3 +156,7 @@ Public API 无需身份，但仍执行参数解析、校验、类型化错误和
 ### 内部白名单的预期拒绝
 
 `WithInternalCallers`仍在Parse前检查经框架验证的调用方；自报SourceService头和损坏JSON都不能获得身份。`ErrInternalCallerForbidden`保留导出error类型及errors.Is，v1.8.1起沿既有PublicError合同返回Forbidden/HTTP403/40300，不再把正常授权拒绝误报Internal500。无新权限，不在应用Do/Validation复制白名单，也不向匿名OpenAPI暴露内部路由。
+
+### 瞬态背压 `503` 与 REST 路由熔断豁免
+
+REST 层由 Core 自有 `routeBreakerMiddleware` 接管 go-zero 默认 `BreakerHandler`（保持 `Middlewares.Breaker` 配置语义及默认开启）。需要避免触发路由熔断的瞬态背压 `503`，应显式使用 `types.NewBackpressureError(safeMsg, cause)`（`PublicCodeBackpressure = 50302`）或对 HTTP `503` 错误调用 `(*types.PublicError).WithBreakerExempt()`。豁免响应作为中性样本（既不计失败也不伪造成功）；普通 `5xx`、未豁免 `503`（含 `50300`/`50301`/裸 `503`）及 `panic` 仍正常触发熔断，误对非 `503` 调用 `WithBreakerExempt()` 不生效。

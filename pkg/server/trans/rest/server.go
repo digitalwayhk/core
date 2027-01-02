@@ -25,11 +25,12 @@ import (
 
 type Server struct {
 	*rest.Server
-	context     *router.ServiceContext
-	IsWebSocket bool
-	IsCors      bool
-	stateMu     sync.Mutex
-	lifecycleMu sync.Mutex
+	context          *router.ServiceContext
+	IsWebSocket      bool
+	IsCors           bool
+	breakerEnabled   bool
+	stateMu          sync.Mutex
+	lifecycleMu      sync.Mutex
 	httpServer       *http.Server
 	stopCh           chan struct{}
 	stopChOnce       sync.Once
@@ -63,6 +64,7 @@ func NewServer(context *router.ServiceContext, isWebSocket, isCors bool, origin 
 		return nil, err
 	}
 	restConf, accessLogEnabled := secureRESTLogConfiguration(context.Config.RestConf)
+	restConf, breakerEnabled := configureRESTBreaker(restConf)
 	serviceName := context.Config.Name
 	if context.Service != nil && context.Service.Name != "" {
 		serviceName = context.Service.Name
@@ -74,6 +76,7 @@ func NewServer(context *router.ServiceContext, isWebSocket, isCors bool, origin 
 	}
 	ser := &Server{
 		context:          context,
+		breakerEnabled:   breakerEnabled,
 		stopCh:           make(chan struct{}),
 		httpShutdownDone: make(chan struct{}),
 	}
@@ -310,11 +313,15 @@ func handers(own *Server, api *types.RouterInfo) error {
 		handler = authRequestHandler(own.context, api, authType, handler)
 		handler = internalJWTAuthorize(own.context, api, auth.AccessSecret, authType, handler)
 	}
-	handler = securityHeaders(externalRateLimitHandler(own.context, api, handler))
+	handler = externalRateLimitHandler(own.context, api, handler)
 	serviceName := own.context.Config.Name
 	if own.context.Service != nil && own.context.Service.Name != "" {
 		serviceName = own.context.Service.Name
 	}
+	if own.breakerEnabled {
+		handler = routeBreakerMiddleware(own.context, serviceName, api.GetMethod(), path, handler)
+	}
+	handler = securityHeaders(handler)
 	handler = runtimeHTTPMetrics(serviceName, path, handler)
 
 	own.Server.AddRoutes([]rest.Route{
@@ -468,6 +475,9 @@ func routeHandler(rou *router.ServiceRouter, authTypeOverride *types.AuthType) h
 
 		// 自定义响应处理
 		if info.ResponseHandlerFunc != nil {
+			if res != nil && !res.GetSuccess() {
+				markBreakerExemptIfApplicable(w, types.ResolvePublicError(res.GetError()))
+			}
 			info.ResponseHandlerFunc(w, r, res)
 			return
 		}
@@ -540,10 +550,19 @@ func (own *Server) websocket() {
 	opts := make([]rest.RouteOption, 0)
 	opts = append(opts, rest.WithTimeout(0)) // 只对WebSocket路由禁用超时
 
+	var wsHandler http.Handler = websocketHandler(own.context)
+	if own.breakerEnabled {
+		serviceName := own.context.Config.Name
+		if own.context.Service != nil && own.context.Service.Name != "" {
+			serviceName = own.context.Service.Name
+		}
+		wsHandler = routeBreakerMiddleware(own.context, serviceName, http.MethodGet, "/ws", wsHandler)
+	}
+	wsHandler = securityHeaders(wsHandler)
 	own.Server.AddRoute(rest.Route{
 		Method:  http.MethodGet,
 		Path:    "/ws",
-		Handler: securityHeaders(websocketHandler(own.context)).ServeHTTP,
+		Handler: wsHandler.ServeHTTP,
 	}, opts...)
 }
 

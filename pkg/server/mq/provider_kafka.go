@@ -54,6 +54,8 @@ type KafkaProvider struct {
 	logDirsAt        time.Time
 	logDirs          kadm.DescribedAllLogDirs
 	logDirGroup      singleflight.Group
+	oldestTsMu       sync.Mutex
+	oldestTs         map[string]map[int32]kafkaOldestTimestampEntry
 
 	deliveryMetrics struct {
 		published                        atomic.Int64
@@ -96,6 +98,8 @@ var (
 	_ SharedKeyBatchReliableMQProvider    = (*KafkaProvider)(nil)
 	_ LifecycleMQProvider                 = (*KafkaProvider)(nil)
 	_ LifecycleConformanceProvider        = (*KafkaProvider)(nil)
+	_ lifecycleWorkerProvider             = (*KafkaProvider)(nil)
+	_ lifecycleWorkerReleaser             = (*KafkaProvider)(nil)
 	_ OwnedReliableMQProvider             = (*KafkaProvider)(nil)
 	_ DynamicOwnedReliableMQProvider      = (*KafkaProvider)(nil)
 	_ observability.RuntimeMetricProvider = (*KafkaProvider)(nil)
@@ -167,6 +171,7 @@ func NewKafkaProviderWithConfig(providerName string, cfg config.KafkaMQConfig) (
 		prefix:       prefix,
 		subs:         make(map[string]context.CancelFunc),
 		policies:     make(map[string]LifecyclePolicy),
+		oldestTs:     make(map[string]map[int32]kafkaOldestTimestampEntry),
 	}, nil
 }
 
@@ -278,6 +283,9 @@ func (p *KafkaProvider) Close() error {
 	if ownerRedis != nil {
 		_ = ownerRedis.Close()
 	}
+	p.oldestTsMu.Lock()
+	p.oldestTs = nil
+	p.oldestTsMu.Unlock()
 	return nil
 }
 

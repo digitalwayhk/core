@@ -264,3 +264,7 @@ Owned专用reader使用独立的有限PEL身份分类提示，不复用普通tas
 经 `sc.SubscribeSharedKeyBatchEvent(event.SharedKeyBatchSubscription{Subject:..., EventType:..., MaxBatch:4, KeyConcurrency:N, Prefetch:W, Handler:...})` 启用；隐含可靠/仅Broker/SharedKeys。已有1条立即执行，最多64且不扩大原W/N。应用一次原事务处理收到的连续前缀及原EventID幂等，成功才允许全部原ID fenced ACK；批边界可变化，不新造幂等身份。原单条零值保持，不转Owned或改组。Redis显式支持，NATS/缺能力明确拒绝；同进程同subject禁止混用单条/批量或不同预算，多类型共用实际订阅。首版拒绝 `Retry.MaxDeliveries>0` 自动DLQ，不能为接入静默改原策略；原单条有限重试保持。超W旧PEL须先沿原接口恢复，满W失败key仍形成容量背压。滚动/回退必须停稳实际回调、保留原标记/组/消息/游标；租约不能强杀旧SQL，原幂等必需。观测按批次调用及消息数分列。详见[正式接入与证据](../../codex/archive/SHARED_KEY_BATCH_DELIVERY_2026-11-23.md)。
 
 批量MaxBatch仅为上界：连续同类型且唯一匹配handler可合并；类型切换分段，重叠handler或原Stream控制处理器参与时沿原事件顺序逐条执行，避免跨类型或处理器副作用越序。原Provider批的全部分段真实成功才ACK；已提交分段重投仍依原EventID幂等。
+
+## KafkaProvider 生命周期租约与保留期边界
+
+内置 `KafkaProvider` 的 `policy.Retention.MinAge` 仅作为 Core 安全回收前的最小保留下限，由 `ReclaimLifecycle` 执行，`EnsureLifecycle` 不得覆写 broker topic（含 DLQ）的 `retention.ms`。`InspectLifecycle` 按 `topic + partition + startOffset` 缓存首条消息时间戳并在回收推进后失效，避免每轮冗余 `ListOffsetsAfterMilli(0)`。配置 `ownerRedis` 时复用 Redis 跨实例租约（单一 owner 扫描、standby 零 Kafka RPC 复用容量快照与 `DeleteRecords` 前 fencing）；未配置 `ownerRedis` 时优雅降级为本实例获租与轻量偏移量容量探测。

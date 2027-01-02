@@ -182,7 +182,7 @@ func responseErrorKind(code int) (types.ErrorKind, bool) {
 		return types.ErrorKindPayloadTooLarge, true
 	case types.PublicCodeRateLimited:
 		return types.ErrorKindRateLimited, true
-	case types.PublicCodeUnavailable, types.PublicCodeAuthDependencyUnavailable:
+	case types.PublicCodeUnavailable, types.PublicCodeAuthDependencyUnavailable, types.PublicCodeBackpressure:
 		return types.ErrorKindUnavailable, true
 	case types.PublicCodeInternal:
 		return types.ErrorKindInternal, true

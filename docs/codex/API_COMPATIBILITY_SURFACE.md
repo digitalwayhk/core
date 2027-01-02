@@ -327,3 +327,20 @@ Stable新增ownership.GroupWorkBudgetOptions、NewGroupWorkBudget、GroupWorkBud
 - 导出字段 `service/manage/view.TableData.{Truncated bool, TruncatedMessage string}`（`json:"truncated,omitempty"` / `json:"truncatedMessage,omitempty"`）：`manage.Search.Do` 与子表查询 `childSearch` 在 `SearchAfter` / `ChildSearchAfter` 前通过 `applySearchTruncation` 自动透传（不覆盖已设自定义 `TruncatedMessage`）；非截断响应省略两字段、JSON 字节兼容；外键查询 `view.ForeigData` 保持不变。
 - 兼容性说明：Go API 全加性兼容（无签名变更、不破坏可比较性、不修改 `api/public-api/*.apidiff` 既有基线兼容门禁）；行为变化仅在跨分片/多行同 `id` 碰撞时由静默取首条收紧为 HTTP `409` fail-closed。
 
+## KafkaProvider 生命周期租约与 REST 路由熔断背压豁免（加性兼容）
+
+- `pkg/server/mq.KafkaProvider`（行为修复与包内租约对齐，无新增导出符号）：
+  - `EnsureLifecycle` 不再将 `policy.Retention.MinAge` 写入新建或已存在 topic（含 DLQ）的 broker `retention.ms`；`MinAge` 仅作为 Core 安全回收前的最小保留下限，由 `ReclaimLifecycle` 执行。
+  - `InspectLifecycle` 按 `topic + partition + startOffset` 缓存首条消息时间戳，避免每轮冗余调用 `ListOffsetsAfterMilli(0)`，并在 `ReclaimLifecycle` 推进 `LowWatermark` 或主题变空时失效缓存；若已缓存 `oldestTs > cutoffMs`，`ReclaimLifecycle` 跳过冗余 `ListOffsetsAfterMilli(cutoffMs)` 查询。
+  - 实现包内 `lifecycleWorkerProvider` / `lifecycleWorkerReleaser`：配置 `ownerRedis` 时复用 Redis 租约脚本（`<prefix>:kafka:lifecycle:<subjectHash>:owner`）与共享容量快照（`<prefix>:kafka:lifecycle:<subjectHash>:capacity`，TTL `4*Interval`、新鲜度 `2*Interval`），实现单 owner 扫描、standby 零 Kafka RPC 复用容量证据及 `ReclaimLifecycle` 租约 fencing；`ownerRedis == nil` 时优雅降级为本实例直接获租并执行轻量偏移量容量探测。
+- `pkg/server/types`（加性导出符号，100% 向后兼容）：
+  - `PublicCodeBackpressure = 50302`：表示显式声明的瞬态背压 `503` 错误，默认置 `BreakerExempt = true`。
+  - `PublicErrorContract.BreakerExempt bool`：加性可比较字段，标识该契约是否豁免 REST 路由熔断；`PublicCodeUnavailable (50300)` 与 `PublicCodeAuthDependencyUnavailable (50301)` 默认仍为 `false`。
+  - `NewBackpressureError(safeMessage string, cause error) *PublicError`：构造 `ErrorKindUnavailable` / `PublicCodeBackpressure` / `BreakerExempt=true` 的安全公共错误。
+  - `(*PublicError).WithBreakerExempt() *PublicError`：返回副本不修改原值；仅在 `HTTPStatus == 503` 时置 `BreakerExempt = true`，防止非 `503`（如 `500`/`422`）误获豁免。
+- `pkg/server/router.Response.GetError()`：`responseErrorKind` 在 `ErrorKindUnavailable` 分支显式包含 `types.PublicCodeBackpressure`，跨服务 JSON/gRPC 往返自动恢复 `BreakerExempt = true`；`50300`/`50301` 仍恢复为 `BreakerExempt = false`。
+- `pkg/server/trans/rest`（接管原生 `BreakerHandler`，无新增导出符号）：
+  - 新增自有 `routeBreakerMiddleware` 接管 go-zero 原生 `BreakerHandler`（`configureRESTBreaker` 保留原 `Middlewares.Breaker` 开关语义及默认 `true` 开启姿态，关闭 go-zero 内置重复熔断）。
+  - 挂在 `securityHeaders` 内侧、`externalRateLimitHandler` 外侧（`/ws` 同理）；显式豁免 `503` 作为中性样本（既不 `Reject` 也不 `Accept`，防背压误熔断且不掩盖同窗口真实 `5xx`）；普通 `5xx`、未豁免 `503`（`50300`/`50301`/裸 `503`）与 `panic`（含逃逸 `panic` 与 recover 后 `500`）仍正常触发熔断；熔断拒绝记录脱敏 `http_route_breaker_dropped`（不含 `RequestURI`/Header）并返回标准 JSON `503`（`PublicCodeUnavailable`）。
+  - 兼容性说明：全部变更与 `v1.18.11` 100% 向后兼容；`PublicErrorContract` 仅增加可比较 `bool` 字段，不改变既有方法签名与 `api/public-api/*.apidiff` 基线门禁。
+

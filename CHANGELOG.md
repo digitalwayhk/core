@@ -6,7 +6,9 @@
 
 ### Added
 
-- 无。
+- 新增 `types.PublicCodeBackpressure`（`50302`）、`types.PublicErrorContract.BreakerExempt`、`types.NewBackpressureError` 与 `(*types.PublicError).WithBreakerExempt()`（仅对 HTTP `503` 生效且返回副本不修改原值）；`router.Response.GetError()` 跨服务往返自动恢复 `50302` 的熔断豁免标记。
+- `pkg/server/mq.KafkaProvider` 基于 `ownerRedis` 实现包内 `lifecycleWorkerProvider` 与 `lifecycleWorkerReleaser` 跨实例租约协调及共享容量快照（`ownerRedis == nil` 时优雅降级为本实例执行），并在 `ReclaimLifecycle` 执行与 `DeleteRecords` 前校验租约 fencing。
+- `pkg/server/trans/rest` 新增自有 `routeBreakerMiddleware` 接管 go-zero 默认 `BreakerHandler`（保持 `Middlewares.Breaker` 配置语义及默认开启姿态），对显式声明豁免的瞬态背压 `503` 作为中性样本免计熔断（既不触发熔断也不伪造成功掩盖真实 `5xx`），熔断拒绝输出标准 JSON `503`（`PublicCodeUnavailable`）并保留安全响应头；普通 `5xx`、未豁免 `503`（含 `50300`/`50301`/裸 `503`）与 `panic` 仍正常触发熔断。
 
 ### Changed
 
@@ -22,7 +24,9 @@
 
 ### Fixed
 
-- 无。
+- 修复 `KafkaProvider.EnsureLifecycle` 以 `policy.Retention.MinAge` 覆写 broker topic（含 DLQ）`retention.ms` 的语义冲突：`MinAge` 仅作为 Core 安全回收下限由 `ReclaimLifecycle` 执行。
+- 消除 `KafkaProvider.InspectLifecycle` 每轮必调 `ListOffsetsAfterMilli(0)` 的冗余开销：按 `topic + partition + startOffset` 缓存首条消息时间戳并在回收推进后按需失效，同时在已缓存 `oldestTs > cutoffMs` 时跳过 `ReclaimLifecycle` 的冗余 `ListOffsetsAfterMilli(cutoffMs)` 查询。
+- 修复 `hmacPublicError` 在 `ErrorKindUnavailable` 且带熔断豁免时丢失豁免标记的问题（仍不透传内部错误原文）。
 
 ### Security
 

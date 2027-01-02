@@ -65,6 +65,7 @@ func HandleResponse(w http.ResponseWriter, res types.IResponse) {
 	if setter, ok := res.(types.ISetPublicError); ok {
 		setter.SetPublicError(contract.Code, contract.Message)
 	}
+	markBreakerExemptIfApplicable(w, contract)
 	httpx.WriteJson(w, contract.HTTPStatus, res)
 }
 
@@ -86,6 +87,7 @@ func writeErrorResponse(w http.ResponseWriter, statusCode int, message string, e
 }
 
 func writePublicErrorContract(w http.ResponseWriter, contract types.PublicErrorContract) {
+	markBreakerExemptIfApplicable(w, contract)
 	httpx.WriteJson(w, contract.HTTPStatus, &ErrorResponse{
 		Success: false,
 		Code:    contract.Code,
@@ -104,6 +106,7 @@ func writeServicePublicError(w http.ResponseWriter, r *http.Request, sc *router.
 					}
 					setter.SetHost(sc.RuntimeAddress())
 				}
+				markBreakerExemptIfApplicable(w, contract)
 				httpx.WriteJson(w, contract.HTTPStatus, res)
 				return
 			}
